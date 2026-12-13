@@ -69,8 +69,8 @@ fun FilmPickerStrip(
 
             Box(
                 modifier = Modifier
-                    .width(68.dp)
-                    .height(80.dp)
+                    .width(72.dp)
+                    .height(72.dp)
                     .graphicsLayer {
                         scaleX = scale
                         scaleY = scale
