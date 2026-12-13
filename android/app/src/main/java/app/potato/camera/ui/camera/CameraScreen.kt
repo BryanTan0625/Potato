@@ -37,6 +37,7 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Settings
@@ -69,6 +70,7 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -445,25 +447,15 @@ fun CameraScreen(vm: CameraViewModel) {
             }
         }
 
-        // 4. Three controls above shutter: Filter | EV | Zoom
+        // 4. Controls above shutter: EV | Zoom (Filter moved to bottom-right for single-hand thumb reach)
         val activeFilm = vm.selectedFilm
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 18.dp, vertical = 8.dp),
-            horizontalArrangement = Arrangement.SpaceEvenly,
+                .padding(horizontal = 24.dp, vertical = 8.dp),
+            horizontalArrangement = Arrangement.spacedBy(20.dp, Alignment.CenterHorizontally),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            ControlPill(
-                title = "FILTER",
-                value = activeFilm?.name ?: "Film",
-                accentDot = activeFilm?.accentHex?.let { parseHexColor(it) },
-                selected = activeControl == ActiveControl.FILTER,
-                onClick = {
-                    view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
-                    activeControl = if (activeControl == ActiveControl.FILTER) null else ActiveControl.FILTER
-                },
-            )
             ControlPill(
                 title = "EV",
                 value = formatEv(vm.ev),
@@ -488,11 +480,11 @@ fun CameraScreen(vm: CameraViewModel) {
 
         Spacer(Modifier.height(6.dp))
 
-        // 5. Bottom bar: Potato Gallery bottom-left, Shutter bottom-middle
+        // 5. Bottom bar: Gallery bottom-left, Shutter bottom-middle, Filter canister bottom-right
         Box(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 28.dp, vertical = 14.dp),
+                .padding(horizontal = 24.dp, vertical = 14.dp),
         ) {
             GalleryButton(
                 thumbnail = vm.lastThumbnail,
@@ -511,6 +503,17 @@ fun CameraScreen(vm: CameraViewModel) {
                 onClick = {
                     view.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
                     vm.shoot()
+                },
+            )
+
+            FilterCanisterButton(
+                filmName = activeFilm?.name ?: "Film",
+                accentColor = activeFilm?.accentHex?.let { parseHexColor(it) } ?: PotatoAmber,
+                selected = activeControl == ActiveControl.FILTER,
+                modifier = Modifier.align(Alignment.CenterEnd),
+                onClick = {
+                    view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                    activeControl = if (activeControl == ActiveControl.FILTER) null else ActiveControl.FILTER
                 },
             )
         }
@@ -704,6 +707,59 @@ private fun GalleryButton(
 private fun formatEv(v: Float): String {
     if (abs(v) < 0.04f) return "0.0"
     return "%+.1f".format(v)
+}
+
+@Composable
+private fun FilterCanisterButton(
+    filmName: String,
+    accentColor: Color,
+    selected: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val shape = RoundedCornerShape(10.dp)
+    val borderColor = if (selected) PotatoAmber else PotatoMuted.copy(alpha = 0.35f)
+    Column(
+        modifier = modifier
+            .width(88.dp)
+            .height(50.dp)
+            .clip(shape)
+            .background(if (selected) Color(0xFF231F1C) else PotatoSurface)
+            .border(if (selected) 1.5.dp else 1.dp, borderColor, shape)
+            .clickable(onClick = onClick),
+    ) {
+        // Film canister DX color top band
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(5.dp)
+                .background(accentColor),
+        )
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(horizontal = 8.dp),
+            verticalArrangement = Arrangement.Center,
+            horizontalAlignment = Alignment.CenterHorizontally,
+        ) {
+            Text(
+                text = "FILTER",
+                color = PotatoMuted,
+                fontSize = 9.sp,
+                fontWeight = FontWeight.SemiBold,
+                letterSpacing = 1.sp,
+            )
+            Text(
+                text = filmName,
+                color = if (selected) PotatoAmber else PotatoCream,
+                fontSize = 11.sp,
+                fontWeight = FontWeight.SemiBold,
+                fontFamily = FontFamily.Monospace,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+    }
 }
 
 /**
