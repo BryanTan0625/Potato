@@ -15,6 +15,7 @@ import androidx.lifecycle.viewModelScope
 import app.potato.camera.camera.CameraController
 import app.potato.camera.camera.CameraProfile
 import app.potato.camera.camera.DeviceCapabilityProbe
+import app.potato.camera.camera.FlashMode
 import app.potato.camera.camera.Quality
 import app.potato.camera.data.PhotoEntity
 import app.potato.camera.data.PhotoRepository
@@ -77,6 +78,9 @@ class CameraViewModel(app: Application) : AndroidViewModel(app) {
     var ev by mutableFloatStateOf(0f)
         private set
     var zoom by mutableFloatStateOf(1f)
+        private set
+    /** Always starts at OFF on every fresh launch to prevent accidental flashes. */
+    var flashMode by mutableStateOf(FlashMode.OFF)
         private set
 
     /** Shutter is locked until BOTH 1.5 s film-advance delay AND full-resolution Rust render finish. */
@@ -174,6 +178,13 @@ class CameraViewModel(app: Application) : AndroidViewModel(app) {
         controller?.setZoom(value)
     }
 
+    fun cycleFlashMode() {
+        if (profile?.flashAvailable != true) return
+        val next = flashMode.next()
+        flashMode = next
+        controller?.setFlashMode(next)
+    }
+
     fun focusAt(normX: Float, normY: Float) {
         controller?.focusAndMeterAt(normX, normY)
     }
@@ -211,11 +222,8 @@ class CameraViewModel(app: Application) : AndroidViewModel(app) {
         }
 
         shutterBusy = true
-        shotCounter++
         val curSettings = settings.value
-        if (curSettings.shutterSound) {
-            shutterAudio.play()
-        }
+        val playSound = curSettings.shutterSound
         val shotQuality = curSettings.quality
         val shotEv = ev
         val shotLocation = if (curSettings.saveLocation) locationHelper.currentLocation() else null
@@ -223,7 +231,14 @@ class CameraViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch {
             val started = System.currentTimeMillis()
             try {
-                val image = c.capture()
+                val image = c.capture(
+                    onShutterFiring = {
+                        if (playSound) shutterAudio.play()
+                        viewModelScope.launch(Dispatchers.Main.immediate) {
+                            shotCounter++
+                        }
+                    }
+                )
                 val entity = withContext(Dispatchers.Default) {
                     repository.captureAndDevelop(
                         negativeBytes = image.bytes,

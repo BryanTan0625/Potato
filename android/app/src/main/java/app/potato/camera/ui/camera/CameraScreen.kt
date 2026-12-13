@@ -59,7 +59,9 @@ import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.pointer.pointerInput
@@ -75,6 +77,7 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import app.potato.camera.CameraViewModel
 import app.potato.camera.camera.CameraController
+import app.potato.camera.camera.FlashMode
 import app.potato.camera.camera.aspect
 import app.potato.camera.preview.FilmPreviewRenderer
 import app.potato.camera.ui.components.FilmPickerStrip
@@ -201,14 +204,27 @@ fun CameraScreen(vm: CameraViewModel) {
             .navigationBarsPadding(),
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
-        // 1. Top bar: Settings on top right
+        // 1. Top bar: Flash on top-left, Settings on top-right
         Row(
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(horizontal = 12.dp, vertical = 4.dp),
-            horizontalArrangement = Arrangement.End,
+            horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically,
         ) {
+            if (profile?.flashAvailable == true) {
+                IconButton(
+                    onClick = {
+                        view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                        vm.cycleFlashMode()
+                    },
+                ) {
+                    FlashModeIcon(mode = vm.flashMode)
+                }
+            } else {
+                Spacer(Modifier.size(48.dp))
+            }
+
             IconButton(onClick = { showSettings = true }) {
                 Icon(
                     imageVector = Icons.Outlined.Settings,
@@ -677,4 +693,75 @@ private fun GalleryButton(
 private fun formatEv(v: Float): String {
     if (abs(v) < 0.04f) return "0.0"
     return "%+.1f".format(v)
+}
+
+/**
+ * Custom geometric Flash icon for the top-left bar:
+ * - [FlashMode.OFF]: warm off-white lightning bolt with a clean diagonal slash.
+ * - [FlashMode.AUTO]: amber lightning bolt with a crisp "A" badge on the bottom-right.
+ * - [FlashMode.ON]: amber lightning bolt.
+ */
+@Composable
+private fun FlashModeIcon(
+    mode: FlashMode,
+    modifier: Modifier = Modifier,
+) {
+    val tint = if (mode == FlashMode.OFF) PotatoCream else PotatoAmber
+    Canvas(modifier = modifier.size(24.dp)) {
+        val w = size.width
+        val h = size.height
+        // Shift bolt slightly left in AUTO mode to make room for the "A" badge
+        val xShift = if (mode == FlashMode.AUTO) -w * 0.10f else 0f
+
+        val bolt = Path().apply {
+            moveTo(w * 0.58f + xShift, h * 0.08f)
+            lineTo(w * 0.24f + xShift, h * 0.54f)
+            lineTo(w * 0.48f + xShift, h * 0.54f)
+            lineTo(w * 0.40f + xShift, h * 0.92f)
+            lineTo(w * 0.76f + xShift, h * 0.44f)
+            lineTo(w * 0.52f + xShift, h * 0.44f)
+            close()
+        }
+        drawPath(path = bolt, color = tint)
+
+        when (mode) {
+            FlashMode.OFF -> {
+                // Dark cutout gap behind the slash so the diagonal slash reads cleanly across the bolt
+                drawLine(
+                    color = PotatoBlack,
+                    start = Offset(w * 0.16f, h * 0.18f),
+                    end = Offset(w * 0.84f, h * 0.84f),
+                    strokeWidth = 4.2.dp.toPx(),
+                    cap = StrokeCap.Round,
+                )
+                drawLine(
+                    color = tint,
+                    start = Offset(w * 0.16f, h * 0.18f),
+                    end = Offset(w * 0.84f, h * 0.84f),
+                    strokeWidth = 1.9.dp.toPx(),
+                    cap = StrokeCap.Round,
+                )
+            }
+
+            FlashMode.AUTO -> {
+                // Geometric "A" at bottom-right (x: 0.66..0.94, y: 0.56..0.92)
+                val stroke = Stroke(width = 1.65.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round)
+                val aPath = Path().apply {
+                    moveTo(w * 0.67f, h * 0.91f)
+                    lineTo(w * 0.80f, h * 0.56f)
+                    lineTo(w * 0.93f, h * 0.91f)
+                }
+                drawPath(path = aPath, color = tint, style = stroke)
+                drawLine(
+                    color = tint,
+                    start = Offset(w * 0.715f, h * 0.79f),
+                    end = Offset(w * 0.885f, h * 0.79f),
+                    strokeWidth = 1.55.dp.toPx(),
+                    cap = StrokeCap.Round,
+                )
+            }
+
+            FlashMode.ON -> Unit
+        }
+    }
 }

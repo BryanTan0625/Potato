@@ -6,6 +6,18 @@ import kotlin.math.abs
 
 enum class Quality(val label: String) { MAX("Max"), HIGH("High"), STANDARD("Standard") }
 
+enum class FlashMode(val label: String) {
+    OFF("Off"),
+    AUTO("Auto"),
+    ON("On");
+
+    fun next(): FlashMode = when (this) {
+        OFF -> AUTO
+        AUTO -> ON
+        ON -> OFF
+    }
+}
+
 /** What the still-capture stream looks like for the current quality + zoom. */
 data class CaptureConfig(
     val size: Size,

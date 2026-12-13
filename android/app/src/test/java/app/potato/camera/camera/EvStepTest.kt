@@ -30,6 +30,13 @@ class EvStepTest {
     }
 
     @Test
+    fun `flash mode cycles Off to Auto to On and back to Off`() {
+        assertEquals(FlashMode.AUTO, FlashMode.OFF.next())
+        assertEquals(FlashMode.ON, FlashMode.AUTO.next())
+        assertEquals(FlashMode.OFF, FlashMode.ON.next())
+    }
+
+    @Test
     fun `photo entity preserves fixed film stock and bumps revision on exposure re-edit`() {
         val original = PhotoEntity(
             id = "test-1",

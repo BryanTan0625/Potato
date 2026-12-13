@@ -56,6 +56,7 @@ object DeviceCapabilityProbe {
         val aeRange = c.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_RANGE)
         val aeStep = c.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_STEP)?.toFloat() ?: 0f
         val afModes = c.get(CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES)?.toSet() ?: emptySet()
+        val flashAvailable = c.get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
 
         val physical = c.physicalCameraIds
             .mapNotNull { pid -> runCatching { lensInfo(manager, pid) }.getOrNull() }
@@ -85,6 +86,7 @@ object DeviceCapabilityProbe {
             autoAf = CameraMetadata.CONTROL_AF_MODE_AUTO in afModes,
             maxAfRegions = c.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AF) ?: 0,
             maxAeRegions = c.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AE) ?: 0,
+            flashAvailable = flashAvailable,
         )
     }
 

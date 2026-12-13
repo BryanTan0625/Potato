@@ -11,6 +11,7 @@ import android.hardware.camera2.CameraManager
 import android.hardware.camera2.CameraMetadata
 import android.hardware.camera2.CaptureFailure
 import android.hardware.camera2.CaptureRequest
+import android.hardware.camera2.CaptureResult
 import android.hardware.camera2.TotalCaptureResult
 import android.hardware.camera2.params.MeteringRectangle
 import android.hardware.camera2.params.OutputConfiguration
@@ -70,9 +71,11 @@ class CameraController(context: Context, val profile: CameraProfile) {
     private var wantOpen = false
     private var pending: CompletableDeferred<CapturedImage>? = null
     private var pendingResult: TotalCaptureResult? = null
+    private var precaptureTimeoutRunnable: Runnable? = null
 
     // --- values written from UI thread ---
     @Volatile private var quality = Quality.MAX
+    @Volatile private var flashMode = FlashMode.OFF
     @Volatile private var ev = 0f
     @Volatile private var zoom = 1f
     @Volatile var deviceOrientation = 0
@@ -137,6 +140,11 @@ class CameraController(context: Context, val profile: CameraProfile) {
         handler.post { maybeReconfigure() }
     }
 
+    fun setFlashMode(value: FlashMode) {
+        flashMode = if (profile.flashAvailable) value else FlashMode.OFF
+        handler.post { updatePreview() }
+    }
+
     /**
      * Triggers tap-to-focus & spot/region AE metering at normalized portrait viewfinder coordinates `[0..1]`.
      */
@@ -185,10 +193,14 @@ class CameraController(context: Context, val profile: CameraProfile) {
         }
     }
 
-    /** Takes a still photo with the current settings. Suspends until the bytes are available. */
-    suspend fun capture(): CapturedImage = withTimeout(20_000) {
+    /**
+     * Takes a still photo with the current settings. Suspends until the bytes are available.
+     * [onShutterFiring] is invoked right when the main still capture request is submitted
+     * (after AE pre-flash metering completes when flash is enabled).
+     */
+    suspend fun capture(onShutterFiring: (() -> Unit)? = null): CapturedImage = withTimeout(20_000) {
         val deferred = CompletableDeferred<CapturedImage>()
-        handler.post { captureInternal(deferred) }
+        handler.post { captureInternal(deferred, onShutterFiring) }
         deferred.await()
     }
 
@@ -304,7 +316,17 @@ class CameraController(context: Context, val profile: CameraProfile) {
 
     private fun applyCommon(b: CaptureRequest.Builder, applyZoom: Boolean) {
         b.set(CaptureRequest.CONTROL_MODE, CameraMetadata.CONTROL_MODE_AUTO)
-        b.set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_ON)
+        val aeMode = if (!profile.flashAvailable) {
+            CameraMetadata.CONTROL_AE_MODE_ON
+        } else {
+            when (flashMode) {
+                FlashMode.OFF -> CameraMetadata.CONTROL_AE_MODE_ON
+                FlashMode.AUTO -> CameraMetadata.CONTROL_AE_MODE_ON_AUTO_FLASH
+                FlashMode.ON -> CameraMetadata.CONTROL_AE_MODE_ON_ALWAYS_FLASH
+            }
+        }
+        b.set(CaptureRequest.CONTROL_AE_MODE, aeMode)
+        b.set(CaptureRequest.FLASH_MODE, CameraMetadata.FLASH_MODE_OFF)
         when {
             manualFocusLocked && profile.autoAf ->
                 b.set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_AUTO)
@@ -363,18 +385,115 @@ class CameraController(context: Context, val profile: CameraProfile) {
         return Rect(a.centerX() - w / 2, a.centerY() - h / 2, a.centerX() + w / 2, a.centerY() + h / 2)
     }
 
-    private fun captureInternal(deferred: CompletableDeferred<CapturedImage>) {
+    private fun captureInternal(
+        deferred: CompletableDeferred<CapturedImage>,
+        onShutterFiring: (() -> Unit)?,
+    ) {
         val s = session
         val dev = device
         val r = reader
         val cfg = config
+        val ps = previewSurface
         if (s == null || dev == null || r == null || cfg == null) {
             deferred.completeExceptionally(IllegalStateException("Camera not ready"))
             return
         }
+        cancelPrecaptureTimeout()
         pending?.completeExceptionally(IllegalStateException("Superseded"))
         pending = deferred
         pendingResult = null
+
+        val useFlashPrecapture = profile.flashAvailable && flashMode != FlashMode.OFF && ps != null
+        if (!useFlashPrecapture) {
+            submitStillCapture(s, dev, r, cfg, onShutterFiring)
+            return
+        }
+
+        // Run Camera2 AE precapture metering sequence so the HAL fires a pre-flash to lock exposure & WB
+        try {
+            var fired = false
+            fun fireOnce() {
+                if (fired || pending !== deferred) return
+                fired = true
+                cancelPrecaptureTimeout()
+                // Restore clean repeating preview callback before firing the still capture
+                updatePreview()
+                val curSession = session
+                val curDev = device
+                val curReader = reader
+                val curCfg = config
+                if (curSession != null && curDev != null && curReader != null && curCfg != null) {
+                    submitStillCapture(curSession, curDev, curReader, curCfg, onShutterFiring)
+                } else {
+                    pending = null
+                    deferred.completeExceptionally(IllegalStateException("Camera closed during flash metering"))
+                }
+            }
+
+            var sawPrecapture = false
+            val precaptureListener = object : CameraCaptureSession.CaptureCallback() {
+                private fun checkAe(result: CaptureResult) {
+                    val aeState = result.get(CaptureResult.CONTROL_AE_STATE)
+                    if (aeState == null) {
+                        fireOnce()
+                        return
+                    }
+                    if (aeState == CaptureResult.CONTROL_AE_STATE_PRECAPTURE ||
+                        aeState == CaptureResult.CONTROL_AE_STATE_SEARCHING
+                    ) {
+                        sawPrecapture = true
+                    } else if (sawPrecapture ||
+                        aeState == CaptureResult.CONTROL_AE_STATE_CONVERGED ||
+                        aeState == CaptureResult.CONTROL_AE_STATE_FLASH_REQUIRED ||
+                        aeState == CaptureResult.CONTROL_AE_STATE_LOCKED
+                    ) {
+                        fireOnce()
+                    }
+                }
+
+                override fun onCaptureProgressed(
+                    session: CameraCaptureSession, request: CaptureRequest, partialResult: CaptureResult,
+                ) = checkAe(partialResult)
+
+                override fun onCaptureCompleted(
+                    session: CameraCaptureSession, request: CaptureRequest, result: TotalCaptureResult,
+                ) = checkAe(result)
+            }
+
+            // Observe AE state transitions on repeating preview while triggering AE precapture
+            val repeatReq = dev.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
+                addTarget(ps!!)
+                applyCommon(this, applyZoom = true)
+            }
+            s.setRepeatingRequest(repeatReq.build(), precaptureListener, handler)
+
+            val triggerReq = dev.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
+                addTarget(ps)
+                applyCommon(this, applyZoom = true)
+                set(CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER, CameraMetadata.CONTROL_AE_PRECAPTURE_TRIGGER_START)
+            }
+            s.capture(triggerReq.build(), precaptureListener, handler)
+
+            // Safety timeout (1.2 s) in case an OEM HAL skips emitting AE convergence states
+            val timeout = Runnable { fireOnce() }
+            precaptureTimeoutRunnable = timeout
+            handler.postDelayed(timeout, 1200L)
+        } catch (e: Exception) {
+            Log.w(TAG, "AE precapture trigger failed, falling back to direct still capture", e)
+            cancelPrecaptureTimeout()
+            submitStillCapture(s, dev, r, cfg, onShutterFiring)
+        }
+    }
+
+    private fun submitStillCapture(
+        s: CameraCaptureSession,
+        dev: CameraDevice,
+        r: ImageReader,
+        cfg: CaptureConfig,
+        onShutterFiring: (() -> Unit)?,
+    ) {
+        val deferred = pending ?: return
+        onShutterFiring?.invoke()
         try {
             val b = dev.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE)
             b.addTarget(r.surface)
@@ -406,6 +525,11 @@ class CameraController(context: Context, val profile: CameraProfile) {
         }
     }
 
+    private fun cancelPrecaptureTimeout() {
+        precaptureTimeoutRunnable?.let { handler.removeCallbacks(it) }
+        precaptureTimeoutRunnable = null
+    }
+
     private fun onImageAvailable(r: ImageReader) {
         val image = runCatching { r.acquireLatestImage() }.getOrNull() ?: return
         val bytes = try {
@@ -422,8 +546,8 @@ class CameraController(context: Context, val profile: CameraProfile) {
             CapturedImage(
                 bytes = bytes,
                 config = cfg,
-                iso = res?.get(android.hardware.camera2.CaptureResult.SENSOR_SENSITIVITY),
-                exposureTimeNs = res?.get(android.hardware.camera2.CaptureResult.SENSOR_EXPOSURE_TIME),
+                iso = res?.get(CaptureResult.SENSOR_SENSITIVITY),
+                exposureTimeNs = res?.get(CaptureResult.SENSOR_EXPOSURE_TIME),
             )
         )
     }
@@ -439,6 +563,7 @@ class CameraController(context: Context, val profile: CameraProfile) {
     }
 
     private fun closeSessionInternal() {
+        cancelPrecaptureTimeout()
         handler.removeCallbacks(reconfigureCheck)
         handler.removeCallbacks(clearFocusRunnable)
         focusRegion = null

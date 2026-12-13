@@ -41,6 +41,7 @@ data class CameraProfile(
     val autoAf: Boolean = true,
     val maxAfRegions: Int = 0,
     val maxAeRegions: Int = 0,
+    val flashAvailable: Boolean = false,
 ) {
     val ultraHdrSupported: Boolean get() = jpegRSizes.isNotEmpty()
     val evMin: Float get() = aeCompensationMin * aeCompensationStep
