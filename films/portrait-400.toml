@@ -1,0 +1,42 @@
+id = "portrait400"
+name = "Portrait 400"
+iso = 400
+kind = "color_negative"
+accent_hex = "#D89A5B"
+description = "Warm skin tones, gentle contrast, wide highlight latitude"
+
+[tone]
+toe = 0.20
+shoulder = 0.84
+contrast = 0.94
+black_lift = 0.012
+
+[color]
+matrix = [
+    [1.02, -0.03,  0.01],
+    [0.01,  0.98,  0.01],
+    [-0.01, 0.04,  0.97],
+]
+warmth = 0.055
+tint = 0.01
+saturation = 0.89
+skin_hue_shift = 0.018
+skin_sat = 0.96
+green_hue_shift = -0.045
+green_sat = 0.84
+blue_hue_shift = 0.030
+blue_sat = 0.90
+shadow_tint = [0.000, 0.010, 0.018]
+highlight_tint = [0.028, 0.014, -0.010]
+
+[grain]
+amount = 0.20
+size = 1.05
+
+[halation]
+amount = 0.10
+radius = 0.008
+threshold = 0.84
+
+[vignette]
+amount = 0.13

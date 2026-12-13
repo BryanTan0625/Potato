@@ -1,0 +1,42 @@
+id = "chrome100"
+name = "Chrome 100"
+iso = 100
+kind = "slide"
+accent_hex = "#4F8EC9"
+description = "Clean reversal slide film, cool neutral whites and deep blacks"
+
+[tone]
+toe = 0.28
+shoulder = 0.76
+contrast = 1.18
+black_lift = 0.003
+
+[color]
+matrix = [
+    [1.02, -0.02,  0.00],
+    [-0.01, 1.02, -0.01],
+    [0.00,  0.01,  1.03],
+]
+warmth = -0.030
+tint = -0.006
+saturation = 1.08
+skin_hue_shift = 0.005
+skin_sat = 0.98
+green_hue_shift = -0.015
+green_sat = 1.04
+blue_hue_shift = -0.010
+blue_sat = 1.14
+shadow_tint = [-0.006, 0.002, 0.018]
+highlight_tint = [-0.004, 0.004, 0.012]
+
+[grain]
+amount = 0.10
+size = 0.80
+
+[halation]
+amount = 0.05
+radius = 0.006
+threshold = 0.88
+
+[vignette]
+amount = 0.14

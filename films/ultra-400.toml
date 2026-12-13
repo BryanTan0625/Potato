@@ -1,0 +1,42 @@
+id = "ultra400"
+name = "Ultra 400"
+iso = 400
+kind = "color_negative"
+accent_hex = "#E56B38"
+description = "Punchy consumer color negative, vibrant blues and reds"
+
+[tone]
+toe = 0.24
+shoulder = 0.80
+contrast = 1.10
+black_lift = 0.014
+
+[color]
+matrix = [
+    [1.06, -0.04, -0.02],
+    [-0.01, 1.02, -0.01],
+    [-0.02, 0.01,  1.04],
+]
+warmth = 0.045
+tint = -0.005
+saturation = 1.16
+skin_hue_shift = 0.010
+skin_sat = 1.06
+green_hue_shift = -0.020
+green_sat = 1.05
+blue_hue_shift = -0.015
+blue_sat = 1.18
+shadow_tint = [0.000, 0.006, 0.022]
+highlight_tint = [0.026, 0.012, -0.008]
+
+[grain]
+amount = 0.25
+size = 1.12
+
+[halation]
+amount = 0.13
+radius = 0.009
+threshold = 0.82
+
+[vignette]
+amount = 0.16

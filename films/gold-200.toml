@@ -1,0 +1,42 @@
+id = "gold200"
+name = "Gold 200"
+iso = 200
+kind = "color_negative"
+accent_hex = "#F0B43C"
+description = "Golden warmth, nostalgic amber highlights, rich everyday colors"
+
+[tone]
+toe = 0.22
+shoulder = 0.82
+contrast = 1.04
+black_lift = 0.016
+
+[color]
+matrix = [
+    [1.05, -0.03, -0.02],
+    [0.02,  0.98,  0.00],
+    [-0.02, 0.03,  0.95],
+]
+warmth = 0.105
+tint = 0.012
+saturation = 1.06
+skin_hue_shift = 0.025
+skin_sat = 1.04
+green_hue_shift = 0.020
+green_sat = 0.95
+blue_hue_shift = 0.025
+blue_sat = 0.96
+shadow_tint = [0.014, 0.008, -0.004]
+highlight_tint = [0.045, 0.028, -0.022]
+
+[grain]
+amount = 0.18
+size = 1.00
+
+[halation]
+amount = 0.12
+radius = 0.009
+threshold = 0.82
+
+[vignette]
+amount = 0.16

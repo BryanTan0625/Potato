@@ -1,0 +1,277 @@
+package app.potato.camera.ui.settings
+
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
+import androidx.compose.material3.Text
+import androidx.compose.material3.rememberModalBottomSheetState
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import app.potato.camera.camera.CameraController
+import app.potato.camera.camera.CameraProfile
+import app.potato.camera.camera.Quality
+import app.potato.camera.camera.label
+import app.potato.camera.data.UserSettings
+import app.potato.camera.ui.theme.PotatoAmber
+import app.potato.camera.ui.theme.PotatoBlack
+import app.potato.camera.ui.theme.PotatoCream
+import app.potato.camera.ui.theme.PotatoMuted
+import app.potato.camera.ui.theme.PotatoSurface
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun SettingsAndCapabilitySheet(
+    settings: UserSettings,
+    onQualityChange: (Quality) -> Unit,
+    onShutterSoundChange: (Boolean) -> Unit,
+    onShowGridChange: (Boolean) -> Unit,
+    onSaveLocationChange: (Boolean) -> Unit,
+    profile: CameraProfile?,
+    cameraState: CameraController.State,
+    coreVersion: String,
+    onDismiss: () -> Unit,
+) {
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    var showHardwareSpecs by remember { mutableStateOf(false) }
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+        containerColor = PotatoSurface,
+        contentColor = PotatoCream,
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 20.dp, vertical = 8.dp),
+        ) {
+            Text(
+                text = "SETTINGS",
+                color = PotatoMuted,
+                fontSize = 11.sp,
+                fontWeight = FontWeight.Bold,
+                letterSpacing = 1.5.sp,
+            )
+            Spacer(Modifier.height(14.dp))
+
+            // 1. Quality (Max / High / Standard)
+            Text(text = "Image Quality", color = PotatoCream, fontSize = 15.sp, fontWeight = FontWeight.Medium)
+            Spacer(Modifier.height(3.dp))
+            Text(
+                text = "Relative to the active physical lens (Max shoots full sensor MP)",
+                color = PotatoMuted,
+                fontSize = 12.sp,
+            )
+            Spacer(Modifier.height(10.dp))
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Quality.entries.forEach { q ->
+                    val selected = q == settings.quality
+                    val shape = RoundedCornerShape(8.dp)
+                    Column(
+                        modifier = Modifier
+                            .weight(1f)
+                            .clip(shape)
+                            .background(if (selected) PotatoAmber else PotatoBlack)
+                            .border(1.dp, if (selected) PotatoAmber else PotatoMuted.copy(alpha = 0.35f), shape)
+                            .clickable { onQualityChange(q) }
+                            .padding(vertical = 10.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                    ) {
+                        Text(
+                            text = q.label,
+                            color = if (selected) PotatoBlack else PotatoCream,
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                    }
+                }
+            }
+
+            Spacer(Modifier.height(18.dp))
+            HorizontalDivider(color = PotatoMuted.copy(alpha = 0.16f))
+
+            // 2. Shutter sound on/off
+            SettingToggleRow(
+                title = "Shutter Sound",
+                subtitle = "Mechanical leaf shutter & film-wind audio",
+                checked = settings.shutterSound,
+                onCheckedChange = onShutterSoundChange,
+            )
+            HorizontalDivider(color = PotatoMuted.copy(alpha = 0.16f))
+
+            // 3. Grid lines on/off
+            SettingToggleRow(
+                title = "Grid Lines",
+                subtitle = "3×3 rule-of-thirds composition guide",
+                checked = settings.showGrid,
+                onCheckedChange = onShowGridChange,
+            )
+            HorizontalDivider(color = PotatoMuted.copy(alpha = 0.16f))
+
+            // 4. Save location GPS on/off
+            SettingToggleRow(
+                title = "Save Location",
+                subtitle = "Embed GPS coordinates into photo EXIF",
+                checked = settings.saveLocation,
+                onCheckedChange = onSaveLocationChange,
+            )
+            HorizontalDivider(color = PotatoMuted.copy(alpha = 0.16f))
+
+            Spacer(Modifier.height(12.dp))
+
+            // Collapsible Device Camera Capabilities inspector
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(8.dp))
+                    .clickable { showHardwareSpecs = !showHardwareSpecs }
+                    .padding(vertical = 8.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = "DEVICE CAMERA SPECS",
+                    color = PotatoMuted,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Bold,
+                    letterSpacing = 1.4.sp,
+                )
+                Text(
+                    text = if (showHardwareSpecs) "HIDE" else "SHOW",
+                    color = PotatoAmber,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    fontFamily = FontFamily.Monospace,
+                )
+            }
+
+            AnimatedVisibility(visible = showHardwareSpecs) {
+                Column(modifier = Modifier.padding(top = 6.dp)) {
+                    InfoRow("Rust Film Engine", "v$coreVersion")
+                    if (cameraState is CameraController.State.Ready) {
+                        InfoRow("Active Stream", cameraState.config.description)
+                        InfoRow("Preview Stream", "${cameraState.previewSize.width}×${cameraState.previewSize.height}")
+                    }
+
+                    if (profile != null) {
+                        InfoRow("Camera ID", "${profile.cameraId} (${profile.hardwareLevel})")
+                        InfoRow("Multi-Camera HAL", if (profile.isLogicalMultiCamera) "Yes (auto lens switch)" else "Single")
+                        InfoRow("Max Reported MP", "%.1f MP".format(profile.maxMegapixels))
+                        InfoRow(
+                            "Full-Sensor Mode",
+                            profile.maxResJpegSize?.label() ?: "Not exposed to 3rd-party apps",
+                        )
+                        InfoRow(
+                            "Ultra HDR (10-bit)",
+                            if (profile.ultraHdrSupported) "Supported (${profile.jpegRSizes.first().label()})"
+                            else "Not supported (using 8-bit JPEG)",
+                        )
+                        InfoRow("Zoom Range", "%.2fx – %.1fx".format(profile.zoomMin, profile.zoomMax))
+                        InfoRow("Hardware EV", "%+.1f .. %+.1f EV (step %.2f)".format(profile.evMin, profile.evMax, profile.aeCompensationStep))
+
+                        Spacer(Modifier.height(8.dp))
+                        Text(
+                            text = "Physical Lenses (${profile.physicalLenses.size})",
+                            color = PotatoCream,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                        Spacer(Modifier.height(4.dp))
+                        profile.physicalLenses.forEach { lens ->
+                            val res = (lens.maxResSize ?: lens.maxSize)?.label() ?: "stream hidden"
+                            InfoRow("Lens #${lens.id} (${"%.1f".format(lens.focalLengthMm)} mm)", res)
+                        }
+                    } else {
+                        Text(text = "No back camera profile available.", color = PotatoMuted, fontSize = 12.sp)
+                    }
+                }
+            }
+
+            Spacer(Modifier.height(26.dp))
+        }
+    }
+}
+
+@Composable
+private fun SettingToggleRow(
+    title: String,
+    subtitle: String,
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit,
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable { onCheckedChange(!checked) }
+            .padding(vertical = 12.dp),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
+            Text(text = title, color = PotatoCream, fontSize = 15.sp, fontWeight = FontWeight.Medium)
+            Spacer(Modifier.height(2.dp))
+            Text(text = subtitle, color = PotatoMuted, fontSize = 12.sp)
+        }
+        Switch(
+            checked = checked,
+            onCheckedChange = onCheckedChange,
+            colors = SwitchDefaults.colors(
+                checkedThumbColor = PotatoBlack,
+                checkedTrackColor = PotatoAmber,
+                uncheckedThumbColor = PotatoMuted,
+                uncheckedTrackColor = PotatoBlack,
+                uncheckedBorderColor = PotatoMuted.copy(alpha = 0.5f),
+            ),
+        )
+    }
+}
+
+@Composable
+private fun InfoRow(label: String, value: String) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(vertical = 3.dp),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(text = label, color = PotatoMuted, fontSize = 12.sp)
+        Text(
+            text = value,
+            color = PotatoCream,
+            fontSize = 12.sp,
+            fontFamily = FontFamily.Monospace,
+        )
+    }
+}

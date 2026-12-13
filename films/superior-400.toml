@@ -1,0 +1,42 @@
+id = "superior400"
+name = "Superior 400"
+iso = 400
+kind = "color_negative"
+accent_hex = "#4CA368"
+description = "Emerald shadow cast, magenta-warm highlights and lively street tones"
+
+[tone]
+toe = 0.22
+shoulder = 0.82
+contrast = 1.06
+black_lift = 0.016
+
+[color]
+matrix = [
+    [1.01, -0.02,  0.01],
+    [-0.01, 1.04, -0.03],
+    [0.00,  0.02,  0.98],
+]
+warmth = -0.018
+tint = -0.020
+saturation = 1.04
+skin_hue_shift = 0.008
+skin_sat = 0.98
+green_hue_shift = 0.035
+green_sat = 1.14
+blue_hue_shift = 0.030
+blue_sat = 1.05
+shadow_tint = [-0.010, 0.024, 0.008]
+highlight_tint = [0.022, -0.004, 0.010]
+
+[grain]
+amount = 0.24
+size = 1.08
+
+[halation]
+amount = 0.11
+radius = 0.008
+threshold = 0.83
+
+[vignette]
+amount = 0.15

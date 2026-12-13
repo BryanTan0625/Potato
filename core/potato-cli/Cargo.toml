@@ -1,0 +1,12 @@
+[package]
+name = "potato-cli"
+version = "0.2.0"
+edition = "2021"
+publish = false
+
+[[bin]]
+name = "potato-cli"
+path = "src/main.rs"
+
+[dependencies]
+potato-core = { path = "../potato-core" }

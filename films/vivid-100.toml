@@ -1,0 +1,42 @@
+id = "vivid100"
+name = "Vivid 100"
+iso = 100
+kind = "color_negative"
+accent_hex = "#C94A38"
+description = "Micro-fine grain, deep saturated reds and crisp cyan skies"
+
+[tone]
+toe = 0.24
+shoulder = 0.82
+contrast = 1.12
+black_lift = 0.006
+
+[color]
+matrix = [
+    [1.08, -0.06, -0.02],
+    [-0.02, 1.04, -0.02],
+    [-0.02, -0.02, 1.06],
+]
+warmth = 0.025
+tint = 0.015
+saturation = 1.22
+skin_hue_shift = -0.010
+skin_sat = 1.10
+green_hue_shift = -0.030
+green_sat = 1.14
+blue_hue_shift = 0.035
+blue_sat = 1.24
+shadow_tint = [-0.004, 0.004, 0.018]
+highlight_tint = [0.020, 0.008, -0.005]
+
+[grain]
+amount = 0.09
+size = 0.78
+
+[halation]
+amount = 0.08
+radius = 0.007
+threshold = 0.85
+
+[vignette]
+amount = 0.12

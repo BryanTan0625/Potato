@@ -1,0 +1,42 @@
+id = "cine800t"
+name = "Cine 800T"
+iso = 800
+kind = "cine"
+accent_hex = "#D9483B"
+description = "Tungsten motion-picture stock with remjet removed and glowing red halation"
+
+[tone]
+toe = 0.20
+shoulder = 0.85
+contrast = 1.02
+black_lift = 0.018
+
+[color]
+matrix = [
+    [0.96,  0.02,  0.02],
+    [0.00,  1.00,  0.00],
+    [-0.02, 0.04,  1.04],
+]
+warmth = -0.085
+tint = -0.012
+saturation = 0.98
+skin_hue_shift = 0.028
+skin_sat = 1.02
+green_hue_shift = -0.040
+green_sat = 0.92
+blue_hue_shift = 0.045
+blue_sat = 1.14
+shadow_tint = [-0.014, 0.014, 0.032]
+highlight_tint = [0.034, 0.012, -0.012]
+
+[grain]
+amount = 0.28
+size = 1.18
+
+[halation]
+amount = 0.42
+radius = 0.018
+threshold = 0.72
+
+[vignette]
+amount = 0.18

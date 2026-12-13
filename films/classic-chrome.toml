@@ -1,0 +1,42 @@
+id = "classic_chrome"
+name = "Classic Chrome"
+iso = 200
+kind = "color_negative"
+accent_hex = "#7B8C8E"
+description = "Documentary editorial look, muted saturation and crisp shadow gradation"
+
+[tone]
+toe = 0.27
+shoulder = 0.80
+contrast = 1.12
+black_lift = 0.014
+
+[color]
+matrix = [
+    [0.98,  0.01,  0.01],
+    [0.02,  0.97,  0.01],
+    [-0.01, 0.05,  0.96],
+]
+warmth = -0.012
+tint = -0.014
+saturation = 0.78
+skin_hue_shift = 0.022
+skin_sat = 0.88
+green_hue_shift = -0.065
+green_sat = 0.72
+blue_hue_shift = 0.055
+blue_sat = 0.84
+shadow_tint = [-0.006, 0.010, 0.014]
+highlight_tint = [0.016, 0.012, -0.006]
+
+[grain]
+amount = 0.16
+size = 0.95
+
+[halation]
+amount = 0.07
+radius = 0.007
+threshold = 0.86
+
+[vignette]
+amount = 0.15

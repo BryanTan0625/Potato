@@ -1,0 +1,61 @@
+package app.potato.camera.data
+
+import android.content.Context
+import androidx.datastore.preferences.core.booleanPreferencesKey
+import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.stringPreferencesKey
+import androidx.datastore.preferences.preferencesDataStore
+import app.potato.camera.camera.Quality
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.map
+
+private val Context.dataStore by preferencesDataStore(name = "potato_settings")
+
+data class UserSettings(
+    val quality: Quality = Quality.MAX,
+    val shutterSound: Boolean = true,
+    val showGrid: Boolean = false,
+    val saveLocation: Boolean = false,
+    val selectedFilmId: String = "portrait400",
+)
+
+class SettingsRepository(private val context: Context) {
+    private val keyQuality = stringPreferencesKey("quality")
+    private val keyShutterSound = booleanPreferencesKey("shutter_sound")
+    private val keyShowGrid = booleanPreferencesKey("show_grid")
+    private val keySaveLocation = booleanPreferencesKey("save_location")
+    private val keyFilmId = stringPreferencesKey("selected_film_id")
+
+    val settings: Flow<UserSettings> = context.dataStore.data.map { prefs ->
+        val q = prefs[keyQuality]?.let { raw ->
+            runCatching { Quality.valueOf(raw) }.getOrNull()
+        } ?: Quality.MAX
+        UserSettings(
+            quality = q,
+            shutterSound = prefs[keyShutterSound] ?: true,
+            showGrid = prefs[keyShowGrid] ?: false,
+            saveLocation = prefs[keySaveLocation] ?: false,
+            selectedFilmId = prefs[keyFilmId] ?: "portrait400",
+        )
+    }
+
+    suspend fun setQuality(quality: Quality) {
+        context.dataStore.edit { it[keyQuality] = quality.name }
+    }
+
+    suspend fun setShutterSound(enabled: Boolean) {
+        context.dataStore.edit { it[keyShutterSound] = enabled }
+    }
+
+    suspend fun setShowGrid(enabled: Boolean) {
+        context.dataStore.edit { it[keyShowGrid] = enabled }
+    }
+
+    suspend fun setSaveLocation(enabled: Boolean) {
+        context.dataStore.edit { it[keySaveLocation] = enabled }
+    }
+
+    suspend fun setSelectedFilmId(filmId: String) {
+        context.dataStore.edit { it[keyFilmId] = filmId }
+    }
+}

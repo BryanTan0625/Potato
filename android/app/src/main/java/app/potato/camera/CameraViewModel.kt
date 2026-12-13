@@ -1,0 +1,289 @@
+package app.potato.camera
+
+import android.app.Application
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.SurfaceTexture
+import android.util.Log
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import app.potato.camera.camera.CameraController
+import app.potato.camera.camera.CameraProfile
+import app.potato.camera.camera.DeviceCapabilityProbe
+import app.potato.camera.camera.Quality
+import app.potato.camera.data.PhotoEntity
+import app.potato.camera.data.PhotoRepository
+import app.potato.camera.data.SettingsRepository
+import app.potato.camera.data.UserSettings
+import app.potato.camera.util.AnalogShutterAudio
+import app.potato.camera.util.LocationHelper
+import app.potato.camera.util.StorageGuard
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import uniffi.potato_core.FilmInfo
+import uniffi.potato_core.PreviewLut
+import java.util.concurrent.ConcurrentHashMap
+
+sealed interface AppScreen {
+    data object Camera : AppScreen
+    data object Gallery : AppScreen
+    data class Viewer(val photoId: String) : AppScreen
+    data class Editor(val photoId: String) : AppScreen
+}
+
+class CameraViewModel(app: Application) : AndroidViewModel(app) {
+
+    val repository = PhotoRepository(app)
+    private val settingsRepo = SettingsRepository(app)
+    val locationHelper = LocationHelper(app)
+
+    val photos: StateFlow<List<PhotoEntity>> = repository.photos
+        .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+
+    val settings: StateFlow<UserSettings> = settingsRepo.settings
+        .stateIn(viewModelScope, SharingStarted.Eagerly, UserSettings())
+
+    val profile: CameraProfile? = runCatching { DeviceCapabilityProbe.probe(app) }
+        .onFailure { Log.e(TAG, "Probe failed", it) }.getOrNull()
+    val controller: CameraController? = profile?.let { CameraController(app, it) }
+    val coreVersion: String = runCatching { uniffi.potato_core.coreVersion() }
+        .getOrElse { "unavailable (${it.message})" }
+
+    val films: List<FilmInfo> = runCatching { uniffi.potato_core.listFilms() }
+        .onFailure { Log.e(TAG, "listFilms failed", it) }
+        .getOrDefault(emptyList())
+
+    private val lutCache = ConcurrentHashMap<String, PreviewLut>()
+
+    var screen by mutableStateOf<AppScreen>(AppScreen.Camera)
+        private set
+
+    var selectedFilm by mutableStateOf(films.firstOrNull())
+        private set
+    var currentPreviewLut by mutableStateOf(films.firstOrNull()?.let { loadLut(it.id) })
+        private set
+
+    var ev by mutableFloatStateOf(0f)
+        private set
+    var zoom by mutableFloatStateOf(1f)
+        private set
+
+    /** Shutter is locked until BOTH 1.5 s film-advance delay AND full-resolution Rust render finish. */
+    var shutterBusy by mutableStateOf(false)
+        private set
+    var isSavingEdit by mutableStateOf(false)
+        private set
+    var lastThumbnail by mutableStateOf<Bitmap?>(null)
+        private set
+    /** Increments whenever a newly developed photo finishes so the gallery thumbnail plays a developing fade. */
+    var developedCounter by mutableIntStateOf(0)
+        private set
+    var message by mutableStateOf<String?>(null)
+    /** Increments on every shot, drives the blackout flash in the UI. */
+    var shotCounter by mutableIntStateOf(0)
+        private set
+
+    private val shutterAudio = AnalogShutterAudio()
+
+    init {
+        viewModelScope.launch {
+            photos.collectLatest { list ->
+                val newest = list.firstOrNull()
+                lastThumbnail = if (newest != null) {
+                    withContext(Dispatchers.IO) { BitmapFactory.decodeFile(newest.thumbPath) }
+                } else {
+                    null
+                }
+            }
+        }
+
+        // Sync persisted DataStore preferences with CameraController, loaded film roll, and GPS helper
+        viewModelScope.launch {
+            settings.collectLatest { s ->
+                controller?.setQuality(s.quality)
+                val match = films.firstOrNull { it.id == s.selectedFilmId }
+                if (match != null && selectedFilm?.id != match.id) {
+                    applySelectedFilm(match)
+                }
+                if (s.saveLocation && locationHelper.hasPermission()) {
+                    locationHelper.startIfPermitted()
+                } else {
+                    locationHelper.stop()
+                }
+            }
+        }
+    }
+
+    fun openGallery() { screen = AppScreen.Gallery }
+    fun openCamera() { screen = AppScreen.Camera }
+    fun openViewer(photoId: String) { screen = AppScreen.Viewer(photoId) }
+    fun openEditor(photoId: String) { screen = AppScreen.Editor(photoId) }
+
+    fun onSurfaceTexture(st: SurfaceTexture) {
+        controller?.start(st)
+        if (settings.value.saveLocation) locationHelper.startIfPermitted()
+    }
+
+    fun onStop() {
+        controller?.stop()
+        locationHelper.stop()
+    }
+
+    fun selectFilm(film: FilmInfo) {
+        applySelectedFilm(film)
+        viewModelScope.launch { settingsRepo.setSelectedFilmId(film.id) }
+    }
+
+    private fun applySelectedFilm(film: FilmInfo) {
+        selectedFilm = film
+        viewModelScope.launch(Dispatchers.Default) {
+            val lut = loadLut(film.id)
+            withContext(Dispatchers.Main) {
+                if (selectedFilm?.id == film.id) {
+                    currentPreviewLut = lut
+                }
+            }
+        }
+    }
+
+    private fun loadLut(filmId: String): PreviewLut? =
+        lutCache.getOrPut(filmId) {
+            runCatching { uniffi.potato_core.filmPreviewLut(filmId) }
+                .onFailure { Log.e(TAG, "filmPreviewLut($filmId) failed", it) }
+                .getOrNull() ?: return null
+        }
+
+    fun updateEv(value: Float) {
+        ev = uniffi.potato_core.snapEv(value, profile?.evUiStep ?: (1f / 3f))
+        controller?.setEv(ev)
+    }
+
+    fun updateZoom(value: Float) {
+        zoom = value
+        controller?.setZoom(value)
+    }
+
+    fun focusAt(normX: Float, normY: Float) {
+        controller?.focusAndMeterAt(normX, normY)
+    }
+
+    fun updateQuality(value: Quality) {
+        controller?.setQuality(value)
+        viewModelScope.launch { settingsRepo.setQuality(value) }
+    }
+
+    fun updateShutterSound(enabled: Boolean) {
+        viewModelScope.launch { settingsRepo.setShutterSound(enabled) }
+    }
+
+    fun updateShowGrid(enabled: Boolean) {
+        viewModelScope.launch { settingsRepo.setShowGrid(enabled) }
+    }
+
+    fun updateSaveLocation(enabled: Boolean) {
+        viewModelScope.launch { settingsRepo.setSaveLocation(enabled) }
+        if (enabled) locationHelper.startIfPermitted() else locationHelper.stop()
+    }
+
+    fun setDeviceOrientation(degrees: Int) {
+        controller?.deviceOrientation = degrees
+    }
+
+    fun shoot() {
+        val c = controller ?: return
+        val film = selectedFilm ?: return
+        if (shutterBusy) return
+
+        if (!StorageGuard.hasEnoughSpace(getApplication())) {
+            message = "Low storage space — free at least 80 MB to shoot"
+            return
+        }
+
+        shutterBusy = true
+        shotCounter++
+        val curSettings = settings.value
+        if (curSettings.shutterSound) {
+            shutterAudio.play()
+        }
+        val shotQuality = curSettings.quality
+        val shotEv = ev
+        val shotLocation = if (curSettings.saveLocation) locationHelper.currentLocation() else null
+
+        viewModelScope.launch {
+            val started = System.currentTimeMillis()
+            try {
+                val image = c.capture()
+                val entity = withContext(Dispatchers.Default) {
+                    repository.captureAndDevelop(
+                        negativeBytes = image.bytes,
+                        film = film,
+                        captureEv = shotEv,
+                        quality = shotQuality,
+                        location = shotLocation,
+                    )
+                }
+                repository.persistNewPhoto(entity)
+                developedCounter++
+                Log.i(
+                    TAG,
+                    "Developed ${entity.width}x${entity.height} (HDR=${entity.negativeIsHdr}, " +
+                        "GPS=${shotLocation != null}) with ${film.name} -> ${entity.exportUri}"
+                )
+            } catch (e: Exception) {
+                Log.e(TAG, "Capture/develop failed", e)
+                message = "Capture failed: ${e.message}"
+            } finally {
+                val elapsed = System.currentTimeMillis() - started
+                if (elapsed < MIN_SHOT_INTERVAL_MS) delay(MIN_SHOT_INTERVAL_MS - elapsed)
+                shutterBusy = false
+            }
+        }
+    }
+
+    fun saveExposureEdit(photo: PhotoEntity, newEv: Float) {
+        if (isSavingEdit) return
+        isSavingEdit = true
+        val iso = films.firstOrNull { it.id == photo.filmId }?.iso?.toInt() ?: 400
+        viewModelScope.launch {
+            try {
+                withContext(Dispatchers.Default) {
+                    repository.reEditExposure(photo.id, newEv, iso)
+                }
+                screen = AppScreen.Viewer(photo.id)
+            } catch (e: Exception) {
+                Log.e(TAG, "Re-edit failed", e)
+                message = "Re-edit failed: ${e.message}"
+            } finally {
+                isSavingEdit = false
+            }
+        }
+    }
+
+    fun deletePhoto(photo: PhotoEntity) {
+        viewModelScope.launch(Dispatchers.IO) {
+            repository.delete(photo)
+        }
+    }
+
+    override fun onCleared() {
+        locationHelper.stop()
+        controller?.release()
+        shutterAudio.release()
+    }
+
+    companion object {
+        private const val TAG = "PotatoVM"
+        const val MIN_SHOT_INTERVAL_MS = 1500L
+    }
+}

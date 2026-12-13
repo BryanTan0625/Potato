@@ -1,0 +1,42 @@
+id = "portrait160"
+name = "Portrait 160"
+iso = 160
+kind = "color_negative"
+accent_hex = "#E2B47E"
+description = "Ultra-fine grain, neutral-warm pastel palette, smooth roll-off"
+
+[tone]
+toe = 0.16
+shoulder = 0.86
+contrast = 0.90
+black_lift = 0.010
+
+[color]
+matrix = [
+    [1.01, -0.02,  0.01],
+    [0.00,  0.99,  0.01],
+    [0.00,  0.03,  0.97],
+]
+warmth = 0.035
+tint = 0.008
+saturation = 0.84
+skin_hue_shift = 0.012
+skin_sat = 0.94
+green_hue_shift = -0.030
+green_sat = 0.82
+blue_hue_shift = 0.020
+blue_sat = 0.88
+shadow_tint = [0.002, 0.008, 0.012]
+highlight_tint = [0.020, 0.010, -0.006]
+
+[grain]
+amount = 0.11
+size = 0.82
+
+[halation]
+amount = 0.07
+radius = 0.007
+threshold = 0.86
+
+[vignette]
+amount = 0.10

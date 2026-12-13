@@ -1,0 +1,30 @@
+id = "mono400"
+name = "Mono 400"
+iso = 400
+kind = "bw"
+accent_hex = "#C8C4BC"
+description = "Classic high-contrast silver-rich black & white with punchy grit"
+
+[tone]
+toe = 0.30
+shoulder = 0.78
+contrast = 1.22
+black_lift = 0.012
+
+[color]
+monochrome = true
+bw_weights = [0.34, 0.54, 0.12]
+shadow_tint = [0.002, 0.001, -0.002]
+highlight_tint = [0.006, 0.004, -0.003]
+
+[grain]
+amount = 0.32
+size = 1.20
+
+[halation]
+amount = 0.06
+radius = 0.007
+threshold = 0.86
+
+[vignette]
+amount = 0.18
