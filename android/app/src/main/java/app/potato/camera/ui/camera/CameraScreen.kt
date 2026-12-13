@@ -37,7 +37,6 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Settings
@@ -70,7 +69,6 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -82,9 +80,9 @@ import app.potato.camera.camera.CameraController
 import app.potato.camera.camera.FlashMode
 import app.potato.camera.camera.aspect
 import app.potato.camera.preview.FilmPreviewRenderer
+import app.potato.camera.ui.components.FilmBoxArt
 import app.potato.camera.ui.components.FilmPickerStrip
 import app.potato.camera.ui.components.RulerWheel
-import app.potato.camera.ui.components.parseHexColor
 import app.potato.camera.ui.settings.SettingsAndCapabilitySheet
 import app.potato.camera.ui.theme.PotatoAmber
 import app.potato.camera.ui.theme.PotatoBlack
@@ -480,11 +478,11 @@ fun CameraScreen(vm: CameraViewModel) {
 
         Spacer(Modifier.height(6.dp))
 
-        // 5. Bottom bar: Gallery bottom-left, Shutter bottom-middle, Filter canister bottom-right
+        // 5. Bottom bar: Gallery (50×50) bottom-left, Shutter bottom-middle, Loaded Film Box (50×50) bottom-right
         Box(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 24.dp, vertical = 14.dp),
+                .padding(horizontal = 28.dp, vertical = 14.dp),
         ) {
             GalleryButton(
                 thumbnail = vm.lastThumbnail,
@@ -506,9 +504,8 @@ fun CameraScreen(vm: CameraViewModel) {
                 },
             )
 
-            FilterCanisterButton(
-                filmName = activeFilm?.name ?: "Film",
-                accentColor = activeFilm?.accentHex?.let { parseHexColor(it) } ?: PotatoAmber,
+            FilterBoxButton(
+                filmId = activeFilm?.id ?: "portrait400",
                 selected = activeControl == ActiveControl.FILTER,
                 modifier = Modifier.align(Alignment.CenterEnd),
                 onClick = {
@@ -710,55 +707,32 @@ private fun formatEv(v: Float): String {
 }
 
 @Composable
-private fun FilterCanisterButton(
-    filmName: String,
-    accentColor: Color,
+private fun FilterBoxButton(
+    filmId: String,
     selected: Boolean,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val shape = RoundedCornerShape(10.dp)
-    val borderColor = if (selected) PotatoAmber else PotatoMuted.copy(alpha = 0.35f)
-    Column(
+    val outerShape = RoundedCornerShape(10.dp)
+    Box(
         modifier = modifier
-            .width(88.dp)
-            .height(50.dp)
-            .clip(shape)
-            .background(if (selected) Color(0xFF231F1C) else PotatoSurface)
-            .border(if (selected) 1.5.dp else 1.dp, borderColor, shape)
-            .clickable(onClick = onClick),
+            .size(50.dp)
+            .clip(outerShape)
+            .border(
+                width = if (selected) 2.dp else 1.dp,
+                color = if (selected) PotatoAmber else PotatoMuted.copy(alpha = 0.35f),
+                shape = outerShape,
+            )
+            .clickable(onClick = onClick)
+            .padding(if (selected) 2.5.dp else 1.5.dp),
+        contentAlignment = Alignment.Center,
     ) {
-        // Film canister DX color top band
-        Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(5.dp)
-                .background(accentColor),
+        FilmBoxArt(
+            filmId = filmId,
+            compact = true,
+            cornerRadius = 8.dp,
+            modifier = Modifier.fillMaxSize(),
         )
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(horizontal = 8.dp),
-            verticalArrangement = Arrangement.Center,
-            horizontalAlignment = Alignment.CenterHorizontally,
-        ) {
-            Text(
-                text = "FILTER",
-                color = PotatoMuted,
-                fontSize = 9.sp,
-                fontWeight = FontWeight.SemiBold,
-                letterSpacing = 1.sp,
-            )
-            Text(
-                text = filmName,
-                color = if (selected) PotatoAmber else PotatoCream,
-                fontSize = 11.sp,
-                fontWeight = FontWeight.SemiBold,
-                fontFamily = FontFamily.Monospace,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-        }
     }
 }
 
