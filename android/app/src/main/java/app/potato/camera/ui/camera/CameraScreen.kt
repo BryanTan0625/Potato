@@ -107,6 +107,10 @@ fun CameraScreen(vm: CameraViewModel) {
     val settings by vm.settings.collectAsState()
 
     var activeControl by remember { mutableStateOf<ActiveControl?>(null) }
+    var lastNonNullControl by remember { mutableStateOf<ActiveControl?>(null) }
+    LaunchedEffect(activeControl) {
+        if (activeControl != null) lastNonNullControl = activeControl
+    }
     var showSettings by remember { mutableStateOf(false) }
     var showBlackout by remember { mutableStateOf(false) }
     var focusPoint by remember { mutableStateOf<FocusPoint?>(null) }
@@ -368,7 +372,7 @@ fun CameraScreen(vm: CameraViewModel) {
                 }
                 Box(
                     modifier = Modifier
-                        .align(Alignment.BottomCenter)
+                        .align(Alignment.TopCenter)
                         .padding(12.dp)
                         .clip(RoundedCornerShape(8.dp))
                         .background(PotatoSurface.copy(alpha = 0.92f))
@@ -377,59 +381,66 @@ fun CameraScreen(vm: CameraViewModel) {
                     Text(text = msg, color = PotatoDanger, fontSize = 12.sp)
                 }
             }
-        }
 
-        // 3. Active adjustment wheel / canister strip
-        AnimatedVisibility(
-            visible = activeControl != null,
-            enter = fadeIn(tween(140)),
-            exit = fadeOut(tween(140)),
-        ) {
-            Box(
+            // 3. Active adjustment wheel / canister strip — floats as an overlay at the bottom
+            //    of the viewfinder area so the live view never shifts or resizes when opened.
+            androidx.compose.animation.AnimatedVisibility(
+                visible = activeControl != null,
+                enter = fadeIn(tween(140)),
+                exit = fadeOut(tween(140)),
                 modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(vertical = 6.dp),
-                contentAlignment = Alignment.Center,
+                    .align(Alignment.BottomCenter)
+                    .fillMaxWidth(),
             ) {
-                when (activeControl) {
-                    ActiveControl.FILTER -> {
-                        FilmPickerStrip(
-                            films = vm.films,
-                            selectedFilmId = vm.selectedFilm?.id.orEmpty(),
-                            onSelect = { vm.selectFilm(it) },
-                        )
-                    }
-                    ActiveControl.EV -> {
-                        if (profile != null && profile.aeCompensationMax > profile.aeCompensationMin) {
-                            RulerWheel(
-                                value = vm.ev,
-                                min = profile.evMin,
-                                max = profile.evMax,
-                                step = profile.evUiStep,
-                                defaultValue = 0f,
-                                onValueChange = { vm.updateEv(it) },
-                                formatValue = { v -> formatEv(v) },
-                                modifier = Modifier.padding(horizontal = 16.dp),
-                            )
-                        } else {
-                            Text("EV control not supported on this device", color = PotatoMuted, fontSize = 12.sp)
-                        }
-                    }
-                    ActiveControl.ZOOM -> {
-                        if (profile != null && profile.zoomMax > profile.zoomMin) {
-                            RulerWheel(
-                                value = vm.zoom,
-                                min = profile.zoomMin,
-                                max = profile.zoomMax,
-                                logarithmic = true,
-                                defaultValue = 1f,
-                                onValueChange = { vm.updateZoom(it) },
-                                formatValue = { v -> "%.1f×".format(v) },
-                                modifier = Modifier.padding(horizontal = 16.dp),
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 8.dp, vertical = 6.dp)
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(PotatoBlack.copy(alpha = 0.80f))
+                        .padding(vertical = 8.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    when (activeControl ?: lastNonNullControl) {
+                        ActiveControl.FILTER -> {
+                            FilmPickerStrip(
+                                films = vm.films,
+                                selectedFilmId = vm.selectedFilm?.id.orEmpty(),
+                                onSelect = { vm.selectFilm(it) },
                             )
                         }
+                        ActiveControl.EV -> {
+                            if (profile != null && profile.aeCompensationMax > profile.aeCompensationMin) {
+                                RulerWheel(
+                                    value = vm.ev,
+                                    min = profile.evMin,
+                                    max = profile.evMax,
+                                    step = profile.evUiStep,
+                                    defaultValue = 0f,
+                                    onValueChange = { vm.updateEv(it) },
+                                    formatValue = { v -> formatEv(v) },
+                                    modifier = Modifier.padding(horizontal = 16.dp),
+                                )
+                            } else {
+                                Text("EV control not supported on this device", color = PotatoMuted, fontSize = 12.sp)
+                            }
+                        }
+                        ActiveControl.ZOOM -> {
+                            if (profile != null && profile.zoomMax > profile.zoomMin) {
+                                RulerWheel(
+                                    value = vm.zoom,
+                                    min = profile.zoomMin,
+                                    max = profile.zoomMax,
+                                    logarithmic = true,
+                                    defaultValue = 1f,
+                                    onValueChange = { vm.updateZoom(it) },
+                                    formatValue = { v -> "%.1f×".format(v) },
+                                    modifier = Modifier.padding(horizontal = 16.dp),
+                                )
+                            }
+                        }
+                        null -> {}
                     }
-                    null -> {}
                 }
             }
         }
