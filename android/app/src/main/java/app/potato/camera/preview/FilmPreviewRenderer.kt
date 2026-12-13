@@ -62,7 +62,9 @@ class FilmPreviewRenderer(
 
     fun setFilmLut(lut: PreviewLut) {
         pendingLut = lut
-        requestRender()
+        if (surfaceTexture != null) {
+            requestRender()
+        }
     }
 
     override fun onSurfaceCreated(gl: GL10?, config: EGLConfig?) {

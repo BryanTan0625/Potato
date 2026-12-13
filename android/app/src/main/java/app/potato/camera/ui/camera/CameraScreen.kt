@@ -264,11 +264,11 @@ fun CameraScreen(vm: CameraViewModel) {
                                     surfaceTextureRef = st
                                     vm.onSurfaceTexture(st)
                                 },
-                                requestRender = { requestRender() },
+                                requestRender = { runCatching { requestRender() } },
                             )
-                            vm.currentPreviewLut?.let { renderer.setFilmLut(it) }
                             setRenderer(renderer)
                             renderMode = GLSurfaceView.RENDERMODE_WHEN_DIRTY
+                            vm.currentPreviewLut?.let { renderer.setFilmLut(it) }
                             rendererRef = renderer
                             glViewRef = this
                         }
