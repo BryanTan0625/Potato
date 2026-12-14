@@ -25,12 +25,10 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import app.potato.camera.ui.theme.PotatoAmber
-import app.potato.camera.ui.theme.PotatoCream
-import app.potato.camera.ui.theme.PotatoMuted
+import app.potato.camera.ui.theme.PotatoTheme
 import kotlin.math.abs
-import kotlin.math.ln
 import kotlin.math.exp
+import kotlin.math.ln
 import kotlin.math.roundToInt
 
 /**
@@ -52,6 +50,7 @@ fun RulerWheel(
     /** Double-tap resets to [defaultValue] when provided. */
     defaultValue: Float? = null,
 ) {
+    val colors = PotatoTheme.colors
     val view = LocalView.current
     val density = LocalDensity.current
     val currentVal by rememberUpdatedState(value)
@@ -87,7 +86,7 @@ fun RulerWheel(
     ) {
         Text(
             text = formatValue(value),
-            color = PotatoAmber,
+            color = colors.accent,
             fontSize = 13.sp,
             fontWeight = FontWeight.SemiBold,
             fontFamily = FontFamily.Monospace,
@@ -171,7 +170,7 @@ fun RulerWheel(
                     isMajor -> 10.dp.toPx()
                     else -> 6.dp.toPx()
                 }
-                val color = if (isZero) PotatoCream.copy(alpha = alpha) else PotatoMuted.copy(alpha = alpha)
+                val color = if (isZero) colors.onBackground.copy(alpha = alpha) else colors.muted.copy(alpha = alpha)
                 val stroke = if (isMajor) 2.dp.toPx() else 1.2.dp.toPx()
 
                 drawLine(
@@ -184,7 +183,7 @@ fun RulerWheel(
 
             // Fixed center indicator needle
             drawLine(
-                color = PotatoAmber,
+                color = colors.accent,
                 start = Offset(centerX, midY - 16.dp.toPx()),
                 end = Offset(centerX, midY + 16.dp.toPx()),
                 strokeWidth = 2.5.dp.toPx(),

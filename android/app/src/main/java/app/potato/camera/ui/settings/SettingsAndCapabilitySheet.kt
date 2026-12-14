@@ -29,6 +29,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -38,16 +39,14 @@ import app.potato.camera.camera.CameraProfile
 import app.potato.camera.camera.Quality
 import app.potato.camera.camera.label
 import app.potato.camera.data.UserSettings
-import app.potato.camera.ui.theme.PotatoAmber
-import app.potato.camera.ui.theme.PotatoBlack
-import app.potato.camera.ui.theme.PotatoCream
-import app.potato.camera.ui.theme.PotatoMuted
-import app.potato.camera.ui.theme.PotatoSurface
+import app.potato.camera.ui.theme.PotatoTheme
+import app.potato.camera.ui.theme.ThemeMode
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun SettingsAndCapabilitySheet(
     settings: UserSettings,
+    onThemeModeChange: (ThemeMode) -> Unit,
     onQualityChange: (Quality) -> Unit,
     onShutterSoundChange: (Boolean) -> Unit,
     onShowGridChange: (Boolean) -> Unit,
@@ -57,14 +56,15 @@ fun SettingsAndCapabilitySheet(
     coreVersion: String,
     onDismiss: () -> Unit,
 ) {
+    val colors = PotatoTheme.colors
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     var showHardwareSpecs by remember { mutableStateOf(false) }
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = sheetState,
-        containerColor = PotatoSurface,
-        contentColor = PotatoCream,
+        containerColor = colors.elevatedSurface,
+        contentColor = colors.onBackground,
     ) {
         Column(
             modifier = Modifier
@@ -74,79 +74,90 @@ fun SettingsAndCapabilitySheet(
         ) {
             Text(
                 text = "SETTINGS",
-                color = PotatoMuted,
+                color = colors.muted,
                 fontSize = 11.sp,
                 fontWeight = FontWeight.Bold,
                 letterSpacing = 1.5.sp,
             )
             Spacer(Modifier.height(14.dp))
 
-            // 1. Quality (Max / High / Standard)
-            Text(text = "Image Quality", color = PotatoCream, fontSize = 15.sp, fontWeight = FontWeight.Medium)
+            // 1. Theme (Dark / Light / System)
+            Text(
+                text = "Theme",
+                color = colors.onBackground,
+                fontSize = 15.sp,
+                fontWeight = FontWeight.Medium,
+            )
             Spacer(Modifier.height(3.dp))
             Text(
-                text = "Relative to the active physical lens (Max shoots full sensor MP)",
-                color = PotatoMuted,
+                text = "Switch between darkroom, clean daylight, or system appearance",
+                color = colors.muted,
                 fontSize = 12.sp,
             )
             Spacer(Modifier.height(10.dp))
 
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                Quality.entries.forEach { q ->
-                    val selected = q == settings.quality
-                    val shape = RoundedCornerShape(8.dp)
-                    Column(
-                        modifier = Modifier
-                            .weight(1f)
-                            .clip(shape)
-                            .background(if (selected) PotatoAmber else PotatoBlack)
-                            .border(1.dp, if (selected) PotatoAmber else PotatoMuted.copy(alpha = 0.35f), shape)
-                            .clickable { onQualityChange(q) }
-                            .padding(vertical = 10.dp),
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                    ) {
-                        Text(
-                            text = q.label,
-                            color = if (selected) PotatoBlack else PotatoCream,
-                            fontSize = 14.sp,
-                            fontWeight = FontWeight.SemiBold,
-                        )
-                    }
-                }
-            }
+            SegmentedOptionRow(
+                options = ThemeMode.entries,
+                selectedOption = settings.themeMode,
+                label = { it.label },
+                onSelect = onThemeModeChange,
+            )
 
             Spacer(Modifier.height(18.dp))
-            HorizontalDivider(color = PotatoMuted.copy(alpha = 0.16f))
+            HorizontalDivider(color = colors.muted.copy(alpha = 0.16f))
+            Spacer(Modifier.height(14.dp))
 
-            // 2. Shutter sound on/off
+            // 2. Quality (Max / High / Standard)
+            Text(
+                text = "Image Quality",
+                color = colors.onBackground,
+                fontSize = 15.sp,
+                fontWeight = FontWeight.Medium,
+            )
+            Spacer(Modifier.height(3.dp))
+            Text(
+                text = "Relative to the active physical lens (Max shoots full sensor MP)",
+                color = colors.muted,
+                fontSize = 12.sp,
+            )
+            Spacer(Modifier.height(10.dp))
+
+            SegmentedOptionRow(
+                options = Quality.entries,
+                selectedOption = settings.quality,
+                label = { it.label },
+                onSelect = onQualityChange,
+            )
+
+            Spacer(Modifier.height(18.dp))
+            HorizontalDivider(color = colors.muted.copy(alpha = 0.16f))
+
+            // 3. Shutter sound on/off
             SettingToggleRow(
                 title = "Shutter Sound",
                 subtitle = "Mechanical leaf shutter & film-wind audio",
                 checked = settings.shutterSound,
                 onCheckedChange = onShutterSoundChange,
             )
-            HorizontalDivider(color = PotatoMuted.copy(alpha = 0.16f))
+            HorizontalDivider(color = colors.muted.copy(alpha = 0.16f))
 
-            // 3. Grid lines on/off
+            // 4. Grid lines on/off
             SettingToggleRow(
                 title = "Grid Lines",
                 subtitle = "3×3 rule-of-thirds composition guide",
                 checked = settings.showGrid,
                 onCheckedChange = onShowGridChange,
             )
-            HorizontalDivider(color = PotatoMuted.copy(alpha = 0.16f))
+            HorizontalDivider(color = colors.muted.copy(alpha = 0.16f))
 
-            // 4. Save location GPS on/off
+            // 5. Save location GPS on/off
             SettingToggleRow(
                 title = "Save Location",
                 subtitle = "Embed GPS coordinates into photo EXIF",
                 checked = settings.saveLocation,
                 onCheckedChange = onSaveLocationChange,
             )
-            HorizontalDivider(color = PotatoMuted.copy(alpha = 0.16f))
+            HorizontalDivider(color = colors.muted.copy(alpha = 0.16f))
 
             Spacer(Modifier.height(12.dp))
 
@@ -162,14 +173,14 @@ fun SettingsAndCapabilitySheet(
             ) {
                 Text(
                     text = "DEVICE CAMERA SPECS",
-                    color = PotatoMuted,
+                    color = colors.muted,
                     fontSize = 11.sp,
                     fontWeight = FontWeight.Bold,
                     letterSpacing = 1.4.sp,
                 )
                 Text(
                     text = if (showHardwareSpecs) "HIDE" else "SHOW",
-                    color = PotatoAmber,
+                    color = colors.accent,
                     fontSize = 11.sp,
                     fontWeight = FontWeight.SemiBold,
                     fontFamily = FontFamily.Monospace,
@@ -203,7 +214,7 @@ fun SettingsAndCapabilitySheet(
                         Spacer(Modifier.height(8.dp))
                         Text(
                             text = "Physical Lenses (${profile.physicalLenses.size})",
-                            color = PotatoCream,
+                            color = colors.onBackground,
                             fontSize = 12.sp,
                             fontWeight = FontWeight.SemiBold,
                         )
@@ -213,12 +224,52 @@ fun SettingsAndCapabilitySheet(
                             InfoRow("Lens #${lens.id} (${"%.1f".format(lens.focalLengthMm)} mm)", res)
                         }
                     } else {
-                        Text(text = "No back camera profile available.", color = PotatoMuted, fontSize = 12.sp)
+                        Text(text = "No back camera profile available.", color = colors.muted, fontSize = 12.sp)
                     }
                 }
             }
 
             Spacer(Modifier.height(26.dp))
+        }
+    }
+}
+
+@Composable
+private fun <T> SegmentedOptionRow(
+    options: List<T>,
+    selectedOption: T,
+    label: (T) -> String,
+    onSelect: (T) -> Unit,
+) {
+    val colors = PotatoTheme.colors
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        options.forEach { option ->
+            val selected = option == selectedOption
+            val shape = RoundedCornerShape(8.dp)
+            Column(
+                modifier = Modifier
+                    .weight(1f)
+                    .clip(shape)
+                    .background(if (selected) colors.accentFill else colors.sheetControlSurface)
+                    .border(
+                        width = 1.dp,
+                        color = if (selected) colors.accentFill else colors.muted.copy(alpha = 0.35f),
+                        shape = shape,
+                    )
+                    .clickable { onSelect(option) }
+                    .padding(vertical = 10.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+            ) {
+                Text(
+                    text = label(option),
+                    color = if (selected) colors.onAccentFill else colors.onBackground,
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.SemiBold,
+                )
+            }
         }
     }
 }
@@ -230,6 +281,7 @@ private fun SettingToggleRow(
     checked: Boolean,
     onCheckedChange: (Boolean) -> Unit,
 ) {
+    val colors = PotatoTheme.colors
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -239,19 +291,19 @@ private fun SettingToggleRow(
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
-            Text(text = title, color = PotatoCream, fontSize = 15.sp, fontWeight = FontWeight.Medium)
+            Text(text = title, color = colors.onBackground, fontSize = 15.sp, fontWeight = FontWeight.Medium)
             Spacer(Modifier.height(2.dp))
-            Text(text = subtitle, color = PotatoMuted, fontSize = 12.sp)
+            Text(text = subtitle, color = colors.muted, fontSize = 12.sp)
         }
         Switch(
             checked = checked,
             onCheckedChange = onCheckedChange,
             colors = SwitchDefaults.colors(
-                checkedThumbColor = PotatoBlack,
-                checkedTrackColor = PotatoAmber,
-                uncheckedThumbColor = PotatoMuted,
-                uncheckedTrackColor = PotatoBlack,
-                uncheckedBorderColor = PotatoMuted.copy(alpha = 0.5f),
+                checkedThumbColor = if (colors.isDark) colors.onAccentFill else Color.White,
+                checkedTrackColor = if (colors.isDark) colors.accentFill else colors.accent,
+                uncheckedThumbColor = colors.muted,
+                uncheckedTrackColor = colors.sheetControlSurface,
+                uncheckedBorderColor = colors.muted.copy(alpha = 0.45f),
             ),
         )
     }
@@ -259,6 +311,7 @@ private fun SettingToggleRow(
 
 @Composable
 private fun InfoRow(label: String, value: String) {
+    val colors = PotatoTheme.colors
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -266,10 +319,10 @@ private fun InfoRow(label: String, value: String) {
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Text(text = label, color = PotatoMuted, fontSize = 12.sp)
+        Text(text = label, color = colors.muted, fontSize = 12.sp)
         Text(
             text = value,
-            color = PotatoCream,
+            color = colors.onBackground,
             fontSize = 12.sp,
             fontFamily = FontFamily.Monospace,
         )

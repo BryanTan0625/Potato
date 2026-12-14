@@ -28,7 +28,8 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.unit.dp
-import app.potato.camera.ui.theme.PotatoAmber
+import app.potato.camera.ui.theme.DarkPotatoColors
+import app.potato.camera.ui.theme.PotatoTheme
 import uniffi.potato_core.FilmInfo
 
 /**
@@ -41,6 +42,7 @@ fun FilmPickerStrip(
     onSelect: (FilmInfo) -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    val colors = PotatoTheme.colors
     val view = LocalView.current
     val listState = rememberLazyListState()
 
@@ -80,7 +82,7 @@ fun FilmPickerStrip(
                     .then(
                         if (selected) {
                             Modifier
-                                .border(2.dp, PotatoAmber, ringShape)
+                                .border(2.dp, colors.accent, ringShape)
                                 .padding(2.5.dp)
                         } else {
                             Modifier.padding(2.5.dp)
@@ -112,5 +114,5 @@ fun parseHexColor(hex: String): Color {
     return runCatching {
         val rgb = clean.toLong(16)
         Color(0xFF000000 or rgb)
-    }.getOrDefault(PotatoAmber)
+    }.getOrDefault(DarkPotatoColors.accent)
 }

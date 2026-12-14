@@ -119,7 +119,8 @@ class PhotoRepository(context: Context) {
         val thumbFile = File(existing.thumbPath)
         val tempOut = File(tempDir, "reedit_${existing.id}.jpg")
 
-        val snappedEv = uniffi.potato_core.snapEv(newEditEv.coerceIn(-2f, 2f), 1f / 3f)
+        val clampedEv = newEditEv.coerceIn(-2f, 2f)
+        val snappedEv = if (abs(clampedEv) < 0.01f) 0f else uniffi.potato_core.snapEv(clampedEv, 0.01f)
 
         try {
             val renderOut = uniffi.potato_core.render(

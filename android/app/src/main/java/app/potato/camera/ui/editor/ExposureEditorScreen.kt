@@ -43,12 +43,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import app.potato.camera.data.PhotoEntity
 import app.potato.camera.ui.components.RulerWheel
-import app.potato.camera.ui.theme.PotatoAmber
-import app.potato.camera.ui.theme.PotatoBlack
-import app.potato.camera.ui.theme.PotatoCream
-import app.potato.camera.ui.theme.PotatoDanger
-import app.potato.camera.ui.theme.PotatoMuted
-import app.potato.camera.ui.theme.PotatoSurface
+import app.potato.camera.ui.theme.PotatoTheme
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.collectLatest
@@ -70,6 +65,7 @@ fun ExposureEditorScreen(
     onSave: (Float) -> Unit,
 ) {
     BackHandler(enabled = !isSaving, onBack = onCancel)
+    val colors = PotatoTheme.colors
 
     var draftEv by remember(photo.id) { mutableFloatStateOf(photo.editEv) }
     var session by remember(photo.id) { mutableStateOf<EditSession?>(null) }
@@ -134,7 +130,7 @@ fun ExposureEditorScreen(
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .background(PotatoBlack)
+            .background(colors.background)
             .statusBarsPadding()
             .navigationBarsPadding(),
         horizontalAlignment = Alignment.CenterHorizontally,
@@ -148,20 +144,20 @@ fun ExposureEditorScreen(
             verticalAlignment = Alignment.CenterVertically,
         ) {
             TextButton(onClick = onCancel, enabled = !isSaving) {
-                Text("Cancel", color = PotatoMuted, fontSize = 14.sp)
+                Text("Cancel", color = colors.muted, fontSize = 14.sp)
             }
 
             Column(horizontalAlignment = Alignment.CenterHorizontally) {
                 Text(
                     text = photo.filmName.uppercase(),
-                    color = PotatoCream,
+                    color = colors.onBackground,
                     fontSize = 13.sp,
                     fontWeight = FontWeight.SemiBold,
                     letterSpacing = 1.2.sp,
                 )
                 Text(
                     text = if (photo.negativeIsHdr) "10-BIT HDR NEGATIVE" else "DIGITAL NEGATIVE",
-                    color = if (photo.negativeIsHdr) PotatoAmber else PotatoMuted,
+                    color = if (photo.negativeIsHdr) colors.accent else colors.muted,
                     fontSize = 9.sp,
                     fontFamily = FontFamily.Monospace,
                 )
@@ -170,7 +166,7 @@ fun ExposureEditorScreen(
             if (isSaving) {
                 Box(modifier = Modifier.padding(horizontal = 16.dp)) {
                     CircularProgressIndicator(
-                        color = PotatoAmber,
+                        color = colors.accent,
                         strokeWidth = 2.dp,
                         modifier = Modifier.size(20.dp),
                     )
@@ -180,13 +176,13 @@ fun ExposureEditorScreen(
                 Box(
                     modifier = Modifier
                         .clip(shape)
-                        .background(PotatoAmber)
+                        .background(colors.accentFill)
                         .clickable(enabled = session != null && !isSaving) { onSave(draftEv) }
                         .padding(horizontal = 16.dp, vertical = 7.dp),
                 ) {
                     Text(
                         text = "Done",
-                        color = PotatoBlack,
+                        color = colors.onAccentFill,
                         fontSize = 13.sp,
                         fontWeight = FontWeight.Bold,
                     )
@@ -211,35 +207,36 @@ fun ExposureEditorScreen(
                     modifier = Modifier.fillMaxSize(),
                 )
             } else if (loadError != null) {
-                Text(text = loadError!!, color = PotatoDanger, fontSize = 13.sp)
+                Text(text = loadError!!, color = colors.danger, fontSize = 13.sp)
             } else {
-                CircularProgressIndicator(color = PotatoAmber, strokeWidth = 2.dp)
+                CircularProgressIndicator(color = colors.accent, strokeWidth = 2.dp)
             }
 
             if (isSaving) {
+                val modalShape = RoundedCornerShape(12.dp)
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
-                        .background(PotatoBlack.copy(alpha = 0.65f)),
+                        .background(colors.background.copy(alpha = 0.72f)),
                     contentAlignment = Alignment.Center,
                 ) {
                     Column(
                         modifier = Modifier
-                            .clip(RoundedCornerShape(12.dp))
-                            .background(PotatoSurface)
-                            .border(1.dp, PotatoAmber.copy(alpha = 0.4f), RoundedCornerShape(12.dp))
+                            .clip(modalShape)
+                            .background(colors.elevatedSurface)
+                            .border(1.dp, colors.accent.copy(alpha = 0.4f), modalShape)
                             .padding(horizontal = 24.dp, vertical = 16.dp),
                         horizontalAlignment = Alignment.CenterHorizontally,
                     ) {
                         CircularProgressIndicator(
-                            color = PotatoAmber,
+                            color = colors.accent,
                             strokeWidth = 2.5.dp,
                             modifier = Modifier.size(26.dp),
                         )
                         Spacer(Modifier.height(10.dp))
                         Text(
                             text = "Re-developing full resolution…",
-                            color = PotatoCream,
+                            color = colors.onBackground,
                             fontSize = 13.sp,
                             fontWeight = FontWeight.Medium,
                         )
@@ -262,7 +259,7 @@ fun ExposureEditorScreen(
             ) {
                 Text(
                     text = "EXPOSURE",
-                    color = PotatoMuted,
+                    color = colors.muted,
                     fontSize = 11.sp,
                     fontWeight = FontWeight.SemiBold,
                     letterSpacing = 1.3.sp,
@@ -270,7 +267,7 @@ fun ExposureEditorScreen(
                 if (abs(draftEv) >= 0.05f && !isSaving) {
                     Text(
                         text = "RESET",
-                        color = PotatoAmber,
+                        color = colors.accent,
                         fontSize = 11.sp,
                         fontWeight = FontWeight.SemiBold,
                         fontFamily = FontFamily.Monospace,

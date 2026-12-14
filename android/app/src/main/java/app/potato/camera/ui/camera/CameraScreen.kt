@@ -85,12 +85,7 @@ import app.potato.camera.ui.components.FilmBoxArt
 import app.potato.camera.ui.components.FilmPickerStrip
 import app.potato.camera.ui.components.RulerWheel
 import app.potato.camera.ui.settings.SettingsAndCapabilitySheet
-import app.potato.camera.ui.theme.PotatoAmber
-import app.potato.camera.ui.theme.PotatoBlack
-import app.potato.camera.ui.theme.PotatoCream
-import app.potato.camera.ui.theme.PotatoDanger
-import app.potato.camera.ui.theme.PotatoMuted
-import app.potato.camera.ui.theme.PotatoSurface
+import app.potato.camera.ui.theme.PotatoTheme
 import kotlinx.coroutines.delay
 import kotlin.math.abs
 
@@ -100,6 +95,7 @@ private data class FocusPoint(val normX: Float, val normY: Float, val stamp: Lon
 
 @Composable
 fun CameraScreen(vm: CameraViewModel) {
+    val colors = PotatoTheme.colors
     val view = LocalView.current
     val lifecycleOwner = LocalLifecycleOwner.current
     val controller = vm.controller
@@ -204,7 +200,7 @@ fun CameraScreen(vm: CameraViewModel) {
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .background(PotatoBlack)
+            .background(colors.background)
             .statusBarsPadding()
             .navigationBarsPadding(),
         horizontalAlignment = Alignment.CenterHorizontally,
@@ -234,7 +230,7 @@ fun CameraScreen(vm: CameraViewModel) {
                 Icon(
                     imageVector = Icons.Outlined.Settings,
                     contentDescription = "Settings",
-                    tint = PotatoCream,
+                    tint = colors.onBackground,
                 )
             }
         }
@@ -297,10 +293,10 @@ fun CameraScreen(vm: CameraViewModel) {
                     modifier = Modifier.fillMaxSize(),
                 )
 
-                // Optional 3x3 Rule-of-Thirds composition grid
+                // Optional 3x3 Rule-of-Thirds composition grid (always translucent white/cream over live preview)
                 if (settings.showGrid) {
+                    val gridColor = colors.viewfinderGrid
                     Canvas(modifier = Modifier.fillMaxSize()) {
-                        val gridColor = PotatoCream.copy(alpha = 0.28f)
                         val stroke = 1.dp.toPx()
                         val w3 = size.width / 3f
                         val h3 = size.height / 3f
@@ -314,13 +310,14 @@ fun CameraScreen(vm: CameraViewModel) {
                 // Rangefinder Tap-to-Focus & Meter corner bracket reticle
                 val fp = focusPoint
                 if (fp != null && focusAlpha.value > 0.02f) {
+                    val reticleColor = colors.viewfinderReticle
                     Canvas(modifier = Modifier.fillMaxSize()) {
                         val cx = fp.normX * size.width
                         val cy = fp.normY * size.height
                         val half = 24.dp.toPx() * focusScale.value
                         val corner = 8.dp.toPx()
                         val stroke = 1.6.dp.toPx()
-                        val c = PotatoAmber.copy(alpha = focusAlpha.value)
+                        val c = reticleColor.copy(alpha = focusAlpha.value)
 
                         val l = cx - half
                         val r = cx + half
@@ -357,11 +354,11 @@ fun CameraScreen(vm: CameraViewModel) {
                     Box(
                         modifier = Modifier
                             .fillMaxSize()
-                            .background(PotatoBlack.copy(alpha = 0.85f))
+                            .background(colors.background.copy(alpha = 0.88f))
                             .padding(24.dp),
                         contentAlignment = Alignment.Center,
                     ) {
-                        Text(text = camState.message, color = PotatoDanger, fontSize = 14.sp)
+                        Text(text = camState.message, color = colors.danger, fontSize = 14.sp)
                     }
                 }
             }
@@ -371,15 +368,17 @@ fun CameraScreen(vm: CameraViewModel) {
                     delay(3500)
                     vm.message = null
                 }
+                val toastShape = RoundedCornerShape(8.dp)
                 Box(
                     modifier = Modifier
                         .align(Alignment.TopCenter)
                         .padding(12.dp)
-                        .clip(RoundedCornerShape(8.dp))
-                        .background(PotatoSurface.copy(alpha = 0.92f))
+                        .clip(toastShape)
+                        .background(colors.elevatedSurface.copy(alpha = 0.94f))
+                        .border(1.dp, colors.muted.copy(alpha = 0.22f), toastShape)
                         .padding(horizontal = 14.dp, vertical = 8.dp),
                 ) {
-                    Text(text = msg, color = PotatoDanger, fontSize = 12.sp)
+                    Text(text = msg, color = colors.danger, fontSize = 12.sp)
                 }
             }
 
@@ -393,12 +392,14 @@ fun CameraScreen(vm: CameraViewModel) {
                     .align(Alignment.BottomCenter)
                     .fillMaxWidth(),
             ) {
+                val drawerShape = RoundedCornerShape(14.dp)
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
                         .padding(horizontal = 8.dp, vertical = 6.dp)
-                        .clip(RoundedCornerShape(14.dp))
-                        .background(PotatoBlack.copy(alpha = 0.80f))
+                        .clip(drawerShape)
+                        .background(colors.overlayScrim)
+                        .border(1.dp, colors.overlayBorder, drawerShape)
                         .padding(vertical = 8.dp),
                     contentAlignment = Alignment.Center,
                 ) {
@@ -423,7 +424,7 @@ fun CameraScreen(vm: CameraViewModel) {
                                     modifier = Modifier.padding(horizontal = 16.dp),
                                 )
                             } else {
-                                Text("EV control not supported on this device", color = PotatoMuted, fontSize = 12.sp)
+                                Text("EV control not supported on this device", color = colors.muted, fontSize = 12.sp)
                             }
                         }
                         ActiveControl.ZOOM -> {
@@ -520,6 +521,7 @@ fun CameraScreen(vm: CameraViewModel) {
     if (showSettings) {
         SettingsAndCapabilitySheet(
             settings = settings,
+            onThemeModeChange = { vm.updateThemeMode(it) },
             onQualityChange = { vm.updateQuality(it) },
             onShutterSoundChange = { vm.updateShutterSound(it) },
             onShowGridChange = { vm.updateShowGrid(it) },
@@ -554,16 +556,17 @@ private fun ControlPill(
     accentDot: Color? = null,
     onClick: () -> Unit,
 ) {
+    val colors = PotatoTheme.colors
     val shape = RoundedCornerShape(18.dp)
     val borderColor = when {
-        selected -> PotatoAmber
-        highlighted -> PotatoAmber.copy(alpha = 0.45f)
-        else -> PotatoMuted.copy(alpha = 0.25f)
+        selected -> colors.accent
+        highlighted -> colors.accent.copy(alpha = 0.45f)
+        else -> colors.muted.copy(alpha = 0.25f)
     }
     Column(
         modifier = Modifier
             .clip(shape)
-            .background(if (selected) PotatoSurface else Color.Transparent)
+            .background(if (selected) colors.surface else Color.Transparent)
             .border(1.dp, borderColor, shape)
             .clickable(onClick = onClick)
             .padding(horizontal = 14.dp, vertical = 7.dp),
@@ -571,7 +574,7 @@ private fun ControlPill(
     ) {
         Text(
             text = title,
-            color = PotatoMuted,
+            color = colors.muted,
             fontSize = 10.sp,
             fontWeight = FontWeight.SemiBold,
             letterSpacing = 1.sp,
@@ -590,7 +593,7 @@ private fun ControlPill(
             }
             Text(
                 text = value,
-                color = if (selected || highlighted) PotatoAmber else PotatoCream,
+                color = if (selected || highlighted) colors.accent else colors.onBackground,
                 fontSize = 12.sp,
                 fontWeight = FontWeight.Medium,
                 fontFamily = FontFamily.Monospace,
@@ -607,6 +610,7 @@ private fun ShutterButton(
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    val colors = PotatoTheme.colors
     val infinite = rememberInfiniteTransition(label = "winding")
     val angle by infinite.animateFloat(
         initialValue = 0f,
@@ -630,11 +634,11 @@ private fun ShutterButton(
             val ringStroke = 3.dp.toPx()
             if (busy) {
                 drawCircle(
-                    color = PotatoMuted.copy(alpha = 0.25f),
+                    color = colors.muted.copy(alpha = 0.25f),
                     style = Stroke(width = ringStroke),
                 )
                 drawArc(
-                    color = PotatoAmber,
+                    color = colors.accent,
                     startAngle = angle,
                     sweepAngle = 110f,
                     useCenter = false,
@@ -642,15 +646,27 @@ private fun ShutterButton(
                 )
             } else {
                 drawCircle(
-                    color = PotatoCream,
+                    color = colors.onBackground,
                     style = Stroke(width = ringStroke),
                 )
             }
             val innerRadius = (size.minDimension / 2f) - 8.dp.toPx()
+            val innerFill = when {
+                !busy -> colors.shutterDisc
+                colors.isDark -> colors.shutterDisc.copy(alpha = 0.35f)
+                else -> colors.surface
+            }
             drawCircle(
-                color = if (busy) PotatoCream.copy(alpha = 0.35f) else PotatoCream,
+                color = innerFill,
                 radius = innerRadius,
             )
+            if (!colors.isDark) {
+                drawCircle(
+                    color = colors.muted.copy(alpha = 0.20f),
+                    radius = innerRadius,
+                    style = Stroke(width = 1.dp.toPx()),
+                )
+            }
         }
     }
 }
@@ -662,13 +678,14 @@ private fun GalleryButton(
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    val colors = PotatoTheme.colors
     val shape = RoundedCornerShape(10.dp)
-    val borderColor = if (developingAlpha > 0.05f) PotatoAmber else PotatoMuted.copy(alpha = 0.35f)
+    val borderColor = if (developingAlpha > 0.05f) colors.accent else colors.muted.copy(alpha = 0.35f)
     Box(
         modifier = modifier
             .size(50.dp)
             .clip(shape)
-            .background(PotatoSurface)
+            .background(colors.surface)
             .border(1.dp, borderColor, shape)
             .clickable(onClick = onClick),
         contentAlignment = Alignment.Center,
@@ -681,17 +698,17 @@ private fun GalleryButton(
                 modifier = Modifier.fillMaxSize(),
             )
             if (developingAlpha > 0.02f) {
-                // Analog darkroom warm developing fade
+                // Analog developing fade
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
-                        .background(PotatoBlack.copy(alpha = developingAlpha * 0.7f)),
+                        .background(colors.background.copy(alpha = developingAlpha * 0.7f)),
                 )
             }
         } else {
             Canvas(modifier = Modifier.size(20.dp)) {
                 drawRoundRect(
-                    color = PotatoMuted,
+                    color = colors.muted,
                     topLeft = Offset.Zero,
                     size = Size(size.width, size.height),
                     cornerRadius = CornerRadius(3.dp.toPx()),
@@ -714,6 +731,7 @@ private fun FilterBoxButton(
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    val colors = PotatoTheme.colors
     val outerShape = RoundedCornerShape(9.dp)
     Box(
         modifier = modifier
@@ -722,7 +740,7 @@ private fun FilterBoxButton(
             .clip(outerShape)
             .border(
                 width = if (selected) 2.dp else 1.dp,
-                color = if (selected) PotatoAmber else PotatoMuted.copy(alpha = 0.35f),
+                color = if (selected) colors.accent else colors.muted.copy(alpha = 0.35f),
                 shape = outerShape,
             )
             .clickable(onClick = onClick)
@@ -740,7 +758,7 @@ private fun FilterBoxButton(
 
 /**
  * Custom geometric Flash icon for the top-left bar:
- * - [FlashMode.OFF]: warm off-white lightning bolt with a clean diagonal slash.
+ * - [FlashMode.OFF]: primary-ink lightning bolt with a clean diagonal slash.
  * - [FlashMode.AUTO]: amber lightning bolt with a crisp "A" badge on the bottom-right.
  * - [FlashMode.ON]: amber lightning bolt.
  */
@@ -749,7 +767,9 @@ private fun FlashModeIcon(
     mode: FlashMode,
     modifier: Modifier = Modifier,
 ) {
-    val tint = if (mode == FlashMode.OFF) PotatoCream else PotatoAmber
+    val colors = PotatoTheme.colors
+    val tint = if (mode == FlashMode.OFF) colors.onBackground else colors.accent
+    val cutoutColor = colors.background
     Canvas(modifier = modifier.size(24.dp)) {
         val w = size.width
         val h = size.height
@@ -769,9 +789,9 @@ private fun FlashModeIcon(
 
         when (mode) {
             FlashMode.OFF -> {
-                // Dark cutout gap behind the slash so the diagonal slash reads cleanly across the bolt
+                // Background cutout gap behind the slash so the diagonal slash reads cleanly across the bolt
                 drawLine(
-                    color = PotatoBlack,
+                    color = cutoutColor,
                     start = Offset(w * 0.16f, h * 0.18f),
                     end = Offset(w * 0.84f, h * 0.84f),
                     strokeWidth = 4.2.dp.toPx(),

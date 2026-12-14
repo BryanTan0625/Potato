@@ -6,12 +6,14 @@ import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import app.potato.camera.camera.Quality
+import app.potato.camera.ui.theme.ThemeMode
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
 
 private val Context.dataStore by preferencesDataStore(name = "potato_settings")
 
 data class UserSettings(
+    val themeMode: ThemeMode = ThemeMode.DARK,
     val quality: Quality = Quality.MAX,
     val shutterSound: Boolean = true,
     val showGrid: Boolean = false,
@@ -20,6 +22,7 @@ data class UserSettings(
 )
 
 class SettingsRepository(private val context: Context) {
+    private val keyThemeMode = stringPreferencesKey("theme_mode")
     private val keyQuality = stringPreferencesKey("quality")
     private val keyShutterSound = booleanPreferencesKey("shutter_sound")
     private val keyShowGrid = booleanPreferencesKey("show_grid")
@@ -31,12 +34,17 @@ class SettingsRepository(private val context: Context) {
             runCatching { Quality.valueOf(raw) }.getOrNull()
         } ?: Quality.MAX
         UserSettings(
+            themeMode = ThemeMode.fromRaw(prefs[keyThemeMode]),
             quality = q,
             shutterSound = prefs[keyShutterSound] ?: true,
             showGrid = prefs[keyShowGrid] ?: false,
             saveLocation = prefs[keySaveLocation] ?: false,
             selectedFilmId = prefs[keyFilmId] ?: "portrait400",
         )
+    }
+
+    suspend fun setThemeMode(mode: ThemeMode) {
+        context.dataStore.edit { it[keyThemeMode] = mode.name }
     }
 
     suspend fun setQuality(quality: Quality) {

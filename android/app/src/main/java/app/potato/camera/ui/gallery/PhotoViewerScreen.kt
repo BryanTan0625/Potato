@@ -41,8 +41,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
@@ -50,12 +50,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import app.potato.camera.data.PhotoEntity
-import app.potato.camera.ui.theme.PotatoAmber
-import app.potato.camera.ui.theme.PotatoBlack
-import app.potato.camera.ui.theme.PotatoCream
-import app.potato.camera.ui.theme.PotatoDanger
-import app.potato.camera.ui.theme.PotatoMuted
-import app.potato.camera.ui.theme.PotatoSurface
+import app.potato.camera.ui.theme.PotatoTheme
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlin.math.abs
@@ -70,6 +65,7 @@ fun PhotoViewerScreen(
     onDelete: (PhotoEntity) -> Unit,
 ) {
     BackHandler(onBack = onBack)
+    val colors = PotatoTheme.colors
     val context = LocalContext.current
 
     if (photos.isEmpty()) {
@@ -91,7 +87,7 @@ fun PhotoViewerScreen(
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .background(PotatoBlack)
+            .background(colors.background)
             .statusBarsPadding()
             .navigationBarsPadding(),
     ) {
@@ -106,13 +102,13 @@ fun PhotoViewerScreen(
                 Icon(
                     imageVector = Icons.AutoMirrored.Outlined.ArrowBack,
                     contentDescription = "Back",
-                    tint = PotatoCream,
+                    tint = colors.onBackground,
                 )
             }
             Spacer(Modifier.weight(1f))
             Text(
                 text = "${pagerState.currentPage + 1} / ${photos.size}",
-                color = PotatoMuted,
+                color = colors.muted,
                 fontSize = 12.sp,
                 fontFamily = FontFamily.Monospace,
                 modifier = Modifier.padding(end = 16.dp),
@@ -163,14 +159,14 @@ fun PhotoViewerScreen(
             ) {
                 Text(
                     text = currentPhoto.filmName,
-                    color = PotatoCream,
+                    color = colors.onBackground,
                     fontSize = 15.sp,
                     fontWeight = FontWeight.SemiBold,
                 )
                 val evDisplay = if (abs(currentPhoto.editEv) < 0.05f) "EV 0.0" else "EV %+.1f".format(currentPhoto.editEv)
                 Text(
                     text = evDisplay,
-                    color = if (abs(currentPhoto.editEv) >= 0.05f) PotatoAmber else PotatoMuted,
+                    color = if (abs(currentPhoto.editEv) >= 0.05f) colors.accent else colors.muted,
                     fontSize = 13.sp,
                     fontFamily = FontFamily.Monospace,
                     fontWeight = FontWeight.Medium,
@@ -181,7 +177,7 @@ fun PhotoViewerScreen(
             val hdrBadge = if (currentPhoto.negativeIsHdr) " · 10-bit HDR Negative" else ""
             Text(
                 text = "${currentPhoto.width}×${currentPhoto.height} (${"%.1f".format(mp)} MP)$hdrBadge",
-                color = PotatoMuted,
+                color = colors.muted,
                 fontSize = 11.sp,
                 fontFamily = FontFamily.Monospace,
             )
@@ -228,9 +224,9 @@ fun PhotoViewerScreen(
     if (confirmDelete) {
         AlertDialog(
             onDismissRequest = { confirmDelete = false },
-            containerColor = PotatoSurface,
-            titleContentColor = PotatoCream,
-            textContentColor = PotatoMuted,
+            containerColor = colors.elevatedSurface,
+            titleContentColor = colors.onBackground,
+            textContentColor = colors.muted,
             title = { Text("Delete photo?") },
             text = { Text("This deletes both the editable negative in Potato and the exported photo in DCIM/Potato.") },
             confirmButton = {
@@ -238,12 +234,12 @@ fun PhotoViewerScreen(
                     confirmDelete = false
                     onDelete(currentPhoto)
                 }) {
-                    Text("Delete", color = PotatoDanger, fontWeight = FontWeight.SemiBold)
+                    Text("Delete", color = colors.danger, fontWeight = FontWeight.SemiBold)
                 }
             },
             dismissButton = {
                 TextButton(onClick = { confirmDelete = false }) {
-                    Text("Cancel", color = PotatoCream)
+                    Text("Cancel", color = colors.onBackground)
                 }
             },
         )
@@ -258,17 +254,18 @@ private fun ViewerActionButton(
     danger: Boolean = false,
     onClick: () -> Unit,
 ) {
+    val colors = PotatoTheme.colors
     val shape = RoundedCornerShape(16.dp)
     val tint = when {
-        accent -> PotatoAmber
-        danger -> PotatoDanger
-        else -> PotatoCream
+        accent -> colors.accent
+        danger -> colors.danger
+        else -> colors.onBackground
     }
     Row(
         modifier = Modifier
             .clip(shape)
-            .background(PotatoSurface)
-            .border(1.dp, if (accent) PotatoAmber.copy(alpha = 0.55f) else PotatoMuted.copy(alpha = 0.25f), shape)
+            .background(colors.surface)
+            .border(1.dp, if (accent) colors.accent.copy(alpha = 0.55f) else colors.muted.copy(alpha = 0.25f), shape)
             .clickable(onClick = onClick)
             .padding(horizontal = 16.dp, vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically,

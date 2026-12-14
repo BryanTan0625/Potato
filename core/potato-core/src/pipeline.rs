@@ -49,10 +49,11 @@ pub struct PreviewFrame {
     pub elapsed_ms: u64,
 }
 
-/// Cached in-memory linear HDR proxy negative for instant (<30 ms) interactive post-shot EV wheel dragging.
+/// Cached in-memory linear HDR proxy negative for instant (<15 ms) interactive post-shot EV wheel dragging.
 #[derive(uniffi::Object)]
 pub struct EditSession {
     proxy: LinearImage,
+    halation_small: Option<LinearImage>,
     film: &'static FilmSpec,
     lut: &'static Lut3DFloat,
     seed: u32,
@@ -72,8 +73,20 @@ impl EditSession {
             .map_err(|e| PotatoError::Io(format!("Read {negative_path}: {e}")))?;
         let edge = max_preview_edge.clamp(320, 2560);
         let proxy = decode_negative_bytes(&bytes, Some(edge))?;
+        let halation_small = if film.halation.amount > 1e-4 {
+            let (pw, ph) = halation_proxy_dims(&proxy);
+            Some(resize_linear(&proxy, pw, ph))
+        } else {
+            None
+        };
         let seed = proxy.checksum_seed();
-        Ok(std::sync::Arc::new(Self { proxy, film, lut, seed }))
+        Ok(std::sync::Arc::new(Self {
+            proxy,
+            halation_small,
+            film,
+            lut,
+            seed,
+        }))
     }
 
     pub fn is_ultra_hdr(&self) -> bool {
@@ -88,27 +101,72 @@ impl EditSession {
         self.proxy.height as u32
     }
 
-    /// Renders the cached linear HDR proxy at `edit_ev` (`-2.0 ..= +2.0`) directly to RGBA8 bytes.
+    /// Renders the cached linear HDR proxy at `edit_ev` (`-2.0 ..= +2.0`) directly to RGBA8 bytes in one pass.
     pub fn render_preview(&self, edit_ev: f32) -> PreviewFrame {
         let t0 = std::time::Instant::now();
-        let rgb = render_linear_image(&self.proxy, self.film, self.lut, edit_ev, self.seed);
-        let pixel_count = self.proxy.width * self.proxy.height;
-        let mut rgba = vec![255u8; pixel_count * 4];
-        rgba.par_chunks_mut(4 * 512)
-            .zip(rgb.par_chunks(3 * 512))
-            .for_each(|(dst_chunk, src_chunk)| {
-                let (dst_px, _) = dst_chunk.as_chunks_mut::<4>();
-                let (src_px, _) = src_chunk.as_chunks::<3>();
-                for (d, s) in dst_px.iter_mut().zip(src_px.iter()) {
-                    d[0] = s[0];
-                    d[1] = s[1];
-                    d[2] = s[2];
-                    d[3] = 255;
+        let u = RenderUniforms::with_halation_source(
+            &self.proxy,
+            self.halation_small.as_ref(),
+            self.film,
+            edit_ev,
+            self.seed,
+        );
+        let (w, h) = (self.proxy.width, self.proxy.height);
+        let mut rgba = vec![0u8; w * h * 4];
+        let strip_bytes = w * 4 * STRIP_ROWS;
+        let srgb_lut = srgb8_to_linear_lut();
+
+        rgba.par_chunks_mut(strip_bytes)
+            .enumerate()
+            .for_each(|(band_idx, band)| {
+                let y_start = band_idx * STRIP_ROWS;
+                for (local_y, row_out) in band.chunks_exact_mut(w * 4).enumerate() {
+                    let y = y_start + local_y;
+                    let ny = (y as f32 + 0.5) * u.inv_h;
+                    let dy = (ny - 0.5) * 2.0 * u.aspect_y;
+                    let gy = y as f32 * u.grain_coord_scale;
+                    match &self.proxy.buffer {
+                        PixelBuffer::Srgb8(bytes) => {
+                            let src_row = &bytes[y * w * 3..(y + 1) * w * 3];
+                            for x in 0..w {
+                                let si = x * 3;
+                                let di = x * 4;
+                                let lin = [
+                                    srgb_lut[src_row[si] as usize],
+                                    srgb_lut[src_row[si + 1] as usize],
+                                    srgb_lut[src_row[si + 2] as usize],
+                                ];
+                                let px = u.shade_pixel(self.lut, x, ny, dy, gy, lin);
+                                row_out[di] = px[0];
+                                row_out[di + 1] = px[1];
+                                row_out[di + 2] = px[2];
+                                row_out[di + 3] = 255;
+                            }
+                        }
+                        PixelBuffer::LinearFp16(words) => {
+                            let src_row = &words[y * w * 3..(y + 1) * w * 3];
+                            for x in 0..w {
+                                let si = x * 3;
+                                let di = x * 4;
+                                let lin = [
+                                    src_row[si] as f32 * LINEAR_FP_INV,
+                                    src_row[si + 1] as f32 * LINEAR_FP_INV,
+                                    src_row[si + 2] as f32 * LINEAR_FP_INV,
+                                ];
+                                let px = u.shade_pixel(self.lut, x, ny, dy, gy, lin);
+                                row_out[di] = px[0];
+                                row_out[di + 1] = px[1];
+                                row_out[di + 2] = px[2];
+                                row_out[di + 3] = 255;
+                            }
+                        }
+                    }
                 }
             });
+
         PreviewFrame {
-            width: self.proxy.width as u32,
-            height: self.proxy.height as u32,
+            width: w as u32,
+            height: h as u32,
             is_ultra_hdr_source: self.proxy.is_ultra_hdr,
             rgba_bytes: rgba,
             elapsed_ms: t0.elapsed().as_millis() as u64,
@@ -166,10 +224,33 @@ struct RenderUniforms {
 
 impl RenderUniforms {
     fn new(neg: &LinearImage, film: &FilmSpec, edit_ev: f32, seed: u32) -> Self {
+        Self::with_halation_source(neg, None, film, edit_ev, seed)
+    }
+
+    fn with_halation_source(
+        neg: &LinearImage,
+        halation_small: Option<&LinearImage>,
+        film: &FilmSpec,
+        edit_ev: f32,
+        seed: u32,
+    ) -> Self {
         let (w, h) = (neg.width, neg.height);
         let gain = exposure_gain(edit_ev.clamp(-4.0, 4.0));
         let halation_proxy = if film.halation.amount > 1e-4 {
-            Some(compute_halation_proxy(neg, gain, film.halation.threshold, film.halation.radius))
+            match halation_small {
+                Some(small) => Some(compute_halation_from_small(
+                    small,
+                    gain,
+                    film.halation.threshold,
+                    film.halation.radius,
+                )),
+                None => Some(compute_halation_proxy(
+                    neg,
+                    gain,
+                    film.halation.threshold,
+                    film.halation.radius,
+                )),
+            }
         } else {
             None
         };
@@ -462,14 +543,23 @@ impl HalationProxy {
     }
 }
 
-fn compute_halation_proxy(neg: &LinearImage, gain: f32, threshold: f32, radius_frac: f32) -> HalationProxy {
+fn halation_proxy_dims(neg: &LinearImage) -> (usize, usize) {
     let long = neg.width.max(neg.height).max(1);
     let proxy_long = 480usize.min(long);
     let scale = proxy_long as f32 / long as f32;
     let pw = ((neg.width as f32 * scale).round() as usize).max(4);
     let ph = ((neg.height as f32 * scale).round() as usize).max(4);
-    let small = resize_linear(neg, pw, ph);
+    (pw, ph)
+}
 
+fn compute_halation_proxy(neg: &LinearImage, gain: f32, threshold: f32, radius_frac: f32) -> HalationProxy {
+    let (pw, ph) = halation_proxy_dims(neg);
+    let small = resize_linear(neg, pw, ph);
+    compute_halation_from_small(&small, gain, threshold, radius_frac)
+}
+
+fn compute_halation_from_small(small: &LinearImage, gain: f32, threshold: f32, radius_frac: f32) -> HalationProxy {
+    let (pw, ph) = (small.width, small.height);
     let thresh_lin = threshold.powi(2) * 0.85;
     let mut energy = vec![0.0f32; pw * ph];
     for (i, slot) in energy.iter_mut().enumerate() {
@@ -489,28 +579,31 @@ fn compute_halation_proxy(neg: &LinearImage, gain: f32, threshold: f32, radius_f
     let half = kernel.len() / 2;
 
     let mut tmp = vec![0.0f32; pw * ph];
-    for y in 0..ph {
-        let row = &energy[y * pw..(y + 1) * pw];
-        let dst = &mut tmp[y * pw..(y + 1) * pw];
-        for (x, out_val) in dst.iter_mut().enumerate() {
-            let mut sum = 0.0;
-            for (k, &w) in kernel.iter().enumerate() {
-                let sx = (x as isize + k as isize - half as isize).clamp(0, pw as isize - 1) as usize;
-                sum += row[sx] * w;
+    tmp.par_chunks_mut(pw)
+        .enumerate()
+        .for_each(|(y, dst)| {
+            let row = &energy[y * pw..(y + 1) * pw];
+            for (x, out_val) in dst.iter_mut().enumerate() {
+                let mut sum = 0.0;
+                for (k, &w) in kernel.iter().enumerate() {
+                    let sx = (x as isize + k as isize - half as isize).clamp(0, pw as isize - 1) as usize;
+                    sum += row[sx] * w;
+                }
+                *out_val = sum;
             }
-            *out_val = sum;
-        }
-    }
-    for y in 0..ph {
-        for x in 0..pw {
-            let mut sum = 0.0;
-            for (k, &w) in kernel.iter().enumerate() {
-                let sy = (y as isize + k as isize - half as isize).clamp(0, ph as isize - 1) as usize;
-                sum += tmp[sy * pw + x] * w;
+        });
+    energy.par_chunks_mut(pw)
+        .enumerate()
+        .for_each(|(y, dst)| {
+            for (x, out_val) in dst.iter_mut().enumerate() {
+                let mut sum = 0.0;
+                for (k, &w) in kernel.iter().enumerate() {
+                    let sy = (y as isize + k as isize - half as isize).clamp(0, ph as isize - 1) as usize;
+                    sum += tmp[sy * pw + x] * w;
+                }
+                *out_val = sum;
             }
-            energy[y * pw + x] = sum;
-        }
-    }
+        });
 
     HalationProxy { w: pw, h: ph, data: energy }
 }

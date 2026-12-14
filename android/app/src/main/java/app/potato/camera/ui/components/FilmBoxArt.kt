@@ -15,7 +15,7 @@ import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import app.potato.camera.R
-import app.potato.camera.ui.theme.PotatoSurface
+import app.potato.camera.ui.theme.PotatoTheme
 
 @DrawableRes
 fun filmBoxDrawableRes(filmId: String): Int = when (filmId) {
@@ -48,7 +48,7 @@ fun FilmBoxArt(
     Box(
         modifier = modifier
             .clip(shape)
-            .background(PotatoSurface),
+            .background(PotatoTheme.colors.surface),
         contentAlignment = Alignment.Center,
     ) {
         Image(

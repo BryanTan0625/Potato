@@ -21,6 +21,7 @@ import app.potato.camera.data.PhotoEntity
 import app.potato.camera.data.PhotoRepository
 import app.potato.camera.data.SettingsRepository
 import app.potato.camera.data.UserSettings
+import app.potato.camera.ui.theme.ThemeMode
 import app.potato.camera.util.AnalogShutterAudio
 import app.potato.camera.util.LocationHelper
 import app.potato.camera.util.StorageGuard
@@ -187,6 +188,10 @@ class CameraViewModel(app: Application) : AndroidViewModel(app) {
 
     fun focusAt(normX: Float, normY: Float) {
         controller?.focusAndMeterAt(normX, normY)
+    }
+
+    fun updateThemeMode(mode: ThemeMode) {
+        viewModelScope.launch { settingsRepo.setThemeMode(mode) }
     }
 
     fun updateQuality(value: Quality) {

@@ -2,15 +2,18 @@ package app.potato.camera
 
 import android.Manifest
 import android.content.pm.PackageManager
+import android.graphics.Color as AndroidColor
 import android.os.Bundle
 import android.view.OrientationEventListener
 import androidx.activity.ComponentActivity
+import androidx.activity.SystemBarStyle
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.compose.foundation.background
+import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Spacer
@@ -20,6 +23,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Text
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -36,11 +40,8 @@ import app.potato.camera.ui.camera.CameraScreen
 import app.potato.camera.ui.editor.ExposureEditorScreen
 import app.potato.camera.ui.gallery.GalleryScreen
 import app.potato.camera.ui.gallery.PhotoViewerScreen
-import app.potato.camera.ui.theme.PotatoAmber
-import app.potato.camera.ui.theme.PotatoBlack
-import app.potato.camera.ui.theme.PotatoCream
-import app.potato.camera.ui.theme.PotatoMuted
 import app.potato.camera.ui.theme.PotatoTheme
+import app.potato.camera.ui.theme.ThemeMode
 
 class MainActivity : ComponentActivity() {
     private val vm: CameraViewModel by viewModels()
@@ -59,7 +60,29 @@ class MainActivity : ComponentActivity() {
         }
 
         setContent {
-            PotatoTheme {
+            val settings by vm.settings.collectAsState()
+            val systemDark = isSystemInDarkTheme()
+            val isDark = when (settings.themeMode) {
+                ThemeMode.DARK -> true
+                ThemeMode.LIGHT -> false
+                ThemeMode.SYSTEM -> systemDark
+            }
+
+            DisposableEffect(isDark) {
+                val barStyle = if (isDark) {
+                    SystemBarStyle.dark(AndroidColor.TRANSPARENT)
+                } else {
+                    SystemBarStyle.light(AndroidColor.TRANSPARENT, AndroidColor.TRANSPARENT)
+                }
+                enableEdgeToEdge(statusBarStyle = barStyle, navigationBarStyle = barStyle)
+                window.decorView.setBackgroundColor(
+                    if (isDark) 0xFF0E0D0C.toInt() else 0xFFFAFAFA.toInt()
+                )
+                onDispose {}
+            }
+
+            PotatoTheme(themeMode = settings.themeMode) {
+                val colors = PotatoTheme.colors
                 var hasPermission by remember {
                     mutableStateOf(
                         ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) ==
@@ -84,24 +107,29 @@ class MainActivity : ComponentActivity() {
                             Column(
                                 modifier = Modifier
                                     .fillMaxSize()
-                                    .background(PotatoBlack)
+                                    .background(colors.background)
                                     .padding(32.dp),
                                 verticalArrangement = Arrangement.Center,
                                 horizontalAlignment = Alignment.CenterHorizontally,
                             ) {
-                                Text("Potato", color = PotatoCream, fontSize = 24.sp, fontWeight = FontWeight.Bold)
+                                Text(
+                                    text = "Potato",
+                                    color = colors.onBackground,
+                                    fontSize = 24.sp,
+                                    fontWeight = FontWeight.Bold,
+                                )
                                 Spacer(Modifier.height(8.dp))
                                 Text(
-                                    "Camera access is required to shoot photos.",
-                                    color = PotatoMuted,
+                                    text = "Camera access is required to shoot photos.",
+                                    color = colors.muted,
                                     fontSize = 14.sp,
                                 )
                                 Spacer(Modifier.height(20.dp))
                                 Button(
                                     onClick = { launcher.launch(Manifest.permission.CAMERA) },
                                     colors = ButtonDefaults.buttonColors(
-                                        containerColor = PotatoAmber,
-                                        contentColor = PotatoBlack,
+                                        containerColor = colors.accentFill,
+                                        contentColor = colors.onAccentFill,
                                     ),
                                 ) {
                                     Text("Grant Camera Access", fontWeight = FontWeight.SemiBold)
