@@ -10,12 +10,12 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import app.potato.camera.R
+import app.potato.camera.ui.theme.PotatoSurface
 
 @DrawableRes
 fun filmBoxDrawableRes(filmId: String): Int = when (filmId) {
@@ -35,26 +35,26 @@ fun filmBoxDrawableRes(filmId: String): Int = when (filmId) {
 }
 
 /**
- * Displays the authentic original 35mm film box photograph for [filmId].
+ * Displays the full-bleed flat 2D 6:4 front-face graphic of the 35mm film box for [filmId].
  */
 @Composable
 fun FilmBoxArt(
     filmId: String,
     modifier: Modifier = Modifier,
     compact: Boolean = false,
-    cornerRadius: Dp = if (compact) 8.dp else 7.dp,
+    cornerRadius: Dp = if (compact) 7.dp else 6.5.dp,
 ) {
     val shape = RoundedCornerShape(cornerRadius)
     Box(
         modifier = modifier
             .clip(shape)
-            .background(Color.White),
+            .background(PotatoSurface),
         contentAlignment = Alignment.Center,
     ) {
         Image(
             painter = painterResource(id = filmBoxDrawableRes(filmId)),
             contentDescription = filmId,
-            contentScale = ContentScale.Fit,
+            contentScale = ContentScale.Crop,
             modifier = Modifier.fillMaxSize(),
         )
     }

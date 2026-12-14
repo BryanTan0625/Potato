@@ -37,6 +37,7 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Settings
@@ -478,11 +479,11 @@ fun CameraScreen(vm: CameraViewModel) {
 
         Spacer(Modifier.height(6.dp))
 
-        // 5. Bottom bar: Gallery (50×50) bottom-left, Shutter bottom-middle, Loaded Film Box (50×50) bottom-right
+        // 5. Bottom bar: Gallery (50×50) bottom-left, Shutter bottom-middle, Loaded Film Box (75×50, 6:4) bottom-right
         Box(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 28.dp, vertical = 14.dp),
+                .padding(horizontal = 22.dp, vertical = 14.dp),
         ) {
             GalleryButton(
                 thumbnail = vm.lastThumbnail,
@@ -713,10 +714,11 @@ private fun FilterBoxButton(
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val outerShape = RoundedCornerShape(10.dp)
+    val outerShape = RoundedCornerShape(9.dp)
     Box(
         modifier = modifier
-            .size(50.dp)
+            .width(75.dp)
+            .height(50.dp)
             .clip(outerShape)
             .border(
                 width = if (selected) 2.dp else 1.dp,
@@ -724,13 +726,13 @@ private fun FilterBoxButton(
                 shape = outerShape,
             )
             .clickable(onClick = onClick)
-            .padding(if (selected) 2.5.dp else 1.5.dp),
+            .padding(if (selected) 2.dp else 1.dp),
         contentAlignment = Alignment.Center,
     ) {
         FilmBoxArt(
             filmId = filmId,
             compact = true,
-            cornerRadius = 8.dp,
+            cornerRadius = 7.dp,
             modifier = Modifier.fillMaxSize(),
         )
     }

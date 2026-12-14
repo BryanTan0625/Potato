@@ -67,10 +67,11 @@ fun FilmPickerStrip(
             )
             val ringShape = RoundedCornerShape(9.dp)
 
+            // 6:4 landscape film box front-face ratio (90×60 dp)
             Box(
                 modifier = Modifier
-                    .width(72.dp)
-                    .height(72.dp)
+                    .width(90.dp)
+                    .height(60.dp)
                     .graphicsLayer {
                         scaleX = scale
                         scaleY = scale
