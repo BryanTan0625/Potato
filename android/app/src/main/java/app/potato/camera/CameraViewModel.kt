@@ -32,16 +32,18 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import uniffi.potato_core.FilmInfo
 import uniffi.potato_core.PreviewLut
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicInteger
 
 sealed interface AppScreen {
     data object Camera : AppScreen
     data object Gallery : AppScreen
     data class Viewer(val photoId: String) : AppScreen
-    data class Editor(val photoId: String) : AppScreen
 }
 
 class CameraViewModel(app: Application) : AndroidViewModel(app) {
@@ -87,8 +89,12 @@ class CameraViewModel(app: Application) : AndroidViewModel(app) {
     /** Shutter is locked until BOTH 1.5 s film-advance delay AND full-resolution Rust render finish. */
     var shutterBusy by mutableStateOf(false)
         private set
-    var isSavingEdit by mutableStateOf(false)
+    /** IDs of photos currently auto-saving a full-resolution exposure re-render in the background. */
+    var savingPhotoIds by mutableStateOf<Set<String>>(emptySet())
         private set
+    private val saveMutexByPhoto = ConcurrentHashMap<String, Mutex>()
+    private val pendingEvByPhoto = ConcurrentHashMap<String, Float>()
+    private val activeSaveCountByPhoto = ConcurrentHashMap<String, AtomicInteger>()
     var lastThumbnail by mutableStateOf<Bitmap?>(null)
         private set
     /** Increments whenever a newly developed photo finishes so the gallery thumbnail plays a developing fade. */
@@ -133,7 +139,6 @@ class CameraViewModel(app: Application) : AndroidViewModel(app) {
     fun openGallery() { screen = AppScreen.Gallery }
     fun openCamera() { screen = AppScreen.Camera }
     fun openViewer(photoId: String) { screen = AppScreen.Viewer(photoId) }
-    fun openEditor(photoId: String) { screen = AppScreen.Editor(photoId) }
 
     fun onSurfaceTexture(st: SurfaceTexture) {
         controller?.start(st)
@@ -216,6 +221,10 @@ class CameraViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch { settingsRepo.setFlashEffectEnabled(enabled) }
     }
 
+    fun updateFlashEffectStrength(strength: Float) {
+        viewModelScope.launch { settingsRepo.setFlashEffectStrength(strength) }
+    }
+
     fun setDeviceOrientation(degrees: Int) {
         controller?.deviceOrientation = degrees
     }
@@ -234,7 +243,7 @@ class CameraViewModel(app: Application) : AndroidViewModel(app) {
         val curSettings = settings.value
         val playSound = curSettings.shutterSound
         val shotQuality = curSettings.quality
-        val shotFlashEffect = curSettings.flashEffectEnabled
+        val shotFlashStrength = if (curSettings.flashEffectEnabled) curSettings.flashEffectStrength else 0f
         val shotEv = ev
         val shotLocation = if (curSettings.saveLocation) locationHelper.currentLocation() else null
 
@@ -256,7 +265,7 @@ class CameraViewModel(app: Application) : AndroidViewModel(app) {
                         captureEv = shotEv,
                         quality = shotQuality,
                         flashFired = image.flashFired,
-                        flashEffectEnabled = shotFlashEffect,
+                        flashEffectStrength = shotFlashStrength,
                         location = shotLocation,
                     )
                 }
@@ -279,37 +288,43 @@ class CameraViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    suspend fun prepareDepthMapForEditor(photo: PhotoEntity): String? =
-        withContext(Dispatchers.Default) {
-            repository.ensureTempDepthMap(photo)
-        }
-
-    fun savePhotoEdit(photo: PhotoEntity, newEv: Float, newFlashStrength: Float, tempDepthPath: String?) {
-        if (isSavingEdit) return
-        isSavingEdit = true
+    /**
+     * Non-blocking background auto-save triggered on finger release after roulette exposure scrubbing.
+     * Serializes saves per photo ID and coalesces rapid successive adjustments so the latest EV
+     * always wins without concurrent file writes.
+     */
+    fun autoSaveExposure(photo: PhotoEntity, newEv: Float) {
+        val id = photo.id
         val iso = films.firstOrNull { it.id == photo.filmId }?.iso?.toInt() ?: 400
+        pendingEvByPhoto[id] = newEv
+        val mutex = saveMutexByPhoto.computeIfAbsent(id) { Mutex() }
+        val activeCount = activeSaveCountByPhoto.computeIfAbsent(id) { AtomicInteger(0) }
+        activeCount.incrementAndGet()
+        savingPhotoIds = savingPhotoIds + id
+
         viewModelScope.launch {
             try {
-                withContext(Dispatchers.Default) {
-                    repository.reEditPhoto(
-                        photoId = photo.id,
-                        newEditEv = newEv,
-                        newFlashStrength = newFlashStrength,
-                        tempDepthPath = tempDepthPath,
-                        filmIso = iso,
-                    )
+                mutex.withLock {
+                    while (true) {
+                        val targetEv = pendingEvByPhoto.remove(id) ?: break
+                        withContext(Dispatchers.Default) {
+                            repository.reEditExposure(id, targetEv, iso)
+                        }
+                    }
                 }
-                screen = AppScreen.Viewer(photo.id)
             } catch (e: Exception) {
-                Log.e(TAG, "Re-edit failed", e)
-                message = "Re-edit failed: ${e.message}"
+                Log.e(TAG, "Auto-save exposure failed for $id", e)
+                message = "Save failed: ${e.message}"
             } finally {
-                isSavingEdit = false
+                if (activeCount.decrementAndGet() <= 0) {
+                    savingPhotoIds = savingPhotoIds - id
+                }
             }
         }
     }
 
     fun deletePhoto(photo: PhotoEntity) {
+        pendingEvByPhoto.remove(photo.id)
         viewModelScope.launch(Dispatchers.IO) {
             repository.delete(photo)
         }

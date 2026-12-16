@@ -37,7 +37,6 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import app.potato.camera.ui.camera.CameraScreen
-import app.potato.camera.ui.editor.ExposureEditorScreen
 import app.potato.camera.ui.gallery.GalleryScreen
 import app.potato.camera.ui.gallery.PhotoViewerScreen
 import app.potato.camera.ui.theme.PotatoTheme
@@ -150,28 +149,12 @@ class MainActivity : ComponentActivity() {
                         PhotoViewerScreen(
                             photos = photos,
                             initialPhotoId = current.photoId,
+                            savingPhotoIds = vm.savingPhotoIds,
                             loadDisplayBitmap = { vm.repository.loadDisplayBitmap(it) },
                             onBack = { vm.openGallery() },
-                            onEdit = { vm.openEditor(it.id) },
+                            onAutoSaveExposure = { photo, newEv -> vm.autoSaveExposure(photo, newEv) },
                             onDelete = { vm.deletePhoto(it) },
                         )
-                    }
-
-                    is AppScreen.Editor -> {
-                        val target = photos.firstOrNull { it.id == current.photoId }
-                        if (target != null) {
-                            ExposureEditorScreen(
-                                photo = target,
-                                isSaving = vm.isSavingEdit,
-                                onPrepareDepth = { vm.prepareDepthMapForEditor(it) },
-                                onCancel = { vm.openViewer(target.id) },
-                                onSave = { newEv, newFlash, depthPath ->
-                                    vm.savePhotoEdit(target, newEv, newFlash, depthPath)
-                                },
-                            )
-                        } else {
-                            LaunchedEffect(Unit) { vm.openGallery() }
-                        }
                     }
                 }
             }

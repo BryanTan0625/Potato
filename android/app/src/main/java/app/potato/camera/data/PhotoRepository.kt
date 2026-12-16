@@ -54,7 +54,7 @@ class PhotoRepository(context: Context) {
         captureEv: Float,
         quality: Quality,
         flashFired: Boolean = false,
-        flashEffectEnabled: Boolean = true,
+        flashEffectStrength: Float = DEFAULT_FLASH_STRENGTH,
         location: Location? = null,
     ): PhotoEntity {
         val id = UUID.randomUUID().toString()
@@ -69,7 +69,7 @@ class PhotoRepository(context: Context) {
             Quality.HIGH -> 4096
             Quality.STANDARD -> 2640
         }
-        val initialFlashStrength = if (flashFired && flashEffectEnabled) DEFAULT_FLASH_STRENGTH else 0f
+        val initialFlashStrength = if (flashFired) flashEffectStrength.coerceIn(0f, 1f) else 0f
 
         try {
             negFile.writeBytes(negativeBytes)
@@ -141,66 +141,21 @@ class PhotoRepository(context: Context) {
     }
 
     /**
-     * Ensures a `PDEP` depth map exists for interactive Editor previewing.
-     * Reuses the saved `files/depth/{id}.bin` when present, or writes a temporary depth file
-     * into `cacheDir/renders/` for non-flash photos (promoted to permanent storage only on save).
+     * Re-renders full-resolution from the original negative at [newEditEv] while preserving
+     * the shot's original capture-time `flashStrength` and `depthMapPath`, and replaces the
+     * exported `DCIM/Potato` file in place.
      */
-    fun ensureTempDepthMap(photo: PhotoEntity): String? {
-        val existingPath = photo.depthMapPath
-        if (existingPath != null && File(existingPath).exists()) {
-            return existingPath
-        }
-        val negFile = File(photo.negativePath)
-        if (!negFile.exists()) return null
-        val tempDepth = File(tempDir, "depth_${photo.id}.bin")
-        if (tempDepth.exists() && tempDepth.length() > 8L) {
-            return tempDepth.absolutePath
-        }
-        return if (depthEstimator.estimateToFile(negFile, tempDepth)) {
-            tempDepth.absolutePath
-        } else {
-            null
-        }
-    }
-
-    /**
-     * Re-renders full-resolution from the original negative at [newEditEv] and [newFlashStrength]
-     * and replaces the exported `DCIM/Potato` file in place.
-     */
-    suspend fun reEditPhoto(
-        photoId: String,
-        newEditEv: Float,
-        newFlashStrength: Float,
-        tempDepthPath: String?,
-        filmIso: Int,
-    ): PhotoEntity {
-        val existing = dao.getById(photoId) ?: error("Photo not found")
+    suspend fun reEditExposure(photoId: String, newEditEv: Float, filmIso: Int): PhotoEntity? {
+        val existing = dao.getById(photoId) ?: return null
         val negFile = File(existing.negativePath)
-        require(negFile.exists()) { "Original negative file is missing" }
+        if (!negFile.exists()) return null
 
         val thumbFile = File(existing.thumbPath)
         val tempOut = File(tempDir, "reedit_${existing.id}.jpg")
 
         val clampedEv = newEditEv.coerceIn(-2f, 2f)
         val snappedEv = if (abs(clampedEv) < 0.01f) 0f else uniffi.potato_core.snapEv(clampedEv, 0.01f)
-        val clampedFlash = newFlashStrength.coerceIn(0f, 1f)
-        val snappedFlash = if (clampedFlash < 0.01f) 0f else (clampedFlash * 100f).toInt() / 100f
-
-        var persistedDepthPath = existing.depthMapPath?.takeIf { File(it).exists() }
-        if (snappedFlash > 0f && persistedDepthPath == null) {
-            val permanentDepth = File(depthDir, "${existing.id}.bin")
-            val tempFile = tempDepthPath?.let { File(it) }?.takeIf { it.exists() }
-            if (tempFile != null) {
-                runCatching {
-                    tempFile.copyTo(permanentDepth, overwrite = true)
-                    if (tempFile.parentFile == tempDir) tempFile.delete()
-                    persistedDepthPath = permanentDepth.absolutePath
-                }
-            }
-            if (persistedDepthPath == null && depthEstimator.estimateToFile(negFile, permanentDepth)) {
-                persistedDepthPath = permanentDepth.absolutePath
-            }
-        }
+        val persistedDepthPath = existing.depthMapPath?.takeIf { File(it).exists() }
 
         try {
             val renderOut = uniffi.potato_core.render(
@@ -208,7 +163,7 @@ class PhotoRepository(context: Context) {
                     negativePath = negFile.absolutePath,
                     filmId = existing.filmId,
                     editEv = snappedEv,
-                    flashStrength = snappedFlash,
+                    flashStrength = existing.flashStrength,
                     depthMapPath = persistedDepthPath,
                     outputPath = tempOut.absolutePath,
                     thumbPath = thumbFile.absolutePath,
@@ -224,7 +179,7 @@ class PhotoRepository(context: Context) {
                 filmName = existing.filmName,
                 iso = filmIso,
                 editEv = snappedEv,
-                flashStrength = snappedFlash,
+                flashStrength = existing.flashStrength,
                 location = null,
                 prevExportUri = currentUri,
             )
@@ -234,8 +189,6 @@ class PhotoRepository(context: Context) {
 
             val updated = existing.copy(
                 editEv = snappedEv,
-                flashStrength = snappedFlash,
-                depthMapPath = persistedDepthPath,
                 width = renderOut.width.toInt(),
                 height = renderOut.height.toInt(),
                 negativeIsHdr = renderOut.isUltraHdrSource,
@@ -254,7 +207,6 @@ class PhotoRepository(context: Context) {
         dao.deleteById(photo.id)
         runCatching { File(photo.negativePath).delete() }
         runCatching { photo.depthMapPath?.let { File(it).delete() } }
-        runCatching { File(tempDir, "depth_${photo.id}.bin").delete() }
         runCatching { File(photo.thumbPath).delete() }
         runCatching {
             appContext.contentResolver.delete(Uri.parse(photo.exportUri), null, null)

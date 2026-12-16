@@ -43,7 +43,7 @@ class DepthEstimator(context: Context) {
     private var inputBuffers: List<TensorBuffer>? = null
     private var outputBuffers: List<TensorBuffer>? = null
     private var initAttempted = false
-    private var closed = false
+    @Volatile private var closed = false
     private val pixels = IntArray(INPUT_SIZE * INPUT_SIZE)
     private val inputFloats = FloatArray(INPUT_SIZE * INPUT_SIZE * 3)
     private val resizePaint = Paint(Paint.FILTER_BITMAP_FLAG)
@@ -184,17 +184,20 @@ class DepthEstimator(context: Context) {
         if (upright.width == INPUT_SIZE && upright.height == INPUT_SIZE) {
             return upright
         }
-        val scaled = Bitmap.createBitmap(INPUT_SIZE, INPUT_SIZE, Bitmap.Config.ARGB_8888)
-        val canvas = Canvas(scaled)
-        val m = Matrix().apply {
-            setScale(
-                INPUT_SIZE.toFloat() / upright.width.toFloat(),
-                INPUT_SIZE.toFloat() / upright.height.toFloat(),
-            )
+        return try {
+            val scaled = Bitmap.createBitmap(INPUT_SIZE, INPUT_SIZE, Bitmap.Config.ARGB_8888)
+            val canvas = Canvas(scaled)
+            val m = Matrix().apply {
+                setScale(
+                    INPUT_SIZE.toFloat() / upright.width.toFloat(),
+                    INPUT_SIZE.toFloat() / upright.height.toFloat(),
+                )
+            }
+            canvas.drawBitmap(upright, m, resizePaint)
+            scaled
+        } finally {
+            upright.recycle()
         }
-        canvas.drawBitmap(upright, m, resizePaint)
-        upright.recycle()
-        return scaled
     }
 
     private fun applyExifOrientation(src: Bitmap, orientation: Int): Bitmap {

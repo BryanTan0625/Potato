@@ -3,11 +3,14 @@ package app.potato.camera.ui.gallery
 import android.content.Intent
 import android.graphics.Bitmap
 import android.net.Uri
+import android.view.HapticFeedbackConstants
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -18,6 +21,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
@@ -25,9 +29,9 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
 import androidx.compose.material.icons.outlined.Delete
-import androidx.compose.material.icons.outlined.Edit
 import androidx.compose.material.icons.outlined.Share
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.Text
@@ -35,38 +39,70 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.changedToUpIgnoreConsumed
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import app.potato.camera.data.PhotoEntity
+import app.potato.camera.ui.components.ExposureRouletteOverlay
 import app.potato.camera.ui.theme.PotatoTheme
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.withContext
+import uniffi.potato_core.EditSession
+import java.nio.ByteBuffer
+import java.util.Locale
 import kotlin.math.abs
+import kotlin.math.roundToInt
+
+private const val HOLD_ENGAGE_MS = 220L
+private const val ZERO_MAGNETIC_HALF_EV = 0.14f
+private const val INV_SQRT_2 = 0.70710677f
+
+/** Holds the target EV + frozen preview after release until the newly saved full-res bitmap loads. */
+private data class PinnedOverride(
+    val photoId: String,
+    val baselineRevision: Int,
+    val ev: Float,
+    val bitmap: Bitmap?,
+)
 
 @Composable
 fun PhotoViewerScreen(
     photos: List<PhotoEntity>,
     initialPhotoId: String,
+    savingPhotoIds: Set<String>,
     loadDisplayBitmap: (PhotoEntity) -> Bitmap?,
     onBack: () -> Unit,
-    onEdit: (PhotoEntity) -> Unit,
+    onAutoSaveExposure: (PhotoEntity, Float) -> Unit,
     onDelete: (PhotoEntity) -> Unit,
 ) {
     BackHandler(onBack = onBack)
     val colors = PotatoTheme.colors
     val context = LocalContext.current
+    val view = LocalView.current
+    val density = LocalDensity.current
 
     if (photos.isEmpty()) {
         LaunchedEffect(Unit) { onBack() }
@@ -84,6 +120,109 @@ fun PhotoViewerScreen(
     val currentPhoto = photos.getOrNull(pagerState.currentPage.coerceIn(0, photos.lastIndex)) ?: return
     var confirmDelete by remember { mutableStateOf(false) }
 
+    // --- Inline press-and-hold exposure roulette state ---
+    var isAdjustingExposure by remember { mutableStateOf(false) }
+    var draftEv by remember(currentPhoto.id) { mutableFloatStateOf(currentPhoto.editEv) }
+    var livePreviewBitmap by remember { mutableStateOf<Bitmap?>(null) }
+    var liveRenderedEv by remember { mutableFloatStateOf(Float.NaN) }
+    var liveFrameTick by remember { mutableIntStateOf(0) }
+    var pinnedOverride by remember { mutableStateOf<PinnedOverride?>(null) }
+
+    // Single coroutine owns the entire EditSession lifecycle (open -> render -> destroy) so native
+    // destroy() can never race with an in-flight renderPreview() FFI call on Dispatchers.Default.
+    LaunchedEffect(currentPhoto.id) {
+        val sessionPhotoId = currentPhoto.id
+        isAdjustingExposure = false
+        livePreviewBitmap = null
+        liveRenderedEv = Float.NaN
+        val pinned = pinnedOverride
+        draftEv = if (pinned != null && pinned.photoId == sessionPhotoId && pinned.baselineRevision == currentPhoto.editRevision) {
+            pinned.ev
+        } else {
+            currentPhoto.editEv
+        }
+
+        var session: EditSession? = null
+        try {
+            session = withContext(Dispatchers.Default) {
+                EditSession.open(
+                    negativePath = currentPhoto.negativePath,
+                    filmId = currentPhoto.filmId,
+                    maxPreviewEdge = 1440u,
+                    depthMapPath = currentPhoto.depthMapPath,
+                )
+            }
+            val w = session.width().toInt()
+            val h = session.height().toInt()
+            if (w <= 0 || h <= 0) return@LaunchedEffect
+
+            val buffers = arrayOf(
+                Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888),
+                Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888),
+            )
+            var slot = 0
+
+            // Conflated live preview render loop: renders while actively dragging AND ensures the exact
+            // final released EV finishes rendering into pinnedOverride even on rapid flick-release.
+            snapshotFlow {
+                val pin = pinnedOverride?.takeIf { it.photoId == sessionPhotoId }
+                when {
+                    isAdjustingExposure -> true to draftEv
+                    pin != null && (pin.bitmap == null || abs(liveRenderedEv - pin.ev) > 0.01f) -> true to pin.ev
+                    else -> false to 0f
+                }
+            }.collectLatest { (needRender, ev) ->
+                if (!needRender) return@collectLatest
+                val target = buffers[slot]
+                val flashStrength = currentPhoto.flashStrength
+                withContext(Dispatchers.Default) {
+                    val frame = session.renderPreview(ev, flashStrength)
+                    target.copyPixelsFromBuffer(ByteBuffer.wrap(frame.rgbaBytes))
+                }
+                slot = 1 - slot
+                livePreviewBitmap = target
+                liveRenderedEv = ev
+                liveFrameTick++
+
+                val curPin = pinnedOverride
+                if (!isAdjustingExposure && curPin != null && curPin.photoId == sessionPhotoId && abs(curPin.ev - ev) < 0.01f) {
+                    val frozen = runCatching { target.copy(Bitmap.Config.ARGB_8888, false) }.getOrNull()
+                    if (frozen != null) {
+                        pinnedOverride = curPin.copy(bitmap = frozen)
+                    }
+                }
+            }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: Exception) {
+            // Negative missing or unreadable; viewer still displays the exported bitmap.
+        } finally {
+            livePreviewBitmap = null
+            liveRenderedEv = Float.NaN
+            val toDestroy = session
+            if (toDestroy != null) {
+                withContext(NonCancellable + Dispatchers.Default) {
+                    runCatching { toDestroy.destroy() }
+                }
+            }
+        }
+    }
+
+    val evPerPixel = remember(density) { 4.0f / with(density) { 300.dp.toPx() } }
+    val latestPhoto by rememberUpdatedState(currentPhoto)
+    val latestPinned by rememberUpdatedState(pinnedOverride)
+    val latestLiveBmp by rememberUpdatedState(livePreviewBitmap)
+    val latestLiveEv by rememberUpdatedState(liveRenderedEv)
+    val latestAutoSave by rememberUpdatedState(onAutoSaveExposure)
+
+    val activeOverride = pinnedOverride?.takeIf { it.photoId == currentPhoto.id }
+    val displayedEv = when {
+        isAdjustingExposure -> draftEv
+        activeOverride != null -> activeOverride.ev
+        else -> currentPhoto.editEv
+    }
+    val isCurrentSaving = currentPhoto.id in savingPhotoIds
+
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -91,7 +230,7 @@ fun PhotoViewerScreen(
             .statusBarsPadding()
             .navigationBarsPadding(),
     ) {
-        // Top bar: Back + index counter
+        // Top bar: Back + subtle saving indicator + index counter
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -106,6 +245,26 @@ fun PhotoViewerScreen(
                 )
             }
             Spacer(Modifier.weight(1f))
+            if (isCurrentSaving) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    modifier = Modifier.padding(end = 12.dp),
+                ) {
+                    CircularProgressIndicator(
+                        color = colors.accent,
+                        strokeWidth = 1.6.dp,
+                        modifier = Modifier.size(11.dp),
+                    )
+                    Text(
+                        text = "SAVING",
+                        color = colors.muted,
+                        fontSize = 10.sp,
+                        fontFamily = FontFamily.Monospace,
+                        letterSpacing = 0.8.sp,
+                    )
+                }
+            }
             Text(
                 text = "${pagerState.currentPage + 1} / ${photos.size}",
                 color = colors.muted,
@@ -115,38 +274,163 @@ fun PhotoViewerScreen(
             )
         }
 
-        // Swipeable full-screen photo pager
-        HorizontalPager(
-            state = pagerState,
+        // Swipeable full-screen photo pager + translucent bottom-right quarter-arc exposure roulette
+        Box(
             modifier = Modifier
                 .weight(1f)
                 .fillMaxWidth(),
-            key = { idx -> photos[idx].id },
-        ) { page ->
-            val item = photos[page]
-            var bmp by remember(item.id, item.editRevision) { mutableStateOf<Bitmap?>(null) }
-            LaunchedEffect(item.id, item.editRevision) {
-                bmp = withContext(Dispatchers.IO) { loadDisplayBitmap(item) }
-            }
+        ) {
+            HorizontalPager(
+                state = pagerState,
+                userScrollEnabled = !isAdjustingExposure,
+                modifier = Modifier.fillMaxSize(),
+                key = { idx -> photos[idx].id },
+            ) { page ->
+                val item = photos[page]
+                val itemSaving = item.id in savingPhotoIds
+                // Keyed only on item.id so the previous bitmap stays visible while a newly saved editRevision decodes (zero flicker)
+                var bmp by remember(item.id) { mutableStateOf<Bitmap?>(null) }
+                var loadedRevision by remember(item.id) { mutableIntStateOf(-1) }
+                LaunchedEffect(item.id, item.editRevision) {
+                    bmp = withContext(Dispatchers.IO) { loadDisplayBitmap(item) }
+                    loadedRevision = item.editRevision
+                }
+                LaunchedEffect(item.id, loadedRevision, itemSaving) {
+                    val pin = pinnedOverride
+                    if (pin != null && pin.photoId == item.id && !itemSaving && loadedRevision == item.editRevision) {
+                        pinnedOverride = null
+                    }
+                }
 
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .padding(horizontal = 8.dp),
-                contentAlignment = Alignment.Center,
-            ) {
-                bmp?.let {
-                    Image(
-                        bitmap = it.asImageBitmap(),
-                        contentDescription = item.filmName,
-                        contentScale = ContentScale.Fit,
-                        modifier = Modifier.fillMaxSize(),
-                    )
+                val isCurrentPage = item.id == currentPhoto.id
+                val pageOverride = pinnedOverride?.takeIf { it.photoId == item.id }
+                val shownBitmap = when {
+                    isCurrentPage && isAdjustingExposure && livePreviewBitmap != null && liveFrameTick >= 0 ->
+                        livePreviewBitmap
+                    pageOverride?.bitmap != null -> pageOverride.bitmap
+                    else -> bmp
+                }
+
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(horizontal = 8.dp)
+                        .pointerInput(item.id) {
+                            awaitEachGesture {
+                                val down = awaitFirstDown(requireUnconsumed = false)
+                                val downPos = down.position
+                                val slop = viewConfiguration.touchSlop
+                                var movedTooFar = false
+                                var liftedEarly = false
+
+                                // Wait 220 ms without consuming so quick horizontal swipes pass straight to HorizontalPager
+                                withTimeoutOrNull(HOLD_ENGAGE_MS) {
+                                    while (true) {
+                                        val ev = awaitPointerEvent(PointerEventPass.Main)
+                                        val ch = ev.changes.firstOrNull { it.id == down.id }
+                                        if (ch == null || ch.changedToUpIgnoreConsumed()) {
+                                            liftedEarly = true
+                                            break
+                                        }
+                                        if ((ch.position - downPos).getDistance() > slop) {
+                                            movedTooFar = true
+                                            break
+                                        }
+                                    }
+                                }
+                                if (liftedEarly || movedTooFar) return@awaitEachGesture
+
+                                // Hold engaged: lock pager, show translucent bottom-right roulette, track continuous drag
+                                val targetPhoto = latestPhoto
+                                if (targetPhoto.id != item.id) return@awaitEachGesture
+                                val activePin = latestPinned?.takeIf { it.photoId == targetPhoto.id }
+                                val startEv = activePin?.ev ?: targetPhoto.editEv
+                                var continuousEv = startEv
+                                var snappedEv = startEv
+
+                                draftEv = startEv
+                                isAdjustingExposure = true
+                                view.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+
+                                try {
+                                    while (true) {
+                                        val ev = awaitPointerEvent(PointerEventPass.Main)
+                                        val ch = ev.changes.firstOrNull { it.id == down.id }
+                                        if (ch == null || !ch.pressed) break
+
+                                        val delta = ch.position - ch.previousPosition
+                                        ch.consume()
+
+                                        if (delta.x != 0f || delta.y != 0f) {
+                                            // Clockwise tangent of bottom-right quarter-arc: up & right = +EV, down & left = -EV
+                                            val tangentPx = (delta.x - delta.y) * INV_SQRT_2
+                                            continuousEv = (continuousEv + tangentPx * evPerPixel).coerceIn(-2.0f, 2.0f)
+
+                                            // Magnetic 0.0 EV detent + 1/3-stop increments
+                                            val nextSnapped = if (abs(continuousEv) < ZERO_MAGNETIC_HALF_EV) {
+                                                0f
+                                            } else {
+                                                ((continuousEv * 3f).roundToInt() / 3f).coerceIn(-2.0f, 2.0f)
+                                            }
+
+                                            if (abs(nextSnapped - snappedEv) > 0.01f) {
+                                                val haptic = if (abs(nextSnapped) < 0.01f) {
+                                                    HapticFeedbackConstants.KEYBOARD_TAP
+                                                } else {
+                                                    HapticFeedbackConstants.CLOCK_TICK
+                                                }
+                                                view.performHapticFeedback(haptic)
+                                                snappedEv = nextSnapped
+                                                draftEv = snappedEv
+                                            }
+                                        }
+                                    }
+                                } finally {
+                                    isAdjustingExposure = false
+                                }
+
+                                // Auto-save on release when EV actually changed (keep live proxy pinned until save finishes)
+                                if (abs(snappedEv - startEv) >= 0.04f) {
+                                    val exactMatch = abs(latestLiveEv - snappedEv) < 0.01f
+                                    val frozen = if (exactMatch) {
+                                        latestLiveBmp?.let { src ->
+                                            runCatching { src.copy(Bitmap.Config.ARGB_8888, false) }.getOrNull()
+                                        }
+                                    } else {
+                                        null
+                                    }
+                                    pinnedOverride = PinnedOverride(
+                                        photoId = targetPhoto.id,
+                                        baselineRevision = targetPhoto.editRevision,
+                                        ev = snappedEv,
+                                        bitmap = frozen,
+                                    )
+                                    latestAutoSave(targetPhoto, snappedEv)
+                                }
+                            }
+                        },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    shownBitmap?.let {
+                        Image(
+                            bitmap = it.asImageBitmap(),
+                            contentDescription = item.filmName,
+                            contentScale = ContentScale.Fit,
+                            modifier = Modifier.fillMaxSize(),
+                        )
+                    }
                 }
             }
+
+            // Translucent bottom-right concentric quarter-arc exposure roulette overlaid on top of the photo
+            ExposureRouletteOverlay(
+                visible = isAdjustingExposure,
+                ev = draftEv,
+                modifier = Modifier.fillMaxSize(),
+            )
         }
 
-        // Film & EV metadata caption under the photo
+        // Film, EV & Flash metadata caption under the photo
         Column(
             modifier = Modifier
                 .fillMaxWidth()
@@ -163,17 +447,17 @@ fun PhotoViewerScreen(
                     fontSize = 15.sp,
                     fontWeight = FontWeight.SemiBold,
                 )
-                val evDisplay = if (abs(currentPhoto.editEv) < 0.05f) "EV 0.0" else "EV %+.1f".format(currentPhoto.editEv)
+                val evDisplay = if (abs(displayedEv) < 0.05f) "EV 0.0" else "EV %+.1f".format(Locale.US, displayedEv)
                 Text(
                     text = evDisplay,
-                    color = if (abs(currentPhoto.editEv) >= 0.05f) colors.accent else colors.muted,
+                    color = if (isAdjustingExposure || abs(displayedEv) >= 0.05f) colors.accent else colors.muted,
                     fontSize = 13.sp,
                     fontFamily = FontFamily.Monospace,
                     fontWeight = FontWeight.Medium,
                 )
                 if (currentPhoto.flashStrength >= 0.01f) {
                     Text(
-                        text = "FLASH ${(currentPhoto.flashStrength * 100f).toInt()}%",
+                        text = "FLASH ${(currentPhoto.flashStrength * 100f).roundToInt()}%",
                         color = colors.accent,
                         fontSize = 12.sp,
                         fontFamily = FontFamily.Monospace,
@@ -192,7 +476,7 @@ fun PhotoViewerScreen(
             )
         }
 
-        // Bottom 3 actions: Edit (exposure wheel) | Share | Delete
+        // Minimal bottom actions: Share | Delete (exposure is adjusted by holding directly on the photo)
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -200,12 +484,6 @@ fun PhotoViewerScreen(
             horizontalArrangement = Arrangement.SpaceEvenly,
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            ViewerActionButton(
-                icon = Icons.Outlined.Edit,
-                label = "Edit",
-                accent = true,
-                onClick = { onEdit(currentPhoto) },
-            )
             ViewerActionButton(
                 icon = Icons.Outlined.Share,
                 label = "Share",
@@ -259,24 +537,19 @@ fun PhotoViewerScreen(
 private fun ViewerActionButton(
     icon: ImageVector,
     label: String,
-    accent: Boolean = false,
     danger: Boolean = false,
     onClick: () -> Unit,
 ) {
     val colors = PotatoTheme.colors
     val shape = RoundedCornerShape(16.dp)
-    val tint = when {
-        accent -> colors.accent
-        danger -> colors.danger
-        else -> colors.onBackground
-    }
+    val tint = if (danger) colors.danger else colors.onBackground
     Row(
         modifier = Modifier
             .clip(shape)
             .background(colors.surface)
-            .border(1.dp, if (accent) colors.accent.copy(alpha = 0.55f) else colors.muted.copy(alpha = 0.25f), shape)
+            .border(1.dp, colors.muted.copy(alpha = 0.25f), shape)
             .clickable(onClick = onClick)
-            .padding(horizontal = 16.dp, vertical = 10.dp),
+            .padding(horizontal = 20.dp, vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(6.dp),
     ) {

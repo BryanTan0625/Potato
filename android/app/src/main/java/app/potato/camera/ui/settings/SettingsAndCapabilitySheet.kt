@@ -1,5 +1,6 @@
 package app.potato.camera.ui.settings
 
+import android.view.HapticFeedbackConstants
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -17,12 +18,15 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -30,6 +34,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -41,6 +46,7 @@ import app.potato.camera.camera.label
 import app.potato.camera.data.UserSettings
 import app.potato.camera.ui.theme.PotatoTheme
 import app.potato.camera.ui.theme.ThemeMode
+import kotlin.math.roundToInt
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -49,6 +55,7 @@ fun SettingsAndCapabilitySheet(
     onThemeModeChange: (ThemeMode) -> Unit,
     onQualityChange: (Quality) -> Unit,
     onFlashEffectChange: (Boolean) -> Unit,
+    onFlashEffectStrengthChange: (Float) -> Unit,
     onShutterSoundChange: (Boolean) -> Unit,
     onShowGridChange: (Boolean) -> Unit,
     onSaveLocationChange: (Boolean) -> Unit,
@@ -133,13 +140,63 @@ fun SettingsAndCapabilitySheet(
             Spacer(Modifier.height(18.dp))
             HorizontalDivider(color = colors.muted.copy(alpha = 0.16f))
 
-            // 3. 3D Xenon Film Flash Effect on/off
+            // 3. 3D Xenon Film Flash Effect on/off + pre-shot strength slider (10%–100%, 5% steps)
             SettingToggleRow(
                 title = "Film Flash Effect",
                 subtitle = "3D Xenon strobe falloff & contrast when flash fires",
                 checked = settings.flashEffectEnabled,
                 onCheckedChange = onFlashEffectChange,
             )
+            AnimatedVisibility(visible = settings.flashEffectEnabled) {
+                val view = LocalView.current
+                val persistedPct = ((settings.flashEffectStrength * 20f).roundToInt() * 5).coerceIn(10, 100)
+                var sliderPct by remember(persistedPct) { mutableIntStateOf(persistedPct) }
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(bottom = 12.dp),
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            text = "Flash Strength",
+                            color = colors.muted,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Medium,
+                        )
+                        Text(
+                            text = "$sliderPct%",
+                            color = colors.accent,
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            fontFamily = FontFamily.Monospace,
+                        )
+                    }
+                    Slider(
+                        value = sliderPct.toFloat(),
+                        onValueChange = { raw ->
+                            val snapped = ((raw / 5f).roundToInt() * 5).coerceIn(10, 100)
+                            if (snapped != sliderPct) {
+                                sliderPct = snapped
+                                view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                                onFlashEffectStrengthChange(snapped / 100f)
+                            }
+                        },
+                        valueRange = 10f..100f,
+                        steps = 17,
+                        colors = SliderDefaults.colors(
+                            thumbColor = colors.accent,
+                            activeTrackColor = colors.accent,
+                            inactiveTrackColor = colors.sheetControlSurface,
+                            activeTickColor = Color.Transparent,
+                            inactiveTickColor = colors.muted.copy(alpha = 0.25f),
+                        ),
+                    )
+                }
+            }
             HorizontalDivider(color = colors.muted.copy(alpha = 0.16f))
 
             // 4. Shutter sound on/off
@@ -151,7 +208,7 @@ fun SettingsAndCapabilitySheet(
             )
             HorizontalDivider(color = colors.muted.copy(alpha = 0.16f))
 
-            // 4. Grid lines on/off
+            // 5. Grid lines on/off
             SettingToggleRow(
                 title = "Grid Lines",
                 subtitle = "3×3 rule-of-thirds composition guide",
@@ -160,7 +217,7 @@ fun SettingsAndCapabilitySheet(
             )
             HorizontalDivider(color = colors.muted.copy(alpha = 0.16f))
 
-            // 5. Save location GPS on/off
+            // 6. Save location GPS on/off
             SettingToggleRow(
                 title = "Save Location",
                 subtitle = "Embed GPS coordinates into photo EXIF",

@@ -524,6 +524,7 @@ fun CameraScreen(vm: CameraViewModel) {
             onThemeModeChange = { vm.updateThemeMode(it) },
             onQualityChange = { vm.updateQuality(it) },
             onFlashEffectChange = { vm.updateFlashEffectEnabled(it) },
+            onFlashEffectStrengthChange = { vm.updateFlashEffectStrength(it) },
             onShutterSoundChange = { vm.updateShutterSound(it) },
             onShowGridChange = { vm.updateShowGrid(it) },
             onSaveLocationChange = { wantEnabled ->

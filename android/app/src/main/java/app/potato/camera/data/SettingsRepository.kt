@@ -3,6 +3,7 @@ package app.potato.camera.data
 import android.content.Context
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.floatPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import app.potato.camera.camera.Quality
@@ -19,6 +20,8 @@ data class UserSettings(
     val showGrid: Boolean = false,
     val saveLocation: Boolean = false,
     val flashEffectEnabled: Boolean = true,
+    /** Pre-shot 3D Xenon flash strength (`0.10 .. 1.00`, default `0.70` = 70%). */
+    val flashEffectStrength: Float = PhotoRepository.DEFAULT_FLASH_STRENGTH,
     val selectedFilmId: String = "portrait400",
 )
 
@@ -29,12 +32,14 @@ class SettingsRepository(private val context: Context) {
     private val keyShowGrid = booleanPreferencesKey("show_grid")
     private val keySaveLocation = booleanPreferencesKey("save_location")
     private val keyFlashEffectEnabled = booleanPreferencesKey("flash_effect_enabled")
+    private val keyFlashEffectStrength = floatPreferencesKey("flash_effect_strength")
     private val keyFilmId = stringPreferencesKey("selected_film_id")
 
     val settings: Flow<UserSettings> = context.dataStore.data.map { prefs ->
         val q = prefs[keyQuality]?.let { raw ->
             runCatching { Quality.valueOf(raw) }.getOrNull()
         } ?: Quality.MAX
+        val rawStrength = prefs[keyFlashEffectStrength] ?: PhotoRepository.DEFAULT_FLASH_STRENGTH
         UserSettings(
             themeMode = ThemeMode.fromRaw(prefs[keyThemeMode]),
             quality = q,
@@ -42,6 +47,7 @@ class SettingsRepository(private val context: Context) {
             showGrid = prefs[keyShowGrid] ?: false,
             saveLocation = prefs[keySaveLocation] ?: false,
             flashEffectEnabled = prefs[keyFlashEffectEnabled] ?: true,
+            flashEffectStrength = rawStrength.coerceIn(0.10f, 1.00f),
             selectedFilmId = prefs[keyFilmId] ?: "portrait400",
         )
     }
@@ -68,6 +74,11 @@ class SettingsRepository(private val context: Context) {
 
     suspend fun setFlashEffectEnabled(enabled: Boolean) {
         context.dataStore.edit { it[keyFlashEffectEnabled] = enabled }
+    }
+
+    suspend fun setFlashEffectStrength(strength: Float) {
+        val clamped = strength.coerceIn(0.10f, 1.00f)
+        context.dataStore.edit { it[keyFlashEffectStrength] = clamped }
     }
 
     suspend fun setSelectedFilmId(filmId: String) {
