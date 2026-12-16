@@ -1,0 +1,13 @@
+﻿# Silver-gelatin B&W print (neutral-warm fibre paper look).
+id = "bw_print"
+mode = "scan"
+flare = 0.0015
+tone = [1.0, 0.996, 0.986]
+
+[curve]
+gamma = 1.26
+d_mid = 0.74
+d_min = 0.008
+d_max = 2.85
+toe = 0.16
+shoulder = 0.17

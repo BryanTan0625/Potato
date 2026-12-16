@@ -212,6 +212,10 @@ class CameraViewModel(app: Application) : AndroidViewModel(app) {
         if (enabled) locationHelper.startIfPermitted() else locationHelper.stop()
     }
 
+    fun updateFlashEffectEnabled(enabled: Boolean) {
+        viewModelScope.launch { settingsRepo.setFlashEffectEnabled(enabled) }
+    }
+
     fun setDeviceOrientation(degrees: Int) {
         controller?.deviceOrientation = degrees
     }
@@ -230,6 +234,7 @@ class CameraViewModel(app: Application) : AndroidViewModel(app) {
         val curSettings = settings.value
         val playSound = curSettings.shutterSound
         val shotQuality = curSettings.quality
+        val shotFlashEffect = curSettings.flashEffectEnabled
         val shotEv = ev
         val shotLocation = if (curSettings.saveLocation) locationHelper.currentLocation() else null
 
@@ -250,6 +255,8 @@ class CameraViewModel(app: Application) : AndroidViewModel(app) {
                         film = film,
                         captureEv = shotEv,
                         quality = shotQuality,
+                        flashFired = image.flashFired,
+                        flashEffectEnabled = shotFlashEffect,
                         location = shotLocation,
                     )
                 }
@@ -258,6 +265,7 @@ class CameraViewModel(app: Application) : AndroidViewModel(app) {
                 Log.i(
                     TAG,
                     "Developed ${entity.width}x${entity.height} (HDR=${entity.negativeIsHdr}, " +
+                        "FlashFired=${entity.flashFired}, Flash=${(entity.flashStrength * 100).toInt()}%, " +
                         "GPS=${shotLocation != null}) with ${film.name} -> ${entity.exportUri}"
                 )
             } catch (e: Exception) {
@@ -271,14 +279,25 @@ class CameraViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    fun saveExposureEdit(photo: PhotoEntity, newEv: Float) {
+    suspend fun prepareDepthMapForEditor(photo: PhotoEntity): String? =
+        withContext(Dispatchers.Default) {
+            repository.ensureTempDepthMap(photo)
+        }
+
+    fun savePhotoEdit(photo: PhotoEntity, newEv: Float, newFlashStrength: Float, tempDepthPath: String?) {
         if (isSavingEdit) return
         isSavingEdit = true
         val iso = films.firstOrNull { it.id == photo.filmId }?.iso?.toInt() ?: 400
         viewModelScope.launch {
             try {
                 withContext(Dispatchers.Default) {
-                    repository.reEditExposure(photo.id, newEv, iso)
+                    repository.reEditPhoto(
+                        photoId = photo.id,
+                        newEditEv = newEv,
+                        newFlashStrength = newFlashStrength,
+                        tempDepthPath = tempDepthPath,
+                        filmIso = iso,
+                    )
                 }
                 screen = AppScreen.Viewer(photo.id)
             } catch (e: Exception) {
@@ -300,6 +319,7 @@ class CameraViewModel(app: Application) : AndroidViewModel(app) {
         locationHelper.stop()
         controller?.release()
         shutterAudio.release()
+        repository.close()
     }
 
     companion object {

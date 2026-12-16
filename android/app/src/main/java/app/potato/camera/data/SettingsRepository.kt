@@ -18,6 +18,7 @@ data class UserSettings(
     val shutterSound: Boolean = true,
     val showGrid: Boolean = false,
     val saveLocation: Boolean = false,
+    val flashEffectEnabled: Boolean = true,
     val selectedFilmId: String = "portrait400",
 )
 
@@ -27,6 +28,7 @@ class SettingsRepository(private val context: Context) {
     private val keyShutterSound = booleanPreferencesKey("shutter_sound")
     private val keyShowGrid = booleanPreferencesKey("show_grid")
     private val keySaveLocation = booleanPreferencesKey("save_location")
+    private val keyFlashEffectEnabled = booleanPreferencesKey("flash_effect_enabled")
     private val keyFilmId = stringPreferencesKey("selected_film_id")
 
     val settings: Flow<UserSettings> = context.dataStore.data.map { prefs ->
@@ -39,6 +41,7 @@ class SettingsRepository(private val context: Context) {
             shutterSound = prefs[keyShutterSound] ?: true,
             showGrid = prefs[keyShowGrid] ?: false,
             saveLocation = prefs[keySaveLocation] ?: false,
+            flashEffectEnabled = prefs[keyFlashEffectEnabled] ?: true,
             selectedFilmId = prefs[keyFilmId] ?: "portrait400",
         )
     }
@@ -61,6 +64,10 @@ class SettingsRepository(private val context: Context) {
 
     suspend fun setSaveLocation(enabled: Boolean) {
         context.dataStore.edit { it[keySaveLocation] = enabled }
+    }
+
+    suspend fun setFlashEffectEnabled(enabled: Boolean) {
+        context.dataStore.edit { it[keyFlashEffectEnabled] = enabled }
     }
 
     suspend fun setSelectedFilmId(filmId: String) {

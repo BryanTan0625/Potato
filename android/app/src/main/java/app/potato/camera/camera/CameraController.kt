@@ -36,6 +36,8 @@ class CapturedImage(
     val config: CaptureConfig,
     val iso: Int?,
     val exposureTimeNs: Long?,
+    /** True when hardware flash actually fired for this exposure (accurate in both ON and AUTO). */
+    val flashFired: Boolean,
 )
 
 /**
@@ -70,8 +72,11 @@ class CameraController(context: Context, val profile: CameraProfile) {
     private var jpegRBroken = false
     private var wantOpen = false
     private var pending: CompletableDeferred<CapturedImage>? = null
+    private var pendingImageBytes: ByteArray? = null
     private var pendingResult: TotalCaptureResult? = null
+    private var pendingCaptureFlashMode: FlashMode = FlashMode.OFF
     private var precaptureTimeoutRunnable: Runnable? = null
+    private var resultWaitTimeoutRunnable: Runnable? = null
 
     // --- values written from UI thread ---
     @Volatile private var quality = Quality.MAX
@@ -399,9 +404,12 @@ class CameraController(context: Context, val profile: CameraProfile) {
             return
         }
         cancelPrecaptureTimeout()
+        cancelResultWaitTimeout()
         pending?.completeExceptionally(IllegalStateException("Superseded"))
         pending = deferred
+        pendingImageBytes = null
         pendingResult = null
+        pendingCaptureFlashMode = if (profile.flashAvailable) flashMode else FlashMode.OFF
 
         val useFlashPrecapture = profile.flashAvailable && flashMode != FlashMode.OFF && ps != null
         if (!useFlashPrecapture) {
@@ -509,17 +517,26 @@ class CameraController(context: Context, val profile: CameraProfile) {
                 override fun onCaptureCompleted(
                     session: CameraCaptureSession, request: CaptureRequest, result: TotalCaptureResult,
                 ) {
+                    if (pending !== deferred) return
                     pendingResult = result
+                    tryCompleteCapture(forceWithoutResult = false)
                 }
 
                 override fun onCaptureFailed(
                     session: CameraCaptureSession, request: CaptureRequest, failure: CaptureFailure,
                 ) {
+                    if (pending !== deferred) return
+                    cancelResultWaitTimeout()
+                    pendingImageBytes = null
+                    pendingResult = null
                     pending?.completeExceptionally(IllegalStateException("Capture failed (${failure.reason})"))
                     pending = null
                 }
             }, handler)
         } catch (e: Exception) {
+            cancelResultWaitTimeout()
+            pendingImageBytes = null
+            pendingResult = null
             pending = null
             deferred.completeExceptionally(e)
         }
@@ -530,6 +547,11 @@ class CameraController(context: Context, val profile: CameraProfile) {
         precaptureTimeoutRunnable = null
     }
 
+    private fun cancelResultWaitTimeout() {
+        resultWaitTimeoutRunnable?.let { handler.removeCallbacks(it) }
+        resultWaitTimeoutRunnable = null
+    }
+
     private fun onImageAvailable(r: ImageReader) {
         val image = runCatching { r.acquireLatestImage() }.getOrNull() ?: return
         val bytes = try {
@@ -538,16 +560,49 @@ class CameraController(context: Context, val profile: CameraProfile) {
         } finally {
             image.close()
         }
+        if (pending == null) return
+        pendingImageBytes = bytes
+        if (pendingResult != null) {
+            tryCompleteCapture(forceWithoutResult = false)
+        } else {
+            // Wait briefly for TotalCaptureResult so FLASH_STATE_FIRED is accurate even if
+            // ImageReader delivers bytes slightly before onCaptureCompleted fires.
+            cancelResultWaitTimeout()
+            val timeout = Runnable { tryCompleteCapture(forceWithoutResult = true) }
+            resultWaitTimeoutRunnable = timeout
+            handler.postDelayed(timeout, 600L)
+        }
+    }
+
+    private fun tryCompleteCapture(forceWithoutResult: Boolean) {
         val d = pending ?: return
+        val bytes = pendingImageBytes ?: return
         val cfg = config ?: return
-        pending = null
         val res = pendingResult
+        if (res == null && !forceWithoutResult) return
+
+        cancelResultWaitTimeout()
+        pending = null
+        pendingImageBytes = null
+        pendingResult = null
+
+        val flashState = res?.get(CaptureResult.FLASH_STATE)
+        val flashFired = when (flashState) {
+            CaptureResult.FLASH_STATE_FIRED -> true
+            CaptureResult.FLASH_STATE_READY,
+            CaptureResult.FLASH_STATE_CHARGING,
+            CaptureResult.FLASH_STATE_UNAVAILABLE,
+            CaptureResult.FLASH_STATE_PARTIAL -> false
+            else -> profile.flashAvailable && pendingCaptureFlashMode == FlashMode.ON
+        }
+
         d.complete(
             CapturedImage(
                 bytes = bytes,
                 config = cfg,
                 iso = res?.get(CaptureResult.SENSOR_SENSITIVITY),
                 exposureTimeNs = res?.get(CaptureResult.SENSOR_EXPOSURE_TIME),
+                flashFired = flashFired,
             )
         )
     }
@@ -564,11 +619,14 @@ class CameraController(context: Context, val profile: CameraProfile) {
 
     private fun closeSessionInternal() {
         cancelPrecaptureTimeout()
+        cancelResultWaitTimeout()
         handler.removeCallbacks(reconfigureCheck)
         handler.removeCallbacks(clearFocusRunnable)
         focusRegion = null
         manualFocusLocked = false
         sessionGeneration++
+        pendingImageBytes = null
+        pendingResult = null
         pending?.completeExceptionally(IllegalStateException("Camera closed"))
         pending = null
         try { session?.close() } catch (_: Exception) {}

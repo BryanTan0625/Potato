@@ -11,6 +11,7 @@ import android.provider.MediaStore
 import android.util.Log
 import androidx.exifinterface.media.ExifInterface
 import app.potato.camera.camera.Quality
+import app.potato.camera.ml.DepthEstimator
 import kotlinx.coroutines.flow.Flow
 import uniffi.potato_core.FilmInfo
 import uniffi.potato_core.RenderRequest
@@ -31,13 +32,20 @@ class PhotoRepository(context: Context) {
     private val appContext = context.applicationContext
     private val dao = PhotoDatabase.get(appContext).photoDao()
     private val negativesDir = File(appContext.filesDir, "negatives").apply { mkdirs() }
+    private val depthDir = File(appContext.filesDir, "depth").apply { mkdirs() }
     private val thumbsDir = File(appContext.filesDir, "thumbs").apply { mkdirs() }
     private val tempDir = File(appContext.cacheDir, "renders").apply { mkdirs() }
+    private val depthEstimator = DepthEstimator(appContext)
 
     val photos: Flow<List<PhotoEntity>> = dao.observeAll()
 
+    fun close() {
+        depthEstimator.close()
+    }
+
     /**
-     * Saves the camera's raw negative, runs the initial full-res film render (`editEv = 0`),
+     * Saves the camera's raw negative, runs MiDaS depth estimation when hardware flash fired
+     * and the Xenon flash effect is enabled, runs the initial full-res film render,
      * exports to `DCIM/Potato`, and records the non-destructive recipe in Room.
      */
     fun captureAndDevelop(
@@ -45,11 +53,14 @@ class PhotoRepository(context: Context) {
         film: FilmInfo,
         captureEv: Float,
         quality: Quality,
+        flashFired: Boolean = false,
+        flashEffectEnabled: Boolean = true,
         location: Location? = null,
     ): PhotoEntity {
         val id = UUID.randomUUID().toString()
         val createdAt = System.currentTimeMillis()
         val negFile = File(negativesDir, "$id.jpg")
+        val depthFile = File(depthDir, "$id.bin")
         val thumbFile = File(thumbsDir, "$id.jpg")
         val tempOut = File(tempDir, "out_$id.jpg")
 
@@ -58,15 +69,24 @@ class PhotoRepository(context: Context) {
             Quality.HIGH -> 4096
             Quality.STANDARD -> 2640
         }
+        val initialFlashStrength = if (flashFired && flashEffectEnabled) DEFAULT_FLASH_STRENGTH else 0f
 
         try {
             negFile.writeBytes(negativeBytes)
+
+            val savedDepthPath: String? = if (initialFlashStrength > 0f && depthEstimator.estimateToFile(negFile, depthFile)) {
+                depthFile.absolutePath
+            } else {
+                null
+            }
 
             val renderOut = uniffi.potato_core.render(
                 RenderRequest(
                     negativePath = negFile.absolutePath,
                     filmId = film.id,
                     editEv = 0f,
+                    flashStrength = initialFlashStrength,
+                    depthMapPath = savedDepthPath,
                     outputPath = tempOut.absolutePath,
                     thumbPath = thumbFile.absolutePath,
                     jpegQuality = 95u.toUByte(),
@@ -74,7 +94,16 @@ class PhotoRepository(context: Context) {
                 )
             )
 
-            writeExif(negFile, tempOut, film.name, film.iso.toInt(), editEv = 0f, location = location, prevExportUri = null)
+            writeExif(
+                negFile = negFile,
+                renderedFile = tempOut,
+                filmName = film.name,
+                iso = film.iso.toInt(),
+                editEv = 0f,
+                flashStrength = initialFlashStrength,
+                location = location,
+                prevExportUri = null,
+            )
             val exportUri = insertMediaStore(tempOut, createdAt)
 
             val entity = PhotoEntity(
@@ -92,10 +121,14 @@ class PhotoRepository(context: Context) {
                 exportUri = exportUri.toString(),
                 thumbPath = thumbFile.absolutePath,
                 editRevision = 0,
+                flashFired = flashFired,
+                flashStrength = initialFlashStrength,
+                depthMapPath = savedDepthPath,
             )
             return entity
         } catch (e: Exception) {
             negFile.delete()
+            depthFile.delete()
             thumbFile.delete()
             throw e
         } finally {
@@ -108,10 +141,39 @@ class PhotoRepository(context: Context) {
     }
 
     /**
-     * Re-renders full-resolution from the original negative at [newEditEv]
+     * Ensures a `PDEP` depth map exists for interactive Editor previewing.
+     * Reuses the saved `files/depth/{id}.bin` when present, or writes a temporary depth file
+     * into `cacheDir/renders/` for non-flash photos (promoted to permanent storage only on save).
+     */
+    fun ensureTempDepthMap(photo: PhotoEntity): String? {
+        val existingPath = photo.depthMapPath
+        if (existingPath != null && File(existingPath).exists()) {
+            return existingPath
+        }
+        val negFile = File(photo.negativePath)
+        if (!negFile.exists()) return null
+        val tempDepth = File(tempDir, "depth_${photo.id}.bin")
+        if (tempDepth.exists() && tempDepth.length() > 8L) {
+            return tempDepth.absolutePath
+        }
+        return if (depthEstimator.estimateToFile(negFile, tempDepth)) {
+            tempDepth.absolutePath
+        } else {
+            null
+        }
+    }
+
+    /**
+     * Re-renders full-resolution from the original negative at [newEditEv] and [newFlashStrength]
      * and replaces the exported `DCIM/Potato` file in place.
      */
-    suspend fun reEditExposure(photoId: String, newEditEv: Float, filmIso: Int): PhotoEntity {
+    suspend fun reEditPhoto(
+        photoId: String,
+        newEditEv: Float,
+        newFlashStrength: Float,
+        tempDepthPath: String?,
+        filmIso: Int,
+    ): PhotoEntity {
         val existing = dao.getById(photoId) ?: error("Photo not found")
         val negFile = File(existing.negativePath)
         require(negFile.exists()) { "Original negative file is missing" }
@@ -121,6 +183,24 @@ class PhotoRepository(context: Context) {
 
         val clampedEv = newEditEv.coerceIn(-2f, 2f)
         val snappedEv = if (abs(clampedEv) < 0.01f) 0f else uniffi.potato_core.snapEv(clampedEv, 0.01f)
+        val clampedFlash = newFlashStrength.coerceIn(0f, 1f)
+        val snappedFlash = if (clampedFlash < 0.01f) 0f else (clampedFlash * 100f).toInt() / 100f
+
+        var persistedDepthPath = existing.depthMapPath?.takeIf { File(it).exists() }
+        if (snappedFlash > 0f && persistedDepthPath == null) {
+            val permanentDepth = File(depthDir, "${existing.id}.bin")
+            val tempFile = tempDepthPath?.let { File(it) }?.takeIf { it.exists() }
+            if (tempFile != null) {
+                runCatching {
+                    tempFile.copyTo(permanentDepth, overwrite = true)
+                    if (tempFile.parentFile == tempDir) tempFile.delete()
+                    persistedDepthPath = permanentDepth.absolutePath
+                }
+            }
+            if (persistedDepthPath == null && depthEstimator.estimateToFile(negFile, permanentDepth)) {
+                persistedDepthPath = permanentDepth.absolutePath
+            }
+        }
 
         try {
             val renderOut = uniffi.potato_core.render(
@@ -128,6 +208,8 @@ class PhotoRepository(context: Context) {
                     negativePath = negFile.absolutePath,
                     filmId = existing.filmId,
                     editEv = snappedEv,
+                    flashStrength = snappedFlash,
+                    depthMapPath = persistedDepthPath,
                     outputPath = tempOut.absolutePath,
                     thumbPath = thumbFile.absolutePath,
                     jpegQuality = 95u.toUByte(),
@@ -136,13 +218,24 @@ class PhotoRepository(context: Context) {
             )
 
             val currentUri = Uri.parse(existing.exportUri)
-            writeExif(negFile, tempOut, existing.filmName, filmIso, editEv = snappedEv, location = null, prevExportUri = currentUri)
+            writeExif(
+                negFile = negFile,
+                renderedFile = tempOut,
+                filmName = existing.filmName,
+                iso = filmIso,
+                editEv = snappedEv,
+                flashStrength = snappedFlash,
+                location = null,
+                prevExportUri = currentUri,
+            )
 
             // Overwrite the existing DCIM/Potato MediaStore entry in place; if externally removed, recreate it.
             val finalUri = overwriteOrInsertMediaStore(currentUri, tempOut, existing.createdAt)
 
             val updated = existing.copy(
                 editEv = snappedEv,
+                flashStrength = snappedFlash,
+                depthMapPath = persistedDepthPath,
                 width = renderOut.width.toInt(),
                 height = renderOut.height.toInt(),
                 negativeIsHdr = renderOut.isUltraHdrSource,
@@ -156,10 +249,12 @@ class PhotoRepository(context: Context) {
         }
     }
 
-    /** Deletes negative, thumbnail, Room entry, and exported `DCIM/Potato` MediaStore entry. */
+    /** Deletes negative, depth map, thumbnail, Room entry, and exported `DCIM/Potato` MediaStore entry. */
     suspend fun delete(photo: PhotoEntity) {
         dao.deleteById(photo.id)
         runCatching { File(photo.negativePath).delete() }
+        runCatching { photo.depthMapPath?.let { File(it).delete() } }
+        runCatching { File(tempDir, "depth_${photo.id}.bin").delete() }
         runCatching { File(photo.thumbPath).delete() }
         runCatching {
             appContext.contentResolver.delete(Uri.parse(photo.exportUri), null, null)
@@ -194,6 +289,7 @@ class PhotoRepository(context: Context) {
         filmName: String,
         iso: Int,
         editEv: Float,
+        flashStrength: Float,
         location: Location?,
         prevExportUri: Uri?,
     ) {
@@ -218,8 +314,9 @@ class PhotoRepository(context: Context) {
             }
             dst.setAttribute(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL.toString())
             val evTag = if (abs(editEv) < 0.04f) "" else ", EV %+.1f".format(Locale.US, editEv)
-            dst.setAttribute(ExifInterface.TAG_SOFTWARE, "Potato ($filmName$evTag)")
-            dst.setAttribute(ExifInterface.TAG_IMAGE_DESCRIPTION, "Potato Film: $filmName (ISO $iso)$evTag")
+            val flashTag = if (flashStrength < 0.01f) "" else ", Flash %.0f%%".format(Locale.US, flashStrength * 100f)
+            dst.setAttribute(ExifInterface.TAG_SOFTWARE, "Potato ($filmName$evTag$flashTag)")
+            dst.setAttribute(ExifInterface.TAG_IMAGE_DESCRIPTION, "Potato Film: $filmName (ISO $iso)$evTag$flashTag")
             dst.saveAttributes()
         }
     }
@@ -273,6 +370,7 @@ class PhotoRepository(context: Context) {
     companion object {
         private const val TAG = "PotatoRepo"
         private const val ALBUM = "Potato"
+        const val DEFAULT_FLASH_STRENGTH = 0.70f
 
         private val COPIED_EXIF_TAGS = listOf(
             ExifInterface.TAG_MAKE,

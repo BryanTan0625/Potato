@@ -2,41 +2,52 @@ id = "chrome100"
 name = "Chrome 100"
 iso = 100
 kind = "slide"
+reference = "Fujifilm Fujichrome Provia 100F (RDP III)"
 accent_hex = "#4F8EC9"
-description = "Clean reversal slide film, cool neutral whites and deep blacks"
+description = "Clean reversal film: neutral greys, faithful colour, deep transparent blacks"
+finish = "lightbox"
 
-[tone]
-toe = 0.28
-shoulder = 0.76
-contrast = 1.18
-black_lift = 0.003
+[light]
+scene_cct = 5500.0
+balance_cct = 5500.0
 
-[color]
-matrix = [
-    [1.02, -0.02,  0.00],
-    [-0.01, 1.02, -0.01],
-    [0.00,  0.01,  1.03],
-]
-warmth = -0.030
-tint = -0.006
-saturation = 1.08
-skin_hue_shift = 0.005
-skin_sat = 0.98
-green_hue_shift = -0.015
-green_sat = 1.04
-blue_hue_shift = -0.010
-blue_sat = 1.14
-shadow_tint = [-0.006, 0.002, 0.018]
-highlight_tint = [-0.004, 0.004, 0.012]
+[sensitivity]
+blue  = [[440.0, 20.0, 1.0]]
+green = [[545.0, 20.0, 1.0]]
+red   = [[650.0, 18.0, 1.0]]
+
+# Reversal curve (density falls with exposure). Hard highlight shoulder, deep D-max.
+[curves]
+red   = { gamma = 1.38, d_mid = 1.02, d_min = 0.10, d_max = 3.40, toe = 0.34, shoulder = 0.15 }
+green = { gamma = 1.38, d_mid = 1.02, d_min = 0.10, d_max = 3.40, toe = 0.34, shoulder = 0.15 }
+blue  = { gamma = 1.37, d_mid = 1.02, d_min = 0.10, d_max = 3.40, toe = 0.34, shoulder = 0.15 }
+
+[interimage]
+matrix = [[0.0, 0.10, 0.05], [0.08, 0.0, 0.06], [0.04, 0.08, 0.0]]
+
+# E-6 dyes, no coloured-coupler mask.
+[dyes]
+mask = 0.0
+cyan    = { main = [[655.0, 45.0, 1.0]], unwanted = [[540.0, 40.0, 0.10], [440.0, 35.0, 0.08]] }
+magenta = { main = [[548.0, 32.0, 1.0]], unwanted = [[440.0, 30.0, 0.25], [620.0, 30.0, 0.05]] }
+yellow  = { main = [[445.0, 28.0, 1.0]], unwanted = [[520.0, 25.0, 0.06]] }
 
 [grain]
 amount = 0.10
-size = 0.80
+size = 0.78
+layer_size = [1.0, 0.9, 1.15]
+shared = 0.55
 
 [halation]
-amount = 0.05
+amount = 0.02
 radius = 0.006
-threshold = 0.88
+threshold_ev = 2.0
 
 [vignette]
 amount = 0.14
+
+[trim]
+exposure = 0.0
+balance = [0.0, 0.0, 0.01]
+saturation = 1.0
+contrast = 1.0

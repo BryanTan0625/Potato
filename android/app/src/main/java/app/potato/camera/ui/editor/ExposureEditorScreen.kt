@@ -1,6 +1,7 @@
 package app.potato.camera.ui.editor
 
 import android.graphics.Bitmap
+import android.view.HapticFeedbackConstants
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -35,13 +36,16 @@ import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import app.potato.camera.data.PhotoEntity
+import app.potato.camera.data.PhotoRepository
 import app.potato.camera.ui.components.RulerWheel
 import app.potato.camera.ui.theme.PotatoTheme
 import kotlinx.coroutines.CancellationException
@@ -51,23 +55,32 @@ import kotlinx.coroutines.withContext
 import uniffi.potato_core.EditSession
 import java.nio.ByteBuffer
 import kotlin.math.abs
+import kotlin.math.roundToInt
+
+private enum class EditorTab { EXPOSURE, FLASH }
 
 /**
- * Post-shot non-destructive exposure editor.
- * Keeps the film stock fixed (like real film) and lets the user turn a tactile ±2.0 EV wheel
- * in 1/3-stop detents with real-time Rust proxy rendering from the stored negative.
+ * Post-shot non-destructive darkroom editor.
+ * Keeps the film stock fixed (like real film) and lets the user adjust Exposure (±2.0 EV)
+ * and 3D Xenon Film Flash (0–100%) with real-time Rust proxy rendering from the stored negative.
  */
 @Composable
 fun ExposureEditorScreen(
     photo: PhotoEntity,
     isSaving: Boolean,
+    onPrepareDepth: suspend (PhotoEntity) -> String?,
     onCancel: () -> Unit,
-    onSave: (Float) -> Unit,
+    onSave: (Float, Float, String?) -> Unit,
 ) {
     BackHandler(enabled = !isSaving, onBack = onCancel)
     val colors = PotatoTheme.colors
+    val view = LocalView.current
 
+    var activeTab by remember(photo.id) { mutableStateOf(EditorTab.EXPOSURE) }
     var draftEv by remember(photo.id) { mutableFloatStateOf(photo.editEv) }
+    var draftFlash by remember(photo.id) { mutableFloatStateOf(photo.flashStrength) }
+    var resolvedDepthPath by remember(photo.id) { mutableStateOf(photo.depthMapPath) }
+    var depthRevision by remember(photo.id) { mutableIntStateOf(0) }
     var session by remember(photo.id) { mutableStateOf<EditSession?>(null) }
     var previewBitmap by remember(photo.id) { mutableStateOf<Bitmap?>(null) }
     // Bumped each time pixels are updated so Compose redraws even when reusing a Bitmap dimensions-wise
@@ -81,7 +94,7 @@ fun ExposureEditorScreen(
         }
     }
 
-    // Open cached linear HDR proxy once on entry (~1440px long edge -> ~20 ms per EV drag tick).
+    // Open cached linear HDR proxy once on entry (~1440px long edge -> ~20 ms per drag tick).
     // Destroys native session immediately if composition is cancelled mid-open so native RAM never leaks.
     LaunchedEffect(photo.id) {
         var openedSession: EditSession? = null
@@ -91,6 +104,7 @@ fun ExposureEditorScreen(
                     negativePath = photo.negativePath,
                     filmId = photo.filmId,
                     maxPreviewEdge = 1440u,
+                    depthMapPath = photo.depthMapPath,
                 )
             }
             session = openedSession
@@ -100,6 +114,21 @@ fun ExposureEditorScreen(
         } catch (e: Exception) {
             openedSession?.destroy()
             loadError = "Could not open negative: ${e.message}"
+        }
+    }
+
+    // If this photo has no cached depth map yet (e.g. non-flash shot), compute MiDaS depth in background
+    // (~30 ms) and attach it to the live EditSession so switching to the FLASH tab is instant & 3D-aware.
+    LaunchedEffect(session, photo.id) {
+        val activeSession = session ?: return@LaunchedEffect
+        if (resolvedDepthPath != null) return@LaunchedEffect
+        val computedPath = onPrepareDepth(photo) ?: return@LaunchedEffect
+        val attached = withContext(Dispatchers.Default) {
+            runCatching { activeSession.setDepthMap(computedPath); true }.getOrDefault(false)
+        }
+        if (attached) {
+            resolvedDepthPath = computedPath
+            depthRevision++
         }
     }
 
@@ -115,10 +144,10 @@ fun ExposureEditorScreen(
         )
         var slot = 0
 
-        snapshotFlow { draftEv }.collectLatest { ev ->
+        snapshotFlow { Triple(draftEv, draftFlash, depthRevision) }.collectLatest { (ev, fl, _) ->
             val targetBmp = buffers[slot]
             withContext(Dispatchers.Default) {
-                val frame = activeSession.renderPreview(ev)
+                val frame = activeSession.renderPreview(ev, fl)
                 targetBmp.copyPixelsFromBuffer(ByteBuffer.wrap(frame.rgbaBytes))
             }
             slot = 1 - slot
@@ -177,7 +206,9 @@ fun ExposureEditorScreen(
                     modifier = Modifier
                         .clip(shape)
                         .background(colors.accentFill)
-                        .clickable(enabled = session != null && !isSaving) { onSave(draftEv) }
+                        .clickable(enabled = session != null && !isSaving) {
+                            onSave(draftEv, draftFlash, resolvedDepthPath)
+                        }
                         .padding(horizontal = 16.dp, vertical = 7.dp),
                 ) {
                     Text(
@@ -245,7 +276,8 @@ fun ExposureEditorScreen(
             }
         }
 
-        // Exposure Wheel (±2.0 EV, 1/3-stop clicks, haptics, double-tap to reset to 0.0)
+        // Tabbed EXPOSURE | FLASH pills over one tactile RulerWheel
+        val defaultFlash = if (photo.flashFired) PhotoRepository.DEFAULT_FLASH_STRENGTH else 0f
         Column(
             modifier = Modifier
                 .fillMaxWidth()
@@ -257,14 +289,39 @@ fun ExposureEditorScreen(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Text(
-                    text = "EXPOSURE",
-                    color = colors.muted,
-                    fontSize = 11.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    letterSpacing = 1.3.sp,
-                )
-                if (abs(draftEv) >= 0.05f && !isSaving) {
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    EditorTabPill(
+                        label = "EXPOSURE",
+                        selected = activeTab == EditorTab.EXPOSURE,
+                        active = abs(draftEv) >= 0.05f,
+                        onClick = {
+                            if (!isSaving && activeTab != EditorTab.EXPOSURE) {
+                                view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                                activeTab = EditorTab.EXPOSURE
+                            }
+                        },
+                    )
+                    EditorTabPill(
+                        label = "FLASH",
+                        selected = activeTab == EditorTab.FLASH,
+                        active = draftFlash >= 0.01f,
+                        onClick = {
+                            if (!isSaving && activeTab != EditorTab.FLASH) {
+                                view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                                activeTab = EditorTab.FLASH
+                            }
+                        },
+                    )
+                }
+
+                val showReset = when (activeTab) {
+                    EditorTab.EXPOSURE -> abs(draftEv) >= 0.05f && !isSaving
+                    EditorTab.FLASH -> abs(draftFlash - defaultFlash) >= 0.02f && !isSaving
+                }
+                if (showReset) {
                     Text(
                         text = "RESET",
                         color = colors.accent,
@@ -273,25 +330,94 @@ fun ExposureEditorScreen(
                         fontFamily = FontFamily.Monospace,
                         modifier = Modifier
                             .clip(RoundedCornerShape(6.dp))
-                            .clickable { draftEv = 0f }
+                            .clickable {
+                                when (activeTab) {
+                                    EditorTab.EXPOSURE -> draftEv = 0f
+                                    EditorTab.FLASH -> draftFlash = defaultFlash
+                                }
+                            }
                             .padding(horizontal = 6.dp, vertical = 2.dp),
                     )
                 }
             }
 
-            Spacer(Modifier.height(6.dp))
+            Spacer(Modifier.height(8.dp))
 
-            RulerWheel(
-                value = draftEv,
-                min = -2.0f,
-                max = 2.0f,
-                step = 1f / 3f,
-                defaultValue = 0f,
-                onValueChange = { if (!isSaving) draftEv = it },
-                formatValue = { v ->
-                    if (abs(v) < 0.04f) "0.0 EV" else "%+.1f EV".format(v)
-                },
+            when (activeTab) {
+                EditorTab.EXPOSURE -> {
+                    RulerWheel(
+                        value = draftEv,
+                        min = -2.0f,
+                        max = 2.0f,
+                        step = 1f / 3f,
+                        defaultValue = 0f,
+                        onValueChange = { if (!isSaving) draftEv = it },
+                        formatValue = { v ->
+                            if (abs(v) < 0.04f) "0.0 EV" else "%+.1f EV".format(v)
+                        },
+                    )
+                }
+
+                EditorTab.FLASH -> {
+                    RulerWheel(
+                        value = (draftFlash * 100f).coerceIn(0f, 100f),
+                        min = 0f,
+                        max = 100f,
+                        step = 5f,
+                        majorEvery = 5,
+                        defaultValue = defaultFlash * 100f,
+                        onValueChange = { pct ->
+                            if (!isSaving) draftFlash = (pct / 100f).coerceIn(0f, 1f)
+                        },
+                        formatValue = { pct ->
+                            val rounded = pct.roundToInt()
+                            if (rounded <= 0) "FLASH OFF" else "FLASH $rounded%"
+                        },
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun EditorTabPill(
+    label: String,
+    selected: Boolean,
+    active: Boolean,
+    onClick: () -> Unit,
+) {
+    val colors = PotatoTheme.colors
+    val shape = RoundedCornerShape(14.dp)
+    val borderColor = when {
+        selected -> colors.accent
+        active -> colors.accent.copy(alpha = 0.45f)
+        else -> colors.muted.copy(alpha = 0.25f)
+    }
+    Row(
+        modifier = Modifier
+            .clip(shape)
+            .background(if (selected) colors.surface else Color.Transparent)
+            .border(1.dp, borderColor, shape)
+            .clickable(onClick = onClick)
+            .padding(horizontal = 12.dp, vertical = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        if (active) {
+            Box(
+                modifier = Modifier
+                    .size(6.dp)
+                    .clip(RoundedCornerShape(50))
+                    .background(colors.accent),
             )
         }
+        Text(
+            text = label,
+            color = if (selected || active) colors.onBackground else colors.muted,
+            fontSize = 11.sp,
+            fontWeight = FontWeight.SemiBold,
+            letterSpacing = 1.1.sp,
+        )
     }
 }

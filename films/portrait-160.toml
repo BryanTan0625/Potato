@@ -2,41 +2,49 @@ id = "portrait160"
 name = "Portrait 160"
 iso = 160
 kind = "color_negative"
+reference = "Kodak Professional Portra 160 (E-4051)"
 accent_hex = "#E2B47E"
 description = "Ultra-fine grain, neutral-warm pastel palette, smooth roll-off"
+finish = "frontier"
 
-[tone]
-toe = 0.16
-shoulder = 0.86
-contrast = 0.90
-black_lift = 0.010
+[light]
+scene_cct = 5500.0
+balance_cct = 5500.0
 
-[color]
-matrix = [
-    [1.01, -0.02,  0.01],
-    [0.00,  0.99,  0.01],
-    [0.00,  0.03,  0.97],
-]
-warmth = 0.035
-tint = 0.008
-saturation = 0.84
-skin_hue_shift = 0.012
-skin_sat = 0.94
-green_hue_shift = -0.030
-green_sat = 0.82
-blue_hue_shift = 0.020
-blue_sat = 0.88
-shadow_tint = [0.002, 0.008, 0.012]
-highlight_tint = [0.020, 0.010, -0.006]
+[sensitivity]
+blue  = [[445.0, 21.0, 1.0], [476.0, 15.0, 0.40]]
+green = [[550.0, 21.0, 1.0], [518.0, 14.0, 0.30], [580.0, 12.0, 0.15]]
+red   = [[648.0, 17.0, 1.0], [620.0, 19.0, 0.50]]
+
+[curves]
+red   = { gamma = 0.55, d_mid = 0.92, d_min = 0.15, d_max = 2.65, toe = 0.26, shoulder = 0.42 }
+green = { gamma = 0.56, d_mid = 0.97, d_min = 0.15, d_max = 2.80, toe = 0.26, shoulder = 0.42 }
+blue  = { gamma = 0.56, d_mid = 1.02, d_min = 0.17, d_max = 2.95, toe = 0.28, shoulder = 0.42 }
+
+[interimage]
+matrix = [[0.0, 0.08, 0.03], [0.07, 0.0, 0.05], [0.03, 0.07, 0.0]]
+
+[dyes]
+mask = 0.95
+cyan    = { main = [[685.0, 50.0, 1.0]], unwanted = [[550.0, 45.0, 0.10], [440.0, 35.0, 0.06]] }
+magenta = { main = [[550.0, 33.0, 1.0]], unwanted = [[440.0, 30.0, 0.32], [650.0, 35.0, 0.04]] }
+yellow  = { main = [[448.0, 30.0, 1.0]], unwanted = [[540.0, 30.0, 0.05]] }
 
 [grain]
-amount = 0.11
-size = 0.82
+amount = 0.13
+size = 0.85
+layer_size = [1.0, 0.85, 1.2]
+shared = 0.5
 
 [halation]
-amount = 0.07
+amount = 0.03
 radius = 0.007
-threshold = 0.86
+threshold_ev = 2.6
 
 [vignette]
 amount = 0.10
+
+[trim]
+exposure = 0.15
+balance = [0.03, 0.01, -0.02]
+saturation = 0.86

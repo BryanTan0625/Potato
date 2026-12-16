@@ -1,0 +1,660 @@
+use super::*;
+use crate::color::{
+    deprocess_rgb, fast_log2, inverse_display_tone, linear_to_srgb, srgb_to_linear, LINEAR_FP_ONE,
+};
+use crate::emulsion::spectral::{planck, rgb_to_spectrum, Observer};
+use crate::emulsion::{encode_log, StockKind, MID_GREY};
+use crate::film::{f32_to_f16_bits, LUT_DIM};
+use crate::flash::{compute_off_axis_shadow, guided_filter, FlashGeometry, RawDepthMap};
+use crate::negative::{decode_negative_bytes, resize_linear, LinearImage};
+use crate::pipeline::{render_linear_image, render_linear_image_with_flash, render_owned_image};
+use jpeg_encoder::{ColorType, Encoder};
+
+fn f16_bits_to_f32(h: u16) -> f32 {
+    let sign = ((h >> 15) & 1) as u32;
+    let exp = ((h >> 10) & 0x1f) as i32;
+    let mant = (h & 0x3ff) as u32;
+    let bits = if exp == 0 {
+        if mant == 0 {
+            sign << 31
+        } else {
+            let mut m = mant;
+            let mut e = -14i32;
+            while (m & 0x400) == 0 {
+                m <<= 1;
+                e -= 1;
+            }
+            m &= 0x3ff;
+            (sign << 31) | (((e + 127) as u32) << 23) | (m << 13)
+        }
+    } else if exp == 31 {
+        (sign << 31) | (0xff << 23) | (mant << 13)
+    } else {
+        (sign << 31) | (((exp - 15 + 127) as u32) << 23) | (mant << 13)
+    };
+    f32::from_bits(bits)
+}
+
+fn srgb_to_lab(srgb: [f32; 3]) -> [f32; 3] {
+    let r = srgb_to_linear(srgb[0]);
+    let g = srgb_to_linear(srgb[1]);
+    let b = srgb_to_linear(srgb[2]);
+    let x = (0.4124564 * r + 0.3575761 * g + 0.1804375 * b) / 0.95047;
+    let y = (0.2126729 * r + 0.7151522 * g + 0.0721750 * b) / 1.00000;
+    let z = (0.0193339 * r + 0.1191920 * g + 0.9503041 * b) / 1.08883;
+    let f = |t: f32| {
+        if t > 0.008856 {
+            t.cbrt()
+        } else {
+            7.787 * t + 16.0 / 116.0
+        }
+    };
+    let (fx, fy, fz) = (f(x), f(y), f(z));
+    [116.0 * fy - 16.0, 500.0 * (fx - fy), 200.0 * (fy - fz)]
+}
+
+#[test]
+fn all_twelve_films_load_and_generate_valid_luts() {
+    let films = list_films();
+    assert_eq!(films.len(), 12);
+    let expected_bytes = LUT_DIM * LUT_DIM * LUT_DIM * 8;
+    for f in &films {
+        let (_, luts) = film::get_film(&f.id).expect("film");
+        assert_eq!(luts.lut1.dim, LUT_DIM);
+        assert_eq!(luts.lut2.dim, LUT_DIM);
+        for node in luts.lut1.nodes.iter().chain(luts.lut2.nodes.iter()) {
+            assert!(node[0].is_finite() && node[1].is_finite() && node[2].is_finite());
+        }
+        let preview = film_preview_lut(f.id.clone()).expect("preview lut");
+        assert_eq!(preview.size as usize, LUT_DIM);
+        assert_eq!(preview.lut1_rgba16f.len(), expected_bytes);
+        assert_eq!(preview.lut2_rgba16f.len(), expected_bytes);
+    }
+}
+
+#[test]
+fn spectral_roundtrip_reproduces_srgb_exactly() {
+    let d65 = Observer::new(planck(6504.0));
+    let samples = [
+        [0.18, 0.18, 0.18],
+        [0.95, 0.95, 0.95],
+        [0.80, 0.15, 0.10],
+        [0.12, 0.65, 0.18],
+        [0.10, 0.25, 0.85],
+        [0.72, 0.45, 0.30],
+    ];
+    for rgb in samples {
+        let spec = rgb_to_spectrum(rgb);
+        let back = d65.rgb_of(&spec);
+        for c in 0..3 {
+            assert!(
+                (back[c] - rgb[c]).abs() < 1e-4,
+                "spectral round-trip drift for {rgb:?}: got {back:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn neutral_axis_is_monotonic_and_calibrated() {
+    for info in list_films() {
+        let (_, luts) = film::get_film(&info.id).unwrap();
+        let mut prev_luma = -1.0f32;
+        for step in -6..=6 {
+            let ev = step as f32 * 0.5;
+            let e = MID_GREY * 2f32.powf(ev);
+            let out = luts.model.render_scene([e, e, e]);
+            let luma = 0.2126 * out[0] + 0.7152 * out[1] + 0.0722 * out[2];
+            assert!(
+                luma >= prev_luma - 1e-4,
+                "film {} non-monotonic at EV {ev}: {luma} < {prev_luma}",
+                info.id
+            );
+            prev_luma = luma;
+        }
+
+        // Check middle-grey neutrality (Cine 800T is intentionally tungsten-balanced so cool under D55)
+        let mid_lin = luts.model.render_scene([MID_GREY; 3]);
+        let mid_srgb = [linear_to_srgb(mid_lin[0]), linear_to_srgb(mid_lin[1]), linear_to_srgb(mid_lin[2])];
+        let lab = srgb_to_lab(mid_srgb);
+        assert!(
+            (32.0..=66.0).contains(&lab[0]),
+            "film {} middle-grey L* out of sane range: {:.1}",
+            info.id,
+            lab[0]
+        );
+        let chroma = (lab[1] * lab[1] + lab[2] * lab[2]).sqrt();
+        if info.id == "cine800t" {
+            // Tungsten stock shot in warmer/mixed ambient still has a cool blue-cyan shift (b* < 0)
+            assert!(lab[2] < -2.0, "cine800t should render cool at mid-grey, got b*={:.1}", lab[2]);
+        } else if info.id == "gold200" {
+            // Gold 200 has an intentional warm golden lab balance (b* > 0)
+            assert!(chroma < 14.0 && lab[2] > 1.0, "gold200 mid-grey unexpected Lab={lab:?}");
+        } else {
+            assert!(
+                chroma < 8.5,
+                "film {} mid-grey too strongly tinted: Lab={lab:?} (C*={chroma:.1})",
+                info.id
+            );
+        }
+    }
+}
+
+#[test]
+fn negative_latitude_preserves_highlights_better_than_slide() {
+    let (_, portra) = film::get_film("portrait400").unwrap();
+    let (_, velvia) = film::get_film("vista50").unwrap();
+
+    let eval_l = |m: &crate::emulsion::FilmModel, ev: f32| -> f32 {
+        let e = MID_GREY * 2f32.powf(ev);
+        let rgb = m.render_scene([e, e, e]);
+        let srgb = [linear_to_srgb(rgb[0]), linear_to_srgb(rgb[1]), linear_to_srgb(rgb[2])];
+        srgb_to_lab(srgb)[0]
+    };
+
+    // Portra 400 preserves highlight gradation even from +2 to +3.5 EV
+    let p_hi_sep = eval_l(&portra.model, 3.5) - eval_l(&portra.model, 2.0);
+    assert!(
+        p_hi_sep > 2.5,
+        "Portra 400 should retain highlight separation between +2 and +3.5 EV, got ΔL*={p_hi_sep:.2}"
+    );
+
+    // Velvia 50 has higher midtone contrast than Portra 400
+    let p_mid = eval_l(&portra.model, 1.0) - eval_l(&portra.model, -1.0);
+    let v_mid = eval_l(&velvia.model, 1.0) - eval_l(&velvia.model, -1.0);
+    assert!(
+        v_mid > p_mid + 6.0,
+        "Velvia 50 midtone contrast ({v_mid:.1}) should clearly exceed Portra 400 ({p_mid:.1})"
+    );
+}
+
+#[test]
+fn subtractive_saturation_darkens_saturated_patches() {
+    // On film, a saturated colour has higher optical dye density than a neutral of the same
+    // luminance — so deep colours feel rich and weighted instead of glowing like additive RGB.
+    let (_, velvia) = film::get_film("vista50").unwrap();
+    let neutral = velvia.model.render_scene([0.18, 0.18, 0.18]);
+    // Pure green with equal Rec.709 scene luminance (0.7152 * 0.2517 ≈ 0.18)
+    let sat_green = velvia.model.render_scene([0.02, 0.24, 0.02]);
+    let luma = |c: [f32; 3]| 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
+    assert!(
+        luma(sat_green) < luma(neutral),
+        "expected subtractive darkening on saturated patch: green={:.4} vs neutral={:.4}",
+        luma(sat_green),
+        luma(neutral)
+    );
+}
+
+#[test]
+fn deprocess_and_fast_log2_are_monotonic_and_accurate() {
+    let mut prev = -1.0f32;
+    for i in 0..=200 {
+        let y = i as f32 / 200.0;
+        let s = inverse_display_tone(y);
+        assert!(s >= prev, "inverse_display_tone not monotonic at {y}");
+        prev = s;
+    }
+    assert!((inverse_display_tone(1.0) - crate::color::DEPROC_WHITE).abs() < 1e-4);
+
+    for k in -12..=8 {
+        let x = 2f32.powi(k) * 1.37;
+        let err = (fast_log2(x) - x.log2()).abs();
+        assert!(err < 1e-5, "fast_log2 error at {x}: {err}");
+    }
+}
+
+#[test]
+fn preview_lut_f16_matches_pipeline_lut_nodes() {
+    for f in list_films() {
+        let (_, luts) = film::get_film(&f.id).unwrap();
+        let preview = film_preview_lut(f.id.clone()).unwrap();
+        // Sample every 19th node across both LUTs for speed while covering the full 3D lattice
+        for (i, node) in luts.lut1.nodes.iter().enumerate().step_by(19) {
+            let off = i * 8;
+            for c in 0..3 {
+                let bits = u16::from_le_bytes([preview.lut1_rgba16f[off + c * 2], preview.lut1_rgba16f[off + c * 2 + 1]]);
+                let decoded = f16_bits_to_f32(bits);
+                assert!((decoded - node[c]).abs() < 2e-3, "lut1 mismatch on {} idx {i}: {decoded} vs {}", f.id, node[c]);
+            }
+        }
+        for (i, node) in luts.lut2.nodes.iter().enumerate().step_by(19) {
+            let off = i * 8;
+            for c in 0..3 {
+                let bits = u16::from_le_bytes([preview.lut2_rgba16f[off + c * 2], preview.lut2_rgba16f[off + c * 2 + 1]]);
+                let decoded = f16_bits_to_f32(bits);
+                assert!((decoded - node[c]).abs() < 2e-3, "lut2 mismatch on {} idx {i}: {decoded} vs {}", f.id, node[c]);
+            }
+        }
+    }
+}
+
+#[test]
+fn cpu_and_gpu_shader_paths_match_within_one_code_value() {
+    // Replicate the GLES shader's tetrahedral fp16 lookup (with grain & halation disabled)
+    // and compare against the Rust CPU f32 tetrahedral pipeline across all 12 films & diverse colors.
+    let sample_tetra_f16 = |bytes: &[u8], dim: usize, coord: [f32; 3]| -> [f32; 3] {
+        let scale = (dim - 1) as f32;
+        let rx = coord[0].clamp(0.0, 1.0) * scale;
+        let gx = coord[1].clamp(0.0, 1.0) * scale;
+        let bx = coord[2].clamp(0.0, 1.0) * scale;
+        let r0 = (rx as usize).min(dim - 2);
+        let g0 = (gx as usize).min(dim - 2);
+        let b0 = (bx as usize).min(dim - 2);
+        let fr = rx - r0 as f32;
+        let fg = gx - g0 as f32;
+        let fb = bx - b0 as f32;
+        let get = |r: usize, g: usize, b: usize| -> [f32; 3] {
+            let off = ((b * dim + g) * dim + r) * 8;
+            [
+                f16_bits_to_f32(u16::from_le_bytes([bytes[off], bytes[off + 1]])),
+                f16_bits_to_f32(u16::from_le_bytes([bytes[off + 2], bytes[off + 3]])),
+                f16_bits_to_f32(u16::from_le_bytes([bytes[off + 4], bytes[off + 5]])),
+            ]
+        };
+        let c000 = get(r0, g0, b0);
+        let c111 = get(r0 + 1, g0 + 1, b0 + 1);
+        let (w1, ca, w2, cb, w3) = if fr >= fg {
+            if fg >= fb {
+                (fr - fg, get(r0 + 1, g0, b0), fg - fb, get(r0 + 1, g0 + 1, b0), fb)
+            } else if fr >= fb {
+                (fr - fb, get(r0 + 1, g0, b0), fb - fg, get(r0 + 1, g0, b0 + 1), fg)
+            } else {
+                (fb - fr, get(r0, g0, b0 + 1), fr - fg, get(r0 + 1, g0, b0 + 1), fg)
+            }
+        } else if fr >= fb {
+            (fg - fr, get(r0, g0 + 1, b0), fr - fb, get(r0 + 1, g0 + 1, b0), fb)
+        } else if fg >= fb {
+            (fg - fb, get(r0, g0 + 1, b0), fb - fr, get(r0, g0 + 1, b0 + 1), fr)
+        } else {
+            (fb - fg, get(r0, g0, b0 + 1), fg - fr, get(r0, g0 + 1, b0 + 1), fr)
+        };
+        let w0 = 1.0 - (w1 + w2 + w3);
+        [
+            w0 * c000[0] + w1 * ca[0] + w2 * cb[0] + w3 * c111[0],
+            w0 * c000[1] + w1 * ca[1] + w2 * cb[1] + w3 * c111[1],
+            w0 * c000[2] + w1 * ca[2] + w2 * cb[2] + w3 * c111[2],
+        ]
+    };
+
+    for info in list_films() {
+        let id = info.id.as_str();
+        let (_, luts) = film::get_film(id).unwrap();
+        let preview = film_preview_lut(id.to_string()).unwrap();
+        let dim = preview.size as usize;
+
+        for r in [24u8, 80, 128, 196, 240] {
+            for g in [24u8, 128, 220] {
+                for b in [24u8, 128, 220] {
+                    let lin = [srgb_to_linear(r as f32 / 255.0), srgb_to_linear(g as f32 / 255.0), srgb_to_linear(b as f32 / 255.0)];
+                    let scene = deprocess_rgb(lin, false);
+                    let t = [encode_log(scene[0]), encode_log(scene[1]), encode_log(scene[2])];
+
+                    let cpu_dn = luts.lut1.sample_tetra(t);
+                    let cpu_srgb = luts.lut2.sample_tetra(cpu_dn);
+                    let cpu_u8 = [
+                        (cpu_srgb[0] * 255.0 + 0.5).clamp(0.0, 255.0) as i32,
+                        (cpu_srgb[1] * 255.0 + 0.5).clamp(0.0, 255.0) as i32,
+                        (cpu_srgb[2] * 255.0 + 0.5).clamp(0.0, 255.0) as i32,
+                    ];
+
+                    let gpu_dn = sample_tetra_f16(&preview.lut1_rgba16f, dim, t);
+                    let gpu_srgb = sample_tetra_f16(&preview.lut2_rgba16f, dim, gpu_dn);
+                    let gpu_u8 = [
+                        (gpu_srgb[0] * 255.0 + 0.5).clamp(0.0, 255.0) as i32,
+                        (gpu_srgb[1] * 255.0 + 0.5).clamp(0.0, 255.0) as i32,
+                        (gpu_srgb[2] * 255.0 + 0.5).clamp(0.0, 255.0) as i32,
+                    ];
+
+                    for c in 0..3 {
+                        let diff = (cpu_u8[c] - gpu_u8[c]).abs();
+                        assert!(
+                            diff <= 1,
+                            "CPU/GPU mismatch on {id} input ({r},{g},{b}): cpu={cpu_u8:?} gpu={gpu_u8:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn f16_roundtrip_accuracy() {
+    for v in [0.0f32, 0.001, 0.18, 0.5, 0.999, 1.0, 2.5] {
+        let back = f16_bits_to_f32(f32_to_f16_bits(v));
+        assert!((back - v).abs() < 2e-3, "f16 roundtrip failed for {v}: got {back}");
+    }
+}
+
+#[test]
+fn inplace_srgb8_render_matches_non_consuming_render_bit_for_bit() {
+    let (spec, luts) = film::get_film("cine800t").unwrap();
+    let w = 200usize;
+    let h = 150usize;
+    let mut srgb = Vec::with_capacity(w * h * 3);
+    for i in 0..(w * h) {
+        srgb.push(((i * 7) % 256) as u8);
+        srgb.push(((i * 13) % 256) as u8);
+        srgb.push(((i * 23) % 256) as u8);
+    }
+    let img = LinearImage::from_srgb8(w, h, srgb);
+    let expected = render_linear_image(&img, spec, luts, 0.66, 12345);
+    let inplace = render_owned_image(img, spec, luts, 0.66, 12345);
+    assert_eq!(expected, inplace);
+}
+
+#[test]
+fn ultra_hdr_gain_map_reconstructs_linear_values_above_one() {
+    let mut primary = Vec::new();
+    Encoder::new(&mut primary, 100)
+        .encode(&[255u8; 8 * 8 * 3], 8, 8, ColorType::Rgb)
+        .unwrap();
+
+    let mut sec_raw = Vec::new();
+    Encoder::new(&mut sec_raw, 100)
+        .encode(&[255u8; 4 * 4], 4, 4, ColorType::Luma)
+        .unwrap();
+
+    let xmp = br#"http://ns.adobe.com/xap/1.0/\0<x:xmpmeta xmlns:hdrgm="http://ns.adobe.com/hdr-gain-map/1.0/" hdrgm:Version="1.0" hdrgm:GainMapMin="0.0" hdrgm:GainMapMax="2.0" hdrgm:Gamma="1.0" hdrgm:OffsetSDR="0.0" hdrgm:OffsetHDR="0.0"/>"#;
+    let seg_len = (xmp.len() + 2) as u16;
+    let mut sec_with_xmp = Vec::new();
+    sec_with_xmp.extend_from_slice(&sec_raw[..2]);
+    sec_with_xmp.extend_from_slice(&[0xFF, 0xE1]);
+    sec_with_xmp.extend_from_slice(&seg_len.to_be_bytes());
+    sec_with_xmp.extend_from_slice(xmp);
+    sec_with_xmp.extend_from_slice(&sec_raw[2..]);
+
+    let mut jpeg_r = primary;
+    jpeg_r.extend_from_slice(&sec_with_xmp);
+
+    let decoded = decode_negative_bytes(&jpeg_r, None).expect("decode ultra hdr");
+    assert!(decoded.is_ultra_hdr);
+    let reconstructed = decoded.read_linear_rgb(0)[0];
+    assert!(
+        reconstructed > 3.5 && reconstructed < 4.2,
+        "expected ~4.0 linear HDR, got {reconstructed}"
+    );
+}
+
+#[test]
+fn grain_is_scale_invariant_and_chromatic_for_color_stocks() {
+    // 1. Scale invariance on Mono 400
+    let (spec, luts) = film::get_film("mono400").unwrap();
+    let mid_fp = (0.22 * LINEAR_FP_ONE) as u16;
+    let low = LinearImage::from_fp16(300, 200, vec![mid_fp; 300 * 200 * 3], true);
+    let high = LinearImage::from_fp16(900, 600, vec![mid_fp; 900 * 600 * 3], true);
+
+    let low_rgb = render_linear_image(&low, spec, luts, 0.0, 777);
+    let high_rgb = render_linear_image(&high, spec, luts, 0.0, 777);
+
+    let high_lin = LinearImage::from_fp16(900, 600, high_rgb.iter().map(|&v| v as u16 * 32).collect(), true);
+    let high_down = resize_linear(&high_lin, 300, 200);
+
+    let std_dev = |vals: &[f32]| -> f32 {
+        let mean = vals.iter().sum::<f32>() / vals.len() as f32;
+        let var = vals.iter().map(|v| (v - mean).powi(2)).sum::<f32>() / vals.len() as f32;
+        var.sqrt()
+    };
+
+    let low_luma: Vec<f32> = low_rgb.as_chunks::<3>().0.iter().map(|p| p[0] as f32).collect();
+    let high_luma: Vec<f32> =
+        (0..(300 * 200)).map(|i| high_down.read_linear_rgb(i)[0] * LINEAR_FP_ONE / 32.0).collect();
+
+    let sd_low = std_dev(&low_luma);
+    let sd_high = std_dev(&high_luma);
+    assert!(sd_low > 1.5, "grain should be visible: sd_low={sd_low}");
+    let ratio = sd_high / sd_low;
+    assert!(
+        (0.70..=1.30).contains(&ratio),
+        "grain amplitude should match across resolutions after downscale: low={sd_low:.2}, high={sd_high:.2}"
+    );
+
+    // 2. Color stock produces per-layer chromatic grain (R-G difference has real variance)
+    let (cspec, cluts) = film::get_film("ultra400").unwrap();
+    assert_eq!(cluts.model.kind, StockKind::ColorNegative);
+    let color_rgb = render_linear_image(&low, cspec, cluts, 0.0, 777);
+    let rg_diff: Vec<f32> =
+        color_rgb.as_chunks::<3>().0.iter().map(|p| p[0] as f32 - p[1] as f32).collect();
+    let chroma_sd = std_dev(&rg_diff);
+    assert!(
+        chroma_sd > 1.0,
+        "color film should have independent per-layer dye grain (R-G std={chroma_sd:.2})"
+    );
+}
+
+#[test]
+fn edit_session_adjusts_exposure_monotonically_from_negative() {
+    let dir = std::env::temp_dir();
+    let neg_path = dir.join("potato_m4_test_neg.jpg");
+    let w = 64usize;
+    let h = 48usize;
+    let src = vec![110u8; w * h * 3];
+    Encoder::new_file(&neg_path, 98)
+        .unwrap()
+        .encode(&src, w as u16, h as u16, ColorType::Rgb)
+        .unwrap();
+
+    let session =
+        EditSession::open(neg_path.to_string_lossy().to_string(), "portrait400".to_string(), 512, None)
+            .expect("open edit session");
+
+    let dark = session.render_preview(-1.33, 0.0);
+    let zero = session.render_preview(0.0, 0.0);
+    let bright = session.render_preview(1.33, 0.0);
+    let _ = std::fs::remove_file(&neg_path);
+
+    assert_eq!(zero.rgba_bytes.len(), w * h * 4);
+    let mean_r = |f: &PreviewFrame| -> f32 {
+        f.rgba_bytes.as_chunks::<4>().0.iter().map(|p| p[0] as f32).sum::<f32>() / (w * h) as f32
+    };
+    let (md, mz, mb) = (mean_r(&dark), mean_r(&zero), mean_r(&bright));
+    assert!(md < mz && mz < mb, "expected dark < zero < bright, got {md:.1}, {mz:.1}, {mb:.1}");
+}
+
+#[test]
+fn twenty_consecutive_renders_across_all_films_and_evs_succeed() {
+    let dir = std::env::temp_dir();
+    let neg_path = dir.join("potato_m4_stress_neg.jpg");
+    let out_path = dir.join("potato_m4_stress_out.jpg");
+    let thumb_path = dir.join("potato_m4_stress_thumb.jpg");
+
+    let w = 1280usize;
+    let h = 960usize;
+    let mut src = vec![0u8; w * h * 3];
+    for (i, byte) in src.iter_mut().enumerate() {
+        *byte = ((i * 19) % 256) as u8;
+    }
+    Encoder::new_file(&neg_path, 95)
+        .unwrap()
+        .encode(&src, w as u16, h as u16, ColorType::Rgb)
+        .unwrap();
+
+    let films = list_films();
+    for shot in 0..20 {
+        let film = &films[shot % films.len()];
+        let ev = -1.5 + (shot as f32 * 0.15);
+        let res = render(RenderRequest {
+            negative_path: neg_path.to_string_lossy().to_string(),
+            film_id: film.id.clone(),
+            edit_ev: ev,
+            flash_strength: if shot % 3 == 0 { 0.70 } else { 0.0 },
+            depth_map_path: None,
+            output_path: out_path.to_string_lossy().to_string(),
+            thumb_path: thumb_path.to_string_lossy().to_string(),
+            jpeg_quality: 95,
+            max_long_edge: None,
+        })
+        .expect("consecutive render failed");
+        assert_eq!(res.width, w as u32);
+        assert_eq!(res.height, h as u32);
+    }
+
+    let _ = std::fs::remove_file(&neg_path);
+    let _ = std::fs::remove_file(&out_path);
+    let _ = std::fs::remove_file(&thumb_path);
+}
+
+#[test]
+fn flash_strength_zero_is_bit_identical() {
+    let (spec, luts) = film::get_film("portrait400").unwrap();
+    let w = 128usize;
+    let h = 96usize;
+    let mut px = vec![0u8; w * h * 3];
+    for y in 0..h {
+        for x in 0..w {
+            let i = (y * w + x) * 3;
+            px[i] = ((x * 2) % 256) as u8;
+            px[i + 1] = ((y * 2 + 40) % 256) as u8;
+            px[i + 2] = (((x + y) * 2) % 256) as u8;
+        }
+    }
+    let img = LinearImage::from_srgb8(w, h, px);
+    let base = render_linear_image(&img, spec, luts, 0.0, 123);
+    let zero_flash = render_linear_image_with_flash(&img, spec, luts, 0.0, 0.0, None, 123);
+    assert_eq!(base, zero_flash);
+}
+
+#[test]
+fn flash_increases_foreground_background_contrast_with_depth() {
+    let (spec, luts) = film::get_film("gold200").unwrap();
+    let w = 160usize;
+    let h = 120usize;
+    // Uniform flat grey photo (simulating flat smartphone LED HDR)
+    let img = LinearImage::from_srgb8(w, h, vec![128u8; w * h * 3]);
+
+    // Depth map: close subject circle in center (240), far background around edges (20)
+    let mut depth_bytes = vec![20u8; w * h];
+    for y in 0..h {
+        for x in 0..w {
+            let dx = x as f32 - w as f32 * 0.5;
+            let dy = y as f32 - h as f32 * 0.5;
+            if dx * dx + dy * dy < 30.0 * 30.0 {
+                depth_bytes[y * w + x] = 240;
+            }
+        }
+    }
+    let raw = RawDepthMap::new(w, h, depth_bytes).unwrap();
+    let geom = FlashGeometry::build(&img, false, Some(&raw));
+
+    let off = render_linear_image_with_flash(&img, spec, luts, 0.0, 0.0, Some(geom.clone()), 99);
+    let mid = render_linear_image_with_flash(&img, spec, luts, 0.0, 0.5, Some(geom.clone()), 99);
+    let high = render_linear_image_with_flash(&img, spec, luts, 0.0, 1.0, Some(geom), 99);
+
+    let sample_luma = |rgb: &[u8], x: usize, y: usize| -> f32 {
+        let i = (y * w + x) * 3;
+        0.2126 * rgb[i] as f32 + 0.7152 * rgb[i + 1] as f32 + 0.0722 * rgb[i + 2] as f32
+    };
+    let fg_off = sample_luma(&off, w / 2, h / 2);
+    let bg_off = sample_luma(&off, 10, 10);
+    let fg_mid = sample_luma(&mid, w / 2, h / 2);
+    let bg_mid = sample_luma(&mid, 10, 10);
+    let fg_high = sample_luma(&high, w / 2, h / 2);
+    let bg_high = sample_luma(&high, 10, 10);
+
+    let sep_off = fg_off - bg_off;
+    let sep_mid = fg_mid - bg_mid;
+    let sep_high = fg_high - bg_high;
+    assert!(
+        fg_high > fg_off && bg_high < bg_off,
+        "flash must brighten foreground and darken background: fg {fg_off:.1}->{fg_high:.1}, bg {bg_off:.1}->{bg_high:.1}"
+    );
+    assert!(
+        sep_off < sep_mid && sep_mid < sep_high,
+        "foreground-background separation should grow monotonically: {sep_off:.1} < {sep_mid:.1} < {sep_high:.1}"
+    );
+}
+
+#[test]
+fn off_axis_shadow_only_casts_on_nearby_wall_not_sky() {
+    let w = 200usize;
+    let h = 150usize;
+
+    // Case 1: Close foreground block (z=0.72) in front of a nearby wall (z=0.52 -> dz=0.20, near-wall band)
+    let mut near_wall = vec![0.52f32; w * h];
+    for y in 40..110 {
+        for x in 70..130 {
+            near_wall[y * w + x] = 0.72;
+        }
+    }
+    let sh_wall = compute_off_axis_shadow(&near_wall, w, h);
+    // Just down-right of the foreground block (offset from upper-left flash tube) should be shadowed
+    let wall_shadow_peak = sh_wall[75 * w + 132];
+
+    // Case 2: Same foreground block (z=0.72) against distant night sky (z=0.05)
+    let mut far_sky = vec![0.05f32; w * h];
+    for y in 40..110 {
+        for x in 70..130 {
+            far_sky[y * w + x] = 0.72;
+        }
+    }
+    let sh_sky = compute_off_axis_shadow(&far_sky, w, h);
+    let sky_shadow_peak = sh_sky[75 * w + 132];
+
+    assert!(wall_shadow_peak > 0.25, "expected shadow on nearby wall, got {wall_shadow_peak:.3}");
+    assert!(sky_shadow_peak < 0.02, "expected no shadow cast onto distant sky, got {sky_shadow_peak:.3}");
+}
+
+#[test]
+fn guided_filter_snaps_coarse_depth_to_sharp_luminance_edge() {
+    let w = 64usize;
+    let h = 64usize;
+    let mut guide = vec![0.15f32; w * h];
+    let mut coarse = vec![0.20f32; w * h];
+    for y in 0..h {
+        for x in 0..w {
+            if x >= 32 {
+                guide[y * w + x] = 0.85;
+            }
+            // Blurry ramp across x = 28..36
+            let t = ((x as f32 - 28.0) / 8.0).clamp(0.0, 1.0);
+            coarse[y * w + x] = 0.20 + 0.65 * t;
+        }
+    }
+    let refined = guided_filter(&guide, &coarse, w, h, 4, 0.004);
+    let left_edge = refined[32 * w + 31];
+    let right_edge = refined[32 * w + 32];
+    let coarse_jump = coarse[32 * w + 32] - coarse[32 * w + 31];
+    let refined_jump = right_edge - left_edge;
+    assert!(
+        refined_jump > coarse_jump * 3.0,
+        "guided filter should sharpen depth transition at luminance edge: coarse={coarse_jump:.3}, refined={refined_jump:.3}"
+    );
+}
+
+#[test]
+fn pdep_binary_roundtrip_and_edit_session_lazy_depth() {
+    let raw = RawDepthMap::new(8, 6, (0..48u8).map(|v| v * 5).collect()).unwrap();
+    let bytes = raw.to_pdep_bytes();
+    let parsed = RawDepthMap::from_pdep_bytes(&bytes).expect("parse PDEP");
+    assert_eq!(parsed.width, 8);
+    assert_eq!(parsed.height, 6);
+    assert_eq!(parsed.data, raw.data);
+    assert!(RawDepthMap::from_pdep_bytes(b"NOPE1234").is_err());
+
+    // Also test attaching depth lazily to an open EditSession
+    let dir = std::env::temp_dir();
+    let neg_path = dir.join("potato_flash_lazy_neg.jpg");
+    let dep_path = dir.join("potato_flash_lazy_dep.bin");
+    Encoder::new_file(&neg_path, 96)
+        .unwrap()
+        .encode(&vec![120u8; 64 * 48 * 3], 64, 48, ColorType::Rgb)
+        .unwrap();
+    std::fs::write(&dep_path, &bytes).unwrap();
+
+    let session = EditSession::open(
+        neg_path.to_string_lossy().to_string(),
+        "portrait400".to_string(),
+        256,
+        None,
+    )
+    .expect("open session");
+    let _fallback_frame = session.render_preview(0.0, 0.7);
+    session
+        .set_depth_map(Some(dep_path.to_string_lossy().to_string()))
+        .expect("attach lazy depth");
+    let model_frame = session.render_preview(0.0, 0.7);
+    assert_eq!(model_frame.rgba_bytes.len(), 64 * 48 * 4);
+
+    let _ = std::fs::remove_file(&neg_path);
+    let _ = std::fs::remove_file(&dep_path);
+}

@@ -2,41 +2,51 @@ id = "vivid100"
 name = "Vivid 100"
 iso = 100
 kind = "color_negative"
+reference = "Kodak Professional Ektar 100 (E-4046)"
 accent_hex = "#C94A38"
-description = "Micro-fine grain, deep saturated reds and crisp cyan skies"
+description = "World's finest-grain colour negative: saturated reds, crisp deep skies"
+finish = "frontier"
 
-[tone]
-toe = 0.24
-shoulder = 0.82
-contrast = 1.12
-black_lift = 0.006
+[light]
+scene_cct = 5500.0
+balance_cct = 5500.0
 
-[color]
-matrix = [
-    [1.08, -0.06, -0.02],
-    [-0.02, 1.04, -0.02],
-    [-0.02, -0.02, 1.06],
-]
-warmth = 0.025
-tint = 0.015
-saturation = 1.22
-skin_hue_shift = -0.010
-skin_sat = 1.10
-green_hue_shift = -0.030
-green_sat = 1.14
-blue_hue_shift = 0.035
-blue_sat = 1.24
-shadow_tint = [-0.004, 0.004, 0.018]
-highlight_tint = [0.020, 0.008, -0.005]
+# Narrow, well-separated records give clean, saturated separation.
+[sensitivity]
+blue  = [[445.0, 18.0, 1.0]]
+green = [[550.0, 18.0, 1.0]]
+red   = [[655.0, 16.0, 1.0], [630.0, 14.0, 0.25]]
+
+[curves]
+red   = { gamma = 0.72, d_mid = 1.00, d_min = 0.15, d_max = 2.85, toe = 0.20, shoulder = 0.32 }
+green = { gamma = 0.73, d_mid = 1.05, d_min = 0.15, d_max = 3.00, toe = 0.20, shoulder = 0.32 }
+blue  = { gamma = 0.72, d_mid = 1.10, d_min = 0.17, d_max = 3.10, toe = 0.22, shoulder = 0.32 }
+
+# Strong DIR interimage effects are what make Ektar so saturated.
+[interimage]
+matrix = [[0.0, 0.18, 0.08], [0.15, 0.0, 0.12], [0.06, 0.16, 0.0]]
+
+[dyes]
+mask = 0.97
+cyan    = { main = [[685.0, 48.0, 1.0]], unwanted = [[550.0, 45.0, 0.10], [440.0, 35.0, 0.06]] }
+magenta = { main = [[550.0, 32.0, 1.0]], unwanted = [[440.0, 30.0, 0.30], [650.0, 35.0, 0.04]] }
+yellow  = { main = [[448.0, 29.0, 1.0]], unwanted = [[540.0, 30.0, 0.05]] }
 
 [grain]
-amount = 0.09
-size = 0.78
+amount = 0.10
+size = 0.75
+layer_size = [1.0, 0.85, 1.2]
+shared = 0.5
 
 [halation]
-amount = 0.08
+amount = 0.03
 radius = 0.007
-threshold = 0.85
+threshold_ev = 2.5
 
 [vignette]
-amount = 0.12
+amount = 0.10
+
+[trim]
+exposure = 0.0
+balance = [0.02, -0.01, 0.0]
+saturation = 1.08

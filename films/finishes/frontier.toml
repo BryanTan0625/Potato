@@ -1,0 +1,22 @@
+﻿# Fujifilm Frontier SP-3000 style lab scan: narrow-band RGB scan of the negative,
+# per-channel levels (neutralises the orange mask), Frontier tone curve and colour gain.
+id = "frontier"
+mode = "scan"
+saturation = 1.12
+flare = 0.001
+
+[scanner]
+red   = [[665.0, 14.0, 1.0]]
+green = [[545.0, 16.0, 1.0]]
+blue  = [[455.0, 16.0, 1.0]]
+
+# Output tone curve: display density vs. scene log10 exposure (positive-working).
+# Crisp diffuse white (~0.91 sRGB at +2.3 EV) with smooth highlight roll-off to +5 EV,
+# and rich dark film blacks (~0.05 sRGB at -5 EV) without crushing shadow detail.
+[curve]
+gamma = 1.24
+d_mid = 0.72
+d_min = 0.008
+d_max = 2.65
+toe = 0.18
+shoulder = 0.16

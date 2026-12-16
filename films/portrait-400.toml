@@ -2,41 +2,51 @@ id = "portrait400"
 name = "Portrait 400"
 iso = 400
 kind = "color_negative"
+reference = "Kodak Professional Portra 400 (E-4050)"
 accent_hex = "#D89A5B"
-description = "Warm skin tones, gentle contrast, wide highlight latitude"
+description = "Warm natural skin, soft contrast and enormous highlight latitude"
+finish = "frontier"
 
-[tone]
-toe = 0.20
-shoulder = 0.84
-contrast = 0.94
-black_lift = 0.012
+[light]
+scene_cct = 5500.0
+balance_cct = 5500.0
 
-[color]
-matrix = [
-    [1.02, -0.03,  0.01],
-    [0.01,  0.98,  0.01],
-    [-0.01, 0.04,  0.97],
-]
-warmth = 0.055
-tint = 0.01
-saturation = 0.89
-skin_hue_shift = 0.018
-skin_sat = 0.96
-green_hue_shift = -0.045
-green_sat = 0.84
-blue_hue_shift = 0.030
-blue_sat = 0.90
-shadow_tint = [0.000, 0.010, 0.018]
-highlight_tint = [0.028, 0.014, -0.010]
+# Broad, overlapping T-grain sensitivities (E-4050 spectral sensitivity curves).
+[sensitivity]
+blue  = [[445.0, 22.0, 1.0], [478.0, 16.0, 0.45]]
+green = [[550.0, 22.0, 1.0], [518.0, 15.0, 0.35], [580.0, 12.0, 0.18]]
+red   = [[648.0, 17.0, 1.0], [618.0, 20.0, 0.55]]
+
+# Status-M style characteristic curves: low, closely matched gammas, very long straight line.
+[curves]
+red   = { gamma = 0.58, d_mid = 0.95, d_min = 0.16, d_max = 2.70, toe = 0.24, shoulder = 0.40 }
+green = { gamma = 0.60, d_mid = 1.00, d_min = 0.16, d_max = 2.85, toe = 0.24, shoulder = 0.40 }
+blue  = { gamma = 0.60, d_mid = 1.05, d_min = 0.18, d_max = 3.00, toe = 0.26, shoulder = 0.40 }
+
+[interimage]
+matrix = [[0.0, 0.10, 0.04], [0.08, 0.0, 0.06], [0.03, 0.08, 0.0]]
+
+[dyes]
+mask = 0.95
+cyan    = { main = [[685.0, 50.0, 1.0]], unwanted = [[550.0, 45.0, 0.10], [440.0, 35.0, 0.06]] }
+magenta = { main = [[550.0, 33.0, 1.0]], unwanted = [[440.0, 30.0, 0.32], [650.0, 35.0, 0.04]] }
+yellow  = { main = [[448.0, 30.0, 1.0]], unwanted = [[540.0, 30.0, 0.05]] }
 
 [grain]
-amount = 0.20
-size = 1.05
+amount = 0.22
+size = 1.0
+layer_size = [1.0, 0.85, 1.25]
+shared = 0.5
 
 [halation]
-amount = 0.10
+amount = 0.035
 radius = 0.008
-threshold = 0.84
+threshold_ev = 2.5
 
 [vignette]
-amount = 0.13
+amount = 0.12
+
+[trim]
+exposure = 0.10
+balance = [0.05, 0.0, -0.04]
+saturation = 0.92

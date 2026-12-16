@@ -171,6 +171,15 @@ fun PhotoViewerScreen(
                     fontFamily = FontFamily.Monospace,
                     fontWeight = FontWeight.Medium,
                 )
+                if (currentPhoto.flashStrength >= 0.01f) {
+                    Text(
+                        text = "FLASH ${(currentPhoto.flashStrength * 100f).toInt()}%",
+                        color = colors.accent,
+                        fontSize = 12.sp,
+                        fontFamily = FontFamily.Monospace,
+                        fontWeight = FontWeight.Medium,
+                    )
+                }
             }
             Spacer(Modifier.height(3.dp))
             val mp = (currentPhoto.width.toLong() * currentPhoto.height) / 1_000_000f
@@ -193,7 +202,7 @@ fun PhotoViewerScreen(
         ) {
             ViewerActionButton(
                 icon = Icons.Outlined.Edit,
-                label = "Exposure",
+                label = "Edit",
                 accent = true,
                 onClick = { onEdit(currentPhoto) },
             )

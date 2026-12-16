@@ -1,0 +1,6 @@
+﻿# Reversal (E-6) film viewed directly on a 5400 K light box / projector.
+id = "lightbox"
+mode = "view"
+viewing_cct = 5400.0
+saturation = 1.0
+flare = 0.004

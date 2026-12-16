@@ -40,6 +40,10 @@ android {
 
     buildFeatures { compose = true }
 
+    androidResources {
+        noCompress += "tflite"
+    }
+
     sourceSets["main"].java.srcDir(generatedUniffi)
     sourceSets["main"].jniLibs.srcDir(generatedJniLibs)
 }
@@ -60,7 +64,18 @@ val buildRust by tasks.registering(Exec::class) {
     outputs.dir(generatedJniLibs)
     outputs.dir(generatedUniffi)
 }
-tasks.named("preBuild") { dependsOn(buildRust) }
+val fetchModels by tasks.registering(Exec::class) {
+    group = "potato"
+    description = "Download offline MiDaS v2.1 Small LiteRT depth model if missing"
+    workingDir = repoRoot
+    val modelFile = File(repoRoot, "android/app/src/main/assets/models/midas_small_256_fp16.tflite")
+    onlyIf { !modelFile.exists() || modelFile.length() < 30_000_000L }
+    commandLine(
+        "powershell", "-NoProfile", "-ExecutionPolicy", "Bypass",
+        "-File", File(repoRoot, "scripts/fetch-models.ps1").absolutePath
+    )
+}
+tasks.named("preBuild") { dependsOn(buildRust, fetchModels) }
 // Ensure KSP sees UniFFI-generated Kotlin sources before symbol processing runs.
 tasks.matching { it.name.startsWith("ksp") }.configureEach { dependsOn(buildRust) }
 
@@ -91,6 +106,9 @@ dependencies {
 
     // UniFFI-generated bindings use JNA to call into libpotato_core.so
     implementation("net.java.dev.jna:jna:5.15.0@aar")
+
+    // On-device LiteRT runtime (CPU + GPU CompiledModel, Kotlin 2.1 metadata) for MiDaS depth estimation
+    implementation("com.google.ai.edge.litert:litert:2.0.3")
 
     testImplementation("junit:junit:4.13.2")
 }

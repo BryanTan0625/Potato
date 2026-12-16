@@ -163,8 +163,11 @@ class MainActivity : ComponentActivity() {
                             ExposureEditorScreen(
                                 photo = target,
                                 isSaving = vm.isSavingEdit,
+                                onPrepareDepth = { vm.prepareDepthMapForEditor(it) },
                                 onCancel = { vm.openViewer(target.id) },
-                                onSave = { newEv -> vm.saveExposureEdit(target, newEv) },
+                                onSave = { newEv, newFlash, depthPath ->
+                                    vm.savePhotoEdit(target, newEv, newFlash, depthPath)
+                                },
                             )
                         } else {
                             LaunchedEffect(Unit) { vm.openGallery() }

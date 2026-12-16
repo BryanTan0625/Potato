@@ -10,6 +10,8 @@ import androidx.room.PrimaryKey
 import androidx.room.Query
 import androidx.room.Room
 import androidx.room.RoomDatabase
+import androidx.room.migration.Migration
+import androidx.sqlite.db.SupportSQLiteDatabase
 import kotlinx.coroutines.flow.Flow
 
 @Entity(tableName = "photos")
@@ -35,6 +37,12 @@ data class PhotoEntity(
     val thumbPath: String,
     /** Incremented every time the photo is re-edited so UI caches invalidate immediately. */
     val editRevision: Int = 0,
+    /** True if the phone's hardware flash fired during capture. */
+    val flashFired: Boolean = false,
+    /** Non-destructive 3D Xenon film flash strength (`0.0 .. 1.0`). */
+    val flashStrength: Float = 0f,
+    /** Optional path to cached 256×256 PDEP monocular depth map in `files/depth/{id}.bin`. */
+    val depthMapPath: String? = null,
 )
 
 @Dao
@@ -52,12 +60,20 @@ interface PhotoDao {
     suspend fun deleteById(id: String)
 }
 
-@Database(entities = [PhotoEntity::class], version = 1, exportSchema = false)
+@Database(entities = [PhotoEntity::class], version = 2, exportSchema = false)
 abstract class PhotoDatabase : RoomDatabase() {
     abstract fun photoDao(): PhotoDao
 
     companion object {
         @Volatile private var instance: PhotoDatabase? = null
+
+        val MIGRATION_1_2 = object : Migration(1, 2) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE photos ADD COLUMN flashFired INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE photos ADD COLUMN flashStrength REAL NOT NULL DEFAULT 0.0")
+                db.execSQL("ALTER TABLE photos ADD COLUMN depthMapPath TEXT")
+            }
+        }
 
         fun get(context: Context): PhotoDatabase =
             instance ?: synchronized(this) {
@@ -65,7 +81,7 @@ abstract class PhotoDatabase : RoomDatabase() {
                     context.applicationContext,
                     PhotoDatabase::class.java,
                     "potato_photos.db",
-                ).fallbackToDestructiveMigration().build().also { instance = it }
+                ).addMigrations(MIGRATION_1_2).fallbackToDestructiveMigration().build().also { instance = it }
             }
     }
 }

@@ -48,6 +48,7 @@ fun SettingsAndCapabilitySheet(
     settings: UserSettings,
     onThemeModeChange: (ThemeMode) -> Unit,
     onQualityChange: (Quality) -> Unit,
+    onFlashEffectChange: (Boolean) -> Unit,
     onShutterSoundChange: (Boolean) -> Unit,
     onShowGridChange: (Boolean) -> Unit,
     onSaveLocationChange: (Boolean) -> Unit,
@@ -132,7 +133,16 @@ fun SettingsAndCapabilitySheet(
             Spacer(Modifier.height(18.dp))
             HorizontalDivider(color = colors.muted.copy(alpha = 0.16f))
 
-            // 3. Shutter sound on/off
+            // 3. 3D Xenon Film Flash Effect on/off
+            SettingToggleRow(
+                title = "Film Flash Effect",
+                subtitle = "3D Xenon strobe falloff & contrast when flash fires",
+                checked = settings.flashEffectEnabled,
+                onCheckedChange = onFlashEffectChange,
+            )
+            HorizontalDivider(color = colors.muted.copy(alpha = 0.16f))
+
+            // 4. Shutter sound on/off
             SettingToggleRow(
                 title = "Shutter Sound",
                 subtitle = "Mechanical leaf shutter & film-wind audio",

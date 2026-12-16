@@ -1,0 +1,18 @@
+﻿# Noritsu HS-1800 style lab scan: flatter, more neutral rendering with gentler colour gain.
+id = "noritsu"
+mode = "scan"
+saturation = 1.0
+flare = 0.0015
+
+[scanner]
+red   = [[660.0, 16.0, 1.0]]
+green = [[540.0, 18.0, 1.0]]
+blue  = [[450.0, 18.0, 1.0]]
+
+[curve]
+gamma = 1.14
+d_mid = 0.72
+d_min = 0.010
+d_max = 2.55
+toe = 0.22
+shoulder = 0.20

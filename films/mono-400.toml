@@ -2,29 +2,35 @@ id = "mono400"
 name = "Mono 400"
 iso = 400
 kind = "bw"
+reference = "Kodak Tri-X 400 (F-4017), D-76"
 accent_hex = "#C8C4BC"
-description = "Classic high-contrast silver-rich black & white with punchy grit"
+description = "Classic gritty black & white with punchy midtones and a firm toe"
+finish = "bw_print"
 
-[tone]
-toe = 0.30
-shoulder = 0.78
-contrast = 1.22
-black_lift = 0.012
+# Panchromatic with extended red response and a slight green dip.
+panchromatic = [[420.0, 38.0, 0.80], [525.0, 42.0, 0.85], [615.0, 32.0, 0.95]]
 
-[color]
-monochrome = true
-bw_weights = [0.34, 0.54, 0.12]
-shadow_tint = [0.002, 0.001, -0.002]
-highlight_tint = [0.006, 0.004, -0.003]
+neutral_curve = { gamma = 0.66, d_mid = 0.85, d_min = 0.28, d_max = 2.60, toe = 0.16, shoulder = 0.45 }
+
+[light]
+scene_cct = 5500.0
+balance_cct = 5500.0
 
 [grain]
-amount = 0.32
-size = 1.20
+amount = 0.36
+size = 1.2
+layer_size = [1.0, 1.0, 1.0]
+shared = 1.0
 
 [halation]
-amount = 0.06
+amount = 0.03
 radius = 0.007
-threshold = 0.86
+threshold_ev = 2.4
+tint = [1.0, 1.0, 1.0]
 
 [vignette]
-amount = 0.18
+amount = 0.16
+
+[trim]
+exposure = 0.0
+contrast = 1.12

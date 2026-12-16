@@ -1,42 +1,52 @@
 id = "classic_chrome"
 name = "Classic Chrome"
-iso = 200
+iso = 160
 kind = "color_negative"
+reference = "Fujicolor Pro 160NS rendered with Fujifilm's Classic Chrome documentary finish"
 accent_hex = "#7B8C8E"
-description = "Documentary editorial look, muted saturation and crisp shadow gradation"
+description = "Documentary editorial look: muted saturation, firm shadows, cool restrained greens"
+finish = "noritsu"
 
-[tone]
-toe = 0.27
-shoulder = 0.80
-contrast = 1.12
-black_lift = 0.014
+[light]
+scene_cct = 5500.0
+balance_cct = 5500.0
 
-[color]
-matrix = [
-    [0.98,  0.01,  0.01],
-    [0.02,  0.97,  0.01],
-    [-0.01, 0.05,  0.96],
-]
-warmth = -0.012
-tint = -0.014
-saturation = 0.78
-skin_hue_shift = 0.022
-skin_sat = 0.88
-green_hue_shift = -0.065
-green_sat = 0.72
-blue_hue_shift = 0.055
-blue_sat = 0.84
-shadow_tint = [-0.006, 0.010, 0.014]
-highlight_tint = [0.016, 0.012, -0.006]
+# Fuji 4th (cyan-sensitive) layer modelled as a negative lobe on the red record.
+[sensitivity]
+blue  = [[450.0, 20.0, 1.0]]
+green = [[545.0, 20.0, 1.0], [515.0, 14.0, 0.18]]
+red   = [[645.0, 18.0, 1.0], [510.0, 16.0, -0.10]]
+
+[curves]
+red   = { gamma = 0.60, d_mid = 0.95, d_min = 0.15, d_max = 2.70, toe = 0.20, shoulder = 0.38 }
+green = { gamma = 0.61, d_mid = 1.00, d_min = 0.15, d_max = 2.85, toe = 0.20, shoulder = 0.38 }
+blue  = { gamma = 0.60, d_mid = 1.05, d_min = 0.17, d_max = 2.95, toe = 0.22, shoulder = 0.38 }
+
+[interimage]
+matrix = [[0.0, 0.06, 0.02], [0.05, 0.0, 0.04], [0.02, 0.05, 0.0]]
+
+[dyes]
+mask = 0.95
+cyan    = { main = [[680.0, 48.0, 1.0]], unwanted = [[545.0, 42.0, 0.10], [440.0, 35.0, 0.06]] }
+magenta = { main = [[545.0, 32.0, 1.0]], unwanted = [[435.0, 30.0, 0.30], [645.0, 35.0, 0.04]] }
+yellow  = { main = [[445.0, 29.0, 1.0]], unwanted = [[535.0, 30.0, 0.05]] }
 
 [grain]
-amount = 0.16
-size = 0.95
+amount = 0.15
+size = 0.9
+layer_size = [1.0, 0.85, 1.2]
+shared = 0.6
 
 [halation]
-amount = 0.07
+amount = 0.02
 radius = 0.007
-threshold = 0.86
+threshold_ev = 2.6
 
 [vignette]
-amount = 0.15
+amount = 0.14
+
+[trim]
+exposure = -0.05
+balance = [0.02, 0.0, -0.01]
+saturation = 0.70
+contrast = 1.14

@@ -49,6 +49,8 @@ fun RulerWheel(
     logarithmic: Boolean = false,
     /** Double-tap resets to [defaultValue] when provided. */
     defaultValue: Float? = null,
+    /** Optional tick cadence for major ticks (e.g. `5` draws a major tick every 5 steps). */
+    majorEvery: Int? = null,
 ) {
     val colors = PotatoTheme.colors
     val view = LocalView.current
@@ -163,7 +165,12 @@ fun RulerWheel(
                 val alpha = (1f - distRatio * 0.8f).coerceIn(0.15f, 1f)
 
                 val isZero = step != null && abs(tickVal) < step * 0.25f
-                val isMajor = isZero || (step != null && abs(tickVal - tickVal.roundToInt()) < 0.04f) || (step == null && i % 5 == 0)
+                val isMajor = when {
+                    isZero -> true
+                    majorEvery != null && majorEvery > 0 -> i % majorEvery == 0
+                    step != null -> abs(tickVal - tickVal.roundToInt()) < 0.04f
+                    else -> i % 5 == 0
+                }
 
                 val tickHalfH = when {
                     isZero -> 13.dp.toPx()
