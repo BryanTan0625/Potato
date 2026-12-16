@@ -28,6 +28,8 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.unit.dp
+import app.potato.camera.ui.orientation.LocalUiRotation
+import app.potato.camera.ui.orientation.rotateInPlaceWithBounds
 import app.potato.camera.ui.theme.DarkPotatoColors
 import app.potato.camera.ui.theme.PotatoTheme
 import uniffi.potato_core.FilmInfo
@@ -41,6 +43,7 @@ fun FilmPickerStrip(
     selectedFilmId: String,
     onSelect: (FilmInfo) -> Unit,
     modifier: Modifier = Modifier,
+    uiRotationDegrees: Float = LocalUiRotation.current,
 ) {
     val colors = PotatoTheme.colors
     val view = LocalView.current
@@ -69,9 +72,11 @@ fun FilmPickerStrip(
             )
             val ringShape = RoundedCornerShape(9.dp)
 
-            // 6:4 landscape film box front-face ratio (90×60 dp)
+            // 6:4 landscape film box front-face ratio (90×60 dp); rotates upright in landscape
             Box(
                 modifier = Modifier
+                    .padding(3.dp)
+                    .rotateInPlaceWithBounds(uiRotationDegrees)
                     .width(90.dp)
                     .height(60.dp)
                     .graphicsLayer {

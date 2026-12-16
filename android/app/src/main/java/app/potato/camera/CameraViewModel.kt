@@ -24,6 +24,7 @@ import app.potato.camera.data.UserSettings
 import app.potato.camera.ui.theme.ThemeMode
 import app.potato.camera.util.AnalogShutterAudio
 import app.potato.camera.util.LocationHelper
+import app.potato.camera.util.OrientationTracker
 import app.potato.camera.util.StorageGuard
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -104,6 +105,11 @@ class CameraViewModel(app: Application) : AndroidViewModel(app) {
     /** Increments on every shot, drives the blackout flash in the UI. */
     var shotCounter by mutableIntStateOf(0)
         private set
+    /** Target in-place UI rotation in degrees (`0f`, `+90f`, or `-90f`) for portrait-locked screens. */
+    var uiRotationDegrees by mutableFloatStateOf(0f)
+        private set
+    private var snappedSensorOrientation: Int = 0
+    private var autoRotateEnabled: Boolean = false
 
     private val shutterAudio = AnalogShutterAudio()
 
@@ -225,8 +231,28 @@ class CameraViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch { settingsRepo.setFlashEffectStrength(strength) }
     }
 
-    fun setDeviceOrientation(degrees: Int) {
-        controller?.deviceOrientation = degrees
+    fun onRawOrientationChanged(rawDegrees: Int) {
+        val snapped = OrientationTracker.snapWithHysteresis(rawDegrees, snappedSensorOrientation)
+        if (snapped != snappedSensorOrientation) {
+            snappedSensorOrientation = snapped
+            controller?.deviceOrientation = snapped
+            recomputeUiRotation()
+        }
+    }
+
+    fun setAutoRotateEnabled(enabled: Boolean) {
+        if (autoRotateEnabled != enabled) {
+            autoRotateEnabled = enabled
+            recomputeUiRotation()
+        }
+    }
+
+    private fun recomputeUiRotation() {
+        uiRotationDegrees = OrientationTracker.nextUiRotation(
+            currentUiRotation = uiRotationDegrees,
+            snappedSensorDeg = snappedSensorOrientation,
+            autoRotateEnabled = autoRotateEnabled,
+        )
     }
 
     fun shoot() {

@@ -38,13 +38,16 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import app.potato.camera.data.PhotoEntity
+import app.potato.camera.ui.orientation.LocalUiRotation
 import app.potato.camera.ui.theme.PotatoTheme
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -58,6 +61,7 @@ fun GalleryScreen(
 ) {
     BackHandler(onBack = onBack)
     val colors = PotatoTheme.colors
+    val uiRotation = LocalUiRotation.current
 
     Column(
         modifier = Modifier
@@ -77,6 +81,7 @@ fun GalleryScreen(
                     imageVector = Icons.AutoMirrored.Outlined.ArrowBack,
                     contentDescription = "Back to camera",
                     tint = colors.onBackground,
+                    modifier = Modifier.graphicsLayer { rotationZ = uiRotation },
                 )
             }
             Text(
@@ -127,6 +132,7 @@ fun GalleryScreen(
                 items(photos, key = { it.id }) { photo ->
                     GalleryTile(
                         photo = photo,
+                        uiRotationDegrees = uiRotation,
                         onClick = { onOpenPhoto(photo) },
                     )
                 }
@@ -138,6 +144,7 @@ fun GalleryScreen(
 @Composable
 private fun GalleryTile(
     photo: PhotoEntity,
+    uiRotationDegrees: Float,
     onClick: () -> Unit,
 ) {
     val colors = PotatoTheme.colors
@@ -151,45 +158,52 @@ private fun GalleryTile(
     Box(
         modifier = Modifier
             .aspectRatio(1f)
+            .clipToBounds()
             .background(colors.surface)
             .clickable(onClick = onClick),
     ) {
-        thumb?.let { bmp ->
-            Image(
-                bitmap = bmp.asImageBitmap(),
-                contentDescription = photo.filmName,
-                contentScale = ContentScale.Crop,
-                modifier = Modifier.fillMaxSize(),
-            )
-        }
-
-        // Bottom caption badge showing film name and post-shot EV if adjusted
-        val badgeShape = RoundedCornerShape(4.dp)
-        Row(
+        Box(
             modifier = Modifier
-                .align(Alignment.BottomStart)
-                .padding(5.dp)
-                .clip(badgeShape)
-                .background(colors.overlayScrim)
-                .border(0.5.dp, colors.overlayBorder, badgeShape)
-                .padding(horizontal = 5.dp, vertical = 2.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                .fillMaxSize()
+                .graphicsLayer { rotationZ = uiRotationDegrees },
         ) {
-            Text(
-                text = photo.filmName,
-                color = colors.onBackground,
-                fontSize = 9.sp,
-                maxLines = 1,
-            )
-            if (abs(photo.editEv) >= 0.05f) {
-                Text(
-                    text = "%+.1f".format(photo.editEv),
-                    color = colors.accent,
-                    fontSize = 9.sp,
-                    fontWeight = FontWeight.Bold,
-                    fontFamily = FontFamily.Monospace,
+            thumb?.let { bmp ->
+                Image(
+                    bitmap = bmp.asImageBitmap(),
+                    contentDescription = photo.filmName,
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier.fillMaxSize(),
                 )
+            }
+
+            // Bottom caption badge showing film name and post-shot EV if adjusted
+            val badgeShape = RoundedCornerShape(4.dp)
+            Row(
+                modifier = Modifier
+                    .align(Alignment.BottomStart)
+                    .padding(5.dp)
+                    .clip(badgeShape)
+                    .background(colors.overlayScrim)
+                    .border(0.5.dp, colors.overlayBorder, badgeShape)
+                    .padding(horizontal = 5.dp, vertical = 2.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                Text(
+                    text = photo.filmName,
+                    color = colors.onBackground,
+                    fontSize = 9.sp,
+                    maxLines = 1,
+                )
+                if (abs(photo.editEv) >= 0.05f) {
+                    Text(
+                        text = "%+.1f".format(photo.editEv),
+                        color = colors.accent,
+                        fontSize = 9.sp,
+                        fontWeight = FontWeight.Bold,
+                        fontFamily = FontFamily.Monospace,
+                    )
+                }
             }
         }
     }

@@ -65,6 +65,7 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalView
@@ -84,6 +85,8 @@ import app.potato.camera.preview.FilmPreviewRenderer
 import app.potato.camera.ui.components.FilmBoxArt
 import app.potato.camera.ui.components.FilmPickerStrip
 import app.potato.camera.ui.components.RulerWheel
+import app.potato.camera.ui.orientation.LocalUiRotation
+import app.potato.camera.ui.orientation.rotateInPlaceWithBounds
 import app.potato.camera.ui.settings.SettingsAndCapabilitySheet
 import app.potato.camera.ui.theme.PotatoTheme
 import kotlinx.coroutines.delay
@@ -96,6 +99,7 @@ private data class FocusPoint(val normX: Float, val normY: Float, val stamp: Lon
 @Composable
 fun CameraScreen(vm: CameraViewModel) {
     val colors = PotatoTheme.colors
+    val uiRotation = LocalUiRotation.current
     val view = LocalView.current
     val lifecycleOwner = LocalLifecycleOwner.current
     val controller = vm.controller
@@ -220,7 +224,10 @@ fun CameraScreen(vm: CameraViewModel) {
                         vm.cycleFlashMode()
                     },
                 ) {
-                    FlashModeIcon(mode = vm.flashMode)
+                    FlashModeIcon(
+                        mode = vm.flashMode,
+                        modifier = Modifier.graphicsLayer { rotationZ = uiRotation },
+                    )
                 }
             } else {
                 Spacer(Modifier.size(48.dp))
@@ -231,6 +238,7 @@ fun CameraScreen(vm: CameraViewModel) {
                     imageVector = Icons.Outlined.Settings,
                     contentDescription = "Settings",
                     tint = colors.onBackground,
+                    modifier = Modifier.graphicsLayer { rotationZ = uiRotation },
                 )
             }
         }
@@ -461,6 +469,7 @@ fun CameraScreen(vm: CameraViewModel) {
                 value = formatEv(vm.ev),
                 selected = activeControl == ActiveControl.EV,
                 highlighted = abs(vm.ev) > 0.05f,
+                modifier = Modifier.rotateInPlaceWithBounds(uiRotation),
                 onClick = {
                     view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
                     activeControl = if (activeControl == ActiveControl.EV) null else ActiveControl.EV
@@ -471,6 +480,7 @@ fun CameraScreen(vm: CameraViewModel) {
                 value = "%.1f×".format(vm.zoom),
                 selected = activeControl == ActiveControl.ZOOM,
                 highlighted = abs(vm.zoom - 1f) > 0.05f,
+                modifier = Modifier.rotateInPlaceWithBounds(uiRotation),
                 onClick = {
                     view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
                     activeControl = if (activeControl == ActiveControl.ZOOM) null else ActiveControl.ZOOM
@@ -489,7 +499,9 @@ fun CameraScreen(vm: CameraViewModel) {
             GalleryButton(
                 thumbnail = vm.lastThumbnail,
                 developingAlpha = developOverlayAlpha.value,
-                modifier = Modifier.align(Alignment.CenterStart),
+                modifier = Modifier
+                    .align(Alignment.CenterStart)
+                    .graphicsLayer { rotationZ = uiRotation },
                 onClick = {
                     view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
                     vm.openGallery()
@@ -509,7 +521,9 @@ fun CameraScreen(vm: CameraViewModel) {
             FilterBoxButton(
                 filmId = activeFilm?.id ?: "portrait400",
                 selected = activeControl == ActiveControl.FILTER,
-                modifier = Modifier.align(Alignment.CenterEnd),
+                modifier = Modifier
+                    .align(Alignment.CenterEnd)
+                    .graphicsLayer { rotationZ = uiRotation },
                 onClick = {
                     view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
                     activeControl = if (activeControl == ActiveControl.FILTER) null else ActiveControl.FILTER
@@ -556,6 +570,7 @@ private fun ControlPill(
     selected: Boolean,
     highlighted: Boolean = false,
     accentDot: Color? = null,
+    modifier: Modifier = Modifier,
     onClick: () -> Unit,
 ) {
     val colors = PotatoTheme.colors
@@ -566,7 +581,7 @@ private fun ControlPill(
         else -> colors.muted.copy(alpha = 0.25f)
     }
     Column(
-        modifier = Modifier
+        modifier = modifier
             .clip(shape)
             .background(if (selected) colors.surface else Color.Transparent)
             .border(1.dp, borderColor, shape)

@@ -25,6 +25,8 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import app.potato.camera.ui.orientation.LocalUiRotation
+import app.potato.camera.ui.orientation.rotateInPlaceWithBounds
 import app.potato.camera.ui.theme.PotatoTheme
 import kotlin.math.abs
 import kotlin.math.exp
@@ -51,6 +53,8 @@ fun RulerWheel(
     defaultValue: Float? = null,
     /** Optional tick cadence for major ticks (e.g. `5` draws a major tick every 5 steps). */
     majorEvery: Int? = null,
+    /** In-place UI rotation in degrees for the numeric readout label. */
+    uiRotationDegrees: Float = LocalUiRotation.current,
 ) {
     val colors = PotatoTheme.colors
     val view = LocalView.current
@@ -92,7 +96,9 @@ fun RulerWheel(
             fontSize = 13.sp,
             fontWeight = FontWeight.SemiBold,
             fontFamily = FontFamily.Monospace,
-            modifier = Modifier.padding(bottom = 4.dp),
+            modifier = Modifier
+                .padding(bottom = 4.dp)
+                .rotateInPlaceWithBounds(uiRotationDegrees),
         )
 
         Canvas(

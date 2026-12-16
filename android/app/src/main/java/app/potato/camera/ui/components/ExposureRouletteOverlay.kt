@@ -17,11 +17,13 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.rotate
 import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import app.potato.camera.ui.orientation.LocalUiRotation
 import app.potato.camera.ui.theme.PotatoTheme
 import java.util.Locale
 import kotlin.math.PI
@@ -41,6 +43,7 @@ fun ExposureRouletteOverlay(
     visible: Boolean,
     ev: Float,
     modifier: Modifier = Modifier,
+    uiRotationDegrees: Float = LocalUiRotation.current,
 ) {
     val colors = PotatoTheme.colors
     val density = LocalDensity.current
@@ -177,7 +180,11 @@ fun ExposureRouletteOverlay(
                 tickLabelPaint.color = Color.White.copy(alpha = (if (isZero) 0.95f else 0.78f) * edgeAlpha).toArgb()
                 val fm = tickLabelPaint.fontMetrics
                 val baseline = ly - (fm.ascent + fm.descent) * 0.5f
-                drawContext.canvas.nativeCanvas.drawText(label, lx, baseline, tickLabelPaint)
+                val canvas = drawContext.canvas.nativeCanvas
+                canvas.save()
+                canvas.rotate(uiRotationDegrees, lx, ly)
+                canvas.drawText(label, lx, baseline, tickLabelPaint)
+                canvas.restore()
             }
         }
 
@@ -214,27 +221,40 @@ fun ExposureRouletteOverlay(
         val padH = 12.dp.toPx()
         val pillW = textW + padH * 2f
         val pillH = 26.dp.toPx()
-        val pillTopLeft = Offset(
-            (pillCenter.x - pillW * 0.5f).coerceIn(12.dp.toPx(), (size.width - pillW - 12.dp.toPx()).coerceAtLeast(12.dp.toPx())),
-            (pillCenter.y - pillH * 0.5f).coerceIn(12.dp.toPx(), (size.height - pillH - 12.dp.toPx()).coerceAtLeast(12.dp.toPx())),
+        val rotT = (abs(uiRotationDegrees) / 90f).coerceIn(0f, 1f)
+        val halfBoundW = (pillW + (pillH - pillW) * rotT) * 0.5f
+        val halfBoundH = (pillH + (pillW - pillH) * rotT) * 0.5f
+        val edgeMargin = 12.dp.toPx()
+        val clampedCenter = Offset(
+            pillCenter.x.coerceIn(
+                edgeMargin + halfBoundW,
+                (size.width - edgeMargin - halfBoundW).coerceAtLeast(edgeMargin + halfBoundW),
+            ),
+            pillCenter.y.coerceIn(
+                edgeMargin + halfBoundH,
+                (size.height - edgeMargin - halfBoundH).coerceAtLeast(edgeMargin + halfBoundH),
+            ),
         )
+        val pillTopLeft = Offset(clampedCenter.x - pillW * 0.5f, clampedCenter.y - pillH * 0.5f)
         val corner = CornerRadius(13.dp.toPx(), 13.dp.toPx())
-        drawRoundRect(
-            color = Color.Black.copy(alpha = 0.60f * progress),
-            topLeft = pillTopLeft,
-            size = Size(pillW, pillH),
-            cornerRadius = corner,
-        )
-        drawRoundRect(
-            color = accentColor.copy(alpha = 0.55f * progress),
-            topLeft = pillTopLeft,
-            size = Size(pillW, pillH),
-            cornerRadius = corner,
-            style = Stroke(width = 1.dp.toPx()),
-        )
         readoutPaint.color = accentColor.copy(alpha = progress).toArgb()
         val rfm = readoutPaint.fontMetrics
-        val rBaseline = pillTopLeft.y + pillH * 0.5f - (rfm.ascent + rfm.descent) * 0.5f
-        drawContext.canvas.nativeCanvas.drawText(evText, pillTopLeft.x + pillW * 0.5f, rBaseline, readoutPaint)
+        val rBaseline = clampedCenter.y - (rfm.ascent + rfm.descent) * 0.5f
+        rotate(degrees = uiRotationDegrees, pivot = clampedCenter) {
+            drawRoundRect(
+                color = Color.Black.copy(alpha = 0.60f * progress),
+                topLeft = pillTopLeft,
+                size = Size(pillW, pillH),
+                cornerRadius = corner,
+            )
+            drawRoundRect(
+                color = accentColor.copy(alpha = 0.55f * progress),
+                topLeft = pillTopLeft,
+                size = Size(pillW, pillH),
+                cornerRadius = corner,
+                style = Stroke(width = 1.dp.toPx()),
+            )
+            drawContext.canvas.nativeCanvas.drawText(evText, clampedCenter.x, rBaseline, readoutPaint)
+        }
     }
 }

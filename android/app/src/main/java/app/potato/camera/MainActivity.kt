@@ -2,8 +2,12 @@ package app.potato.camera
 
 import android.Manifest
 import android.content.pm.PackageManager
+import android.database.ContentObserver
 import android.graphics.Color as AndroidColor
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.provider.Settings
 import android.view.OrientationEventListener
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
@@ -12,6 +16,9 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
@@ -23,6 +30,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Text
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -39,22 +47,34 @@ import androidx.core.content.ContextCompat
 import app.potato.camera.ui.camera.CameraScreen
 import app.potato.camera.ui.gallery.GalleryScreen
 import app.potato.camera.ui.gallery.PhotoViewerScreen
+import app.potato.camera.ui.orientation.LocalUiRotation
 import app.potato.camera.ui.theme.PotatoTheme
 import app.potato.camera.ui.theme.ThemeMode
 
 class MainActivity : ComponentActivity() {
     private val vm: CameraViewModel by viewModels()
     private var orientationListener: OrientationEventListener? = null
+    private var autoRotateObserver: ContentObserver? = null
+
+    private fun readSystemAutoRotate(): Boolean = runCatching {
+        Settings.System.getInt(contentResolver, Settings.System.ACCELEROMETER_ROTATION, 0) == 1
+    }.getOrDefault(false)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
 
+        vm.setAutoRotateEnabled(readSystemAutoRotate())
+        autoRotateObserver = object : ContentObserver(Handler(Looper.getMainLooper())) {
+            override fun onChange(selfChange: Boolean) {
+                vm.setAutoRotateEnabled(readSystemAutoRotate())
+            }
+        }
+
         orientationListener = object : OrientationEventListener(this) {
             override fun onOrientationChanged(orientation: Int) {
                 if (orientation == ORIENTATION_UNKNOWN) return
-                val snapped = ((orientation + 45) / 90 * 90) % 360
-                vm.setDeviceOrientation(snapped)
+                vm.onRawOrientationChanged(orientation)
             }
         }
 
@@ -81,80 +101,87 @@ class MainActivity : ComponentActivity() {
             }
 
             PotatoTheme(themeMode = settings.themeMode) {
-                val colors = PotatoTheme.colors
-                var hasPermission by remember {
-                    mutableStateOf(
-                        ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) ==
-                            PackageManager.PERMISSION_GRANTED
-                    )
-                }
-                val launcher = rememberLauncherForActivityResult(
-                    ActivityResultContracts.RequestPermission()
-                ) { granted -> hasPermission = granted }
+                val animatedUiRotation by animateFloatAsState(
+                    targetValue = vm.uiRotationDegrees,
+                    animationSpec = tween(durationMillis = 260, easing = FastOutSlowInEasing),
+                    label = "uiRotation",
+                )
+                CompositionLocalProvider(LocalUiRotation provides animatedUiRotation) {
+                    val colors = PotatoTheme.colors
+                    var hasPermission by remember {
+                        mutableStateOf(
+                            ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) ==
+                                PackageManager.PERMISSION_GRANTED
+                        )
+                    }
+                    val launcher = rememberLauncherForActivityResult(
+                        ActivityResultContracts.RequestPermission()
+                    ) { granted -> hasPermission = granted }
 
-                LaunchedEffect(Unit) {
-                    if (!hasPermission) launcher.launch(Manifest.permission.CAMERA)
-                }
+                    LaunchedEffect(Unit) {
+                        if (!hasPermission) launcher.launch(Manifest.permission.CAMERA)
+                    }
 
-                val photos by vm.photos.collectAsState()
+                    val photos by vm.photos.collectAsState()
 
-                when (val current = vm.screen) {
-                    AppScreen.Camera -> {
-                        if (hasPermission) {
-                            CameraScreen(vm)
-                        } else {
-                            Column(
-                                modifier = Modifier
-                                    .fillMaxSize()
-                                    .background(colors.background)
-                                    .padding(32.dp),
-                                verticalArrangement = Arrangement.Center,
-                                horizontalAlignment = Alignment.CenterHorizontally,
-                            ) {
-                                Text(
-                                    text = "Potato",
-                                    color = colors.onBackground,
-                                    fontSize = 24.sp,
-                                    fontWeight = FontWeight.Bold,
-                                )
-                                Spacer(Modifier.height(8.dp))
-                                Text(
-                                    text = "Camera access is required to shoot photos.",
-                                    color = colors.muted,
-                                    fontSize = 14.sp,
-                                )
-                                Spacer(Modifier.height(20.dp))
-                                Button(
-                                    onClick = { launcher.launch(Manifest.permission.CAMERA) },
-                                    colors = ButtonDefaults.buttonColors(
-                                        containerColor = colors.accentFill,
-                                        contentColor = colors.onAccentFill,
-                                    ),
+                    when (val current = vm.screen) {
+                        AppScreen.Camera -> {
+                            if (hasPermission) {
+                                CameraScreen(vm)
+                            } else {
+                                Column(
+                                    modifier = Modifier
+                                        .fillMaxSize()
+                                        .background(colors.background)
+                                        .padding(32.dp),
+                                    verticalArrangement = Arrangement.Center,
+                                    horizontalAlignment = Alignment.CenterHorizontally,
                                 ) {
-                                    Text("Grant Camera Access", fontWeight = FontWeight.SemiBold)
+                                    Text(
+                                        text = "Potato",
+                                        color = colors.onBackground,
+                                        fontSize = 24.sp,
+                                        fontWeight = FontWeight.Bold,
+                                    )
+                                    Spacer(Modifier.height(8.dp))
+                                    Text(
+                                        text = "Camera access is required to shoot photos.",
+                                        color = colors.muted,
+                                        fontSize = 14.sp,
+                                    )
+                                    Spacer(Modifier.height(20.dp))
+                                    Button(
+                                        onClick = { launcher.launch(Manifest.permission.CAMERA) },
+                                        colors = ButtonDefaults.buttonColors(
+                                            containerColor = colors.accentFill,
+                                            contentColor = colors.onAccentFill,
+                                        ),
+                                    ) {
+                                        Text("Grant Camera Access", fontWeight = FontWeight.SemiBold)
+                                    }
                                 }
                             }
                         }
-                    }
 
-                    AppScreen.Gallery -> {
-                        GalleryScreen(
-                            photos = photos,
-                            onBack = { vm.openCamera() },
-                            onOpenPhoto = { vm.openViewer(it.id) },
-                        )
-                    }
+                        AppScreen.Gallery -> {
+                            GalleryScreen(
+                                photos = photos,
+                                onBack = { vm.openCamera() },
+                                onOpenPhoto = { vm.openViewer(it.id) },
+                            )
+                        }
 
-                    is AppScreen.Viewer -> {
-                        PhotoViewerScreen(
-                            photos = photos,
-                            initialPhotoId = current.photoId,
-                            savingPhotoIds = vm.savingPhotoIds,
-                            loadDisplayBitmap = { vm.repository.loadDisplayBitmap(it) },
-                            onBack = { vm.openGallery() },
-                            onAutoSaveExposure = { photo, newEv -> vm.autoSaveExposure(photo, newEv) },
-                            onDelete = { vm.deletePhoto(it) },
-                        )
+                        is AppScreen.Viewer -> {
+                            PhotoViewerScreen(
+                                photos = photos,
+                                initialPhotoId = current.photoId,
+                                savingPhotoIds = vm.savingPhotoIds,
+                                loadDisplayBitmap = { vm.repository.loadDisplayBitmap(it) },
+                                onBack = { vm.openGallery() },
+                                onAutoSaveExposure = { photo, newEv -> vm.autoSaveExposure(photo, newEv) },
+                                onDelete = { vm.deletePhoto(it) },
+                            )
+                        }
                     }
                 }
             }
@@ -163,10 +190,23 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
+        vm.setAutoRotateEnabled(readSystemAutoRotate())
+        autoRotateObserver?.let { obs ->
+            runCatching {
+                contentResolver.registerContentObserver(
+                    Settings.System.getUriFor(Settings.System.ACCELEROMETER_ROTATION),
+                    false,
+                    obs,
+                )
+            }
+        }
         orientationListener?.enable()
     }
 
     override fun onPause() {
+        autoRotateObserver?.let { obs ->
+            runCatching { contentResolver.unregisterContentObserver(obs) }
+        }
         orientationListener?.disable()
         super.onPause()
     }

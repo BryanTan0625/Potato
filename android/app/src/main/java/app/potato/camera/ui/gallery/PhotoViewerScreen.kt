@@ -13,6 +13,7 @@ import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -21,6 +22,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.requiredSize
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.pager.HorizontalPager
@@ -49,7 +51,9 @@ import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.changedToUpIgnoreConsumed
@@ -64,6 +68,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import app.potato.camera.data.PhotoEntity
 import app.potato.camera.ui.components.ExposureRouletteOverlay
+import app.potato.camera.ui.orientation.LocalUiRotation
 import app.potato.camera.ui.theme.PotatoTheme
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -100,6 +105,7 @@ fun PhotoViewerScreen(
 ) {
     BackHandler(onBack = onBack)
     val colors = PotatoTheme.colors
+    val uiRotation = LocalUiRotation.current
     val context = LocalContext.current
     val view = LocalView.current
     val density = LocalDensity.current
@@ -242,6 +248,7 @@ fun PhotoViewerScreen(
                     imageVector = Icons.AutoMirrored.Outlined.ArrowBack,
                     contentDescription = "Back",
                     tint = colors.onBackground,
+                    modifier = Modifier.graphicsLayer { rotationZ = uiRotation },
                 )
             }
             Spacer(Modifier.weight(1f))
@@ -411,13 +418,25 @@ fun PhotoViewerScreen(
                         },
                     contentAlignment = Alignment.Center,
                 ) {
-                    shownBitmap?.let {
-                        Image(
-                            bitmap = it.asImageBitmap(),
-                            contentDescription = item.filmName,
-                            contentScale = ContentScale.Fit,
-                            modifier = Modifier.fillMaxSize(),
-                        )
+                    BoxWithConstraints(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .clipToBounds(),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        val t = (abs(uiRotation) / 90f).coerceIn(0f, 1f)
+                        val targetW = maxWidth + (maxHeight - maxWidth) * t
+                        val targetH = maxHeight + (maxWidth - maxHeight) * t
+                        shownBitmap?.let {
+                            Image(
+                                bitmap = it.asImageBitmap(),
+                                contentDescription = item.filmName,
+                                contentScale = ContentScale.Fit,
+                                modifier = Modifier
+                                    .requiredSize(width = targetW, height = targetH)
+                                    .graphicsLayer { rotationZ = uiRotation },
+                            )
+                        }
                     }
                 }
             }
@@ -426,6 +445,7 @@ fun PhotoViewerScreen(
             ExposureRouletteOverlay(
                 visible = isAdjustingExposure,
                 ev = draftEv,
+                uiRotationDegrees = uiRotation,
                 modifier = Modifier.fillMaxSize(),
             )
         }
@@ -487,6 +507,7 @@ fun PhotoViewerScreen(
             ViewerActionButton(
                 icon = Icons.Outlined.Share,
                 label = "Share",
+                iconRotationDegrees = uiRotation,
                 onClick = {
                     val uri = Uri.parse(currentPhoto.exportUri)
                     val share = Intent(Intent.ACTION_SEND).apply {
@@ -503,6 +524,7 @@ fun PhotoViewerScreen(
                 icon = Icons.Outlined.Delete,
                 label = "Delete",
                 danger = true,
+                iconRotationDegrees = uiRotation,
                 onClick = { confirmDelete = true },
             )
         }
@@ -538,6 +560,7 @@ private fun ViewerActionButton(
     icon: ImageVector,
     label: String,
     danger: Boolean = false,
+    iconRotationDegrees: Float = 0f,
     onClick: () -> Unit,
 ) {
     val colors = PotatoTheme.colors
@@ -553,7 +576,12 @@ private fun ViewerActionButton(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(6.dp),
     ) {
-        Icon(imageVector = icon, contentDescription = label, tint = tint)
+        Icon(
+            imageVector = icon,
+            contentDescription = label,
+            tint = tint,
+            modifier = Modifier.graphicsLayer { rotationZ = iconRotationDegrees },
+        )
         Text(text = label, color = tint, fontSize = 13.sp, fontWeight = FontWeight.Medium)
     }
 }
