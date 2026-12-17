@@ -33,6 +33,19 @@ import app.potato.camera.ui.orientation.rotateInPlaceWithBounds
 import app.potato.camera.ui.theme.DarkPotatoColors
 import app.potato.camera.ui.theme.PotatoTheme
 import uniffi.potato_core.FilmInfo
+import kotlin.math.roundToInt
+
+internal const val FILTER_SCRUB_STEP_DP = 26f
+
+/**
+ * Maps a continuous drag accumulator (in item-step units) to a wrapped index in `0 until count`.
+ * Supports wrapping seamlessly in both directions across any number of loops.
+ */
+internal fun wrappedFilmIndex(continuousIndex: Float, count: Int): Int {
+    if (count <= 0) return 0
+    val rounded = continuousIndex.roundToInt()
+    return ((rounded % count) + count) % count
+}
 
 /**
  * Horizontal strip of miniature 35mm cardboard film box packages for fast visual selection.
@@ -47,7 +60,11 @@ fun FilmPickerStrip(
 ) {
     val colors = PotatoTheme.colors
     val view = LocalView.current
-    val listState = rememberLazyListState()
+    val initialScrollIndex = remember(films) {
+        val idx = films.indexOfFirst { it.id == selectedFilmId }
+        if (idx >= 0) (idx - 1).coerceAtLeast(0) else 0
+    }
+    val listState = rememberLazyListState(initialFirstVisibleItemIndex = initialScrollIndex)
 
     LaunchedEffect(selectedFilmId, films) {
         val idx = films.indexOfFirst { it.id == selectedFilmId }

@@ -13,6 +13,13 @@ import kotlin.math.roundToInt
 val LocalUiRotation = compositionLocalOf { 0f }
 
 /**
+ * Discrete target UI rotation angle in degrees (`0f`, `+90f`, or `-90f`).
+ * Useful for switching portrait vs landscape chrome without flickering through `0f` during a
+ * `+90° <-> -90°` flip.
+ */
+val LocalUiTargetRotation = compositionLocalOf { 0f }
+
+/**
  * Rotates a composable visually around its center by [degrees] while interpolating its measured
  * layout bounds between `(w, h)` at `0°` and `(h, w)` at `±90°`.
  *

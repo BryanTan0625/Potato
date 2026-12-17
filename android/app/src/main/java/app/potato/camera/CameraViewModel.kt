@@ -161,6 +161,21 @@ class CameraViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch { settingsRepo.setSelectedFilmId(film.id) }
     }
 
+    /** Updates the live viewfinder and UI selection immediately without writing DataStore mid-scrub. */
+    fun previewFilm(film: FilmInfo) {
+        if (selectedFilm?.id != film.id) {
+            applySelectedFilm(film)
+        }
+    }
+
+    /** Persists the currently previewed film stock once a hold-and-drag scrub finishes. */
+    fun commitSelectedFilm() {
+        val id = selectedFilm?.id ?: return
+        if (settings.value.selectedFilmId != id) {
+            viewModelScope.launch { settingsRepo.setSelectedFilmId(id) }
+        }
+    }
+
     private fun applySelectedFilm(film: FilmInfo) {
         selectedFilm = film
         viewModelScope.launch(Dispatchers.Default) {

@@ -11,10 +11,8 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
@@ -32,6 +30,68 @@ import kotlin.math.abs
 import kotlin.math.exp
 import kotlin.math.ln
 import kotlin.math.roundToInt
+
+internal const val RULER_FULL_RANGE_DP = 300f
+
+/**
+ * Shared scale math for horizontal ruler scrubbing (used by both [RulerWheel] and pill hold-and-drag).
+ * Supports stepped linear scales (EV) and smooth logarithmic scales (Zoom).
+ */
+internal data class RulerScale(
+    val min: Float,
+    val max: Float,
+    val step: Float? = null,
+    val logarithmic: Boolean = false,
+    val defaultValue: Float? = null,
+) {
+    val safeMin: Float = min.coerceAtMost(max)
+    val safeMax: Float = max.coerceAtLeast(min + 1e-4f)
+    val isValid: Boolean = max > min
+
+    fun toNorm(v: Float): Float {
+        val clamped = v.coerceIn(safeMin, safeMax)
+        return if (logarithmic && safeMin > 0f) {
+            (ln(clamped / safeMin) / ln(safeMax / safeMin)).coerceIn(0f, 1f)
+        } else {
+            ((clamped - safeMin) / (safeMax - safeMin)).coerceIn(0f, 1f)
+        }
+    }
+
+    fun fromNorm(n: Float): Float {
+        val c = n.coerceIn(0f, 1f)
+        return if (logarithmic && safeMin > 0f) {
+            safeMin * exp(c * ln(safeMax / safeMin))
+        } else {
+            safeMin + c * (safeMax - safeMin)
+        }
+    }
+
+    fun snap(raw: Float): Float =
+        if (step != null && step > 0f) {
+            ((raw / step).roundToInt() * step).coerceIn(safeMin, safeMax)
+        } else {
+            raw.coerceIn(safeMin, safeMax)
+        }
+
+    fun hapticBucket(v: Float): Int =
+        if (step != null && step > 0f) {
+            (v / step).roundToInt()
+        } else {
+            (toNorm(v) * 30f).roundToInt()
+        }
+
+    /**
+     * Returns true when a drag step lands on or crosses [defaultValue] (e.g. `0.0 EV` or `1.0×`),
+     * without re-firing while already sitting at [defaultValue].
+     */
+    fun crossedDefault(prev: Float, next: Float): Boolean {
+        val def = defaultValue ?: return false
+        val eps = if (step != null && step > 0f) step * 0.25f else 1e-4f
+        if (abs(prev - def) <= eps) return false
+        if (abs(next - def) <= eps) return true
+        return (prev < def && next > def) || (prev > def && next < def)
+    }
+}
 
 /**
  * Tactile horizontal ruler wheel with center needle, tick marks, and haptic ticks.
@@ -62,29 +122,19 @@ fun RulerWheel(
     val currentVal by rememberUpdatedState(value)
     val currentCallback by rememberUpdatedState(onValueChange)
 
-    val safeMin = min.coerceAtMost(max)
-    val safeMax = max.coerceAtLeast(min + 1e-4f)
-
-    fun toNorm(v: Float): Float {
-        val clamped = v.coerceIn(safeMin, safeMax)
-        return if (logarithmic && safeMin > 0f) {
-            (ln(clamped / safeMin) / ln(safeMax / safeMin)).coerceIn(0f, 1f)
-        } else {
-            ((clamped - safeMin) / (safeMax - safeMin)).coerceIn(0f, 1f)
-        }
+    val scale = remember(min, max, step, logarithmic, defaultValue) {
+        RulerScale(
+            min = min,
+            max = max,
+            step = step,
+            logarithmic = logarithmic,
+            defaultValue = defaultValue,
+        )
     }
+    val safeMin = scale.safeMin
+    val safeMax = scale.safeMax
 
-    fun fromNorm(n: Float): Float {
-        val c = n.coerceIn(0f, 1f)
-        return if (logarithmic && safeMin > 0f) {
-            safeMin * exp(c * ln(safeMax / safeMin))
-        } else {
-            safeMin + c * (safeMax - safeMin)
-        }
-    }
-
-    val fullRangePx = with(density) { 300.dp.toPx() }
-    var lastHapticBucket by remember { mutableFloatStateOf(Float.NaN) }
+    val fullRangePx = with(density) { RULER_FULL_RANGE_DP.dp.toPx() }
 
     Column(
         modifier = modifier.fillMaxWidth(),
@@ -105,40 +155,37 @@ fun RulerWheel(
             modifier = Modifier
                 .fillMaxWidth()
                 .height(44.dp)
-                .pointerInput(safeMin, safeMax, step, logarithmic) {
+                .pointerInput(scale) {
+                    var continuousNorm = 0f
+                    var lastDragVal = 0f
+                    var lastHapticBucket = Int.MIN_VALUE
                     detectHorizontalDragGestures(
                         onDragStart = {
-                            lastHapticBucket = if (step != null && step > 0f) {
-                                (currentVal / step).roundToInt().toFloat()
-                            } else {
-                                (toNorm(currentVal) * 30f).roundToInt().toFloat()
-                            }
+                            continuousNorm = scale.toNorm(currentVal)
+                            lastDragVal = currentVal
+                            lastHapticBucket = scale.hapticBucket(currentVal)
                         }
                     ) { change, dragAmount ->
                         change.consume()
+                        if (!scale.isValid) return@detectHorizontalDragGestures
                         // Dragging scale right decreases value (like rotating a physical dial under a fixed needle)
-                        val deltaNorm = -dragAmount / fullRangePx
-                        val rawNext = fromNorm(toNorm(currentVal) + deltaNorm)
-                        val next = if (step != null && step > 0f) {
-                            ((rawNext / step).roundToInt() * step).coerceIn(safeMin, safeMax)
-                        } else {
-                            rawNext.coerceIn(safeMin, safeMax)
-                        }
-                        val bucket = if (step != null && step > 0f) {
-                            (next / step).roundToInt().toFloat()
-                        } else {
-                            (toNorm(next) * 30f).roundToInt().toFloat()
-                        }
-                        if (bucket != lastHapticBucket) {
+                        continuousNorm = (continuousNorm - dragAmount / fullRangePx).coerceIn(0f, 1f)
+                        val next = scale.snap(scale.fromNorm(continuousNorm))
+                        val bucket = scale.hapticBucket(next)
+                        if (scale.crossedDefault(lastDragVal, next)) {
+                            lastHapticBucket = bucket
+                            view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                        } else if (bucket != lastHapticBucket) {
                             lastHapticBucket = bucket
                             view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
                         }
-                        if (abs(next - currentVal) > 1e-4f) {
+                        if (abs(next - lastDragVal) > 1e-4f) {
+                            lastDragVal = next
                             currentCallback(next)
                         }
                     }
                 }
-                .pointerInput(defaultValue) {
+                .pointerInput(scale) {
                     if (defaultValue != null) {
                         detectTapGestures(onDoubleTap = {
                             view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
@@ -149,7 +196,7 @@ fun RulerWheel(
         ) {
             val centerX = size.width / 2f
             val midY = size.height / 2f
-            val curNorm = toNorm(value)
+            val curNorm = scale.toNorm(value)
 
             val totalTicks = if (step != null && step > 0f) {
                 ((safeMax - safeMin) / step).roundToInt().coerceIn(4, 90)
@@ -161,9 +208,9 @@ fun RulerWheel(
                 val tickVal = if (step != null && step > 0f) {
                     (safeMin + i * step).coerceAtMost(safeMax)
                 } else {
-                    fromNorm(i.toFloat() / totalTicks)
+                    scale.fromNorm(i.toFloat() / totalTicks)
                 }
-                val tickNorm = toNorm(tickVal)
+                val tickNorm = scale.toNorm(tickVal)
                 val x = centerX + (tickNorm - curNorm) * fullRangePx
                 if (x < 12.dp.toPx() || x > size.width - 12.dp.toPx()) continue
 

@@ -5,6 +5,11 @@ import android.graphics.Bitmap
 import android.net.Uri
 import android.view.HapticFeedbackConstants
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.Crossfade
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -64,11 +69,15 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import app.potato.camera.data.PhotoEntity
 import app.potato.camera.ui.components.ExposureRouletteOverlay
 import app.potato.camera.ui.orientation.LocalUiRotation
+import app.potato.camera.ui.orientation.LocalUiTargetRotation
+import app.potato.camera.ui.orientation.rotateInPlaceWithBounds
 import app.potato.camera.ui.theme.PotatoTheme
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -106,6 +115,25 @@ fun PhotoViewerScreen(
     BackHandler(onBack = onBack)
     val colors = PotatoTheme.colors
     val uiRotation = LocalUiRotation.current
+    val targetRotation = LocalUiTargetRotation.current
+    val isLandscape = abs(targetRotation) > 45f
+    val landscapeRailAngle = remember { Animatable(if (targetRotation < 0f) -90f else 90f) }
+    var wasLandscape by remember { mutableStateOf(isLandscape) }
+    LaunchedEffect(targetRotation) {
+        if (abs(targetRotation) > 45f) {
+            if (!wasLandscape) {
+                landscapeRailAngle.snapTo(targetRotation)
+            } else {
+                landscapeRailAngle.animateTo(
+                    targetValue = targetRotation,
+                    animationSpec = tween(durationMillis = 260, easing = FastOutSlowInEasing),
+                )
+            }
+            wasLandscape = true
+        } else {
+            wasLandscape = false
+        }
+    }
     val context = LocalContext.current
     val view = LocalView.current
     val density = LocalDensity.current
@@ -133,6 +161,12 @@ fun PhotoViewerScreen(
     var liveRenderedEv by remember { mutableFloatStateOf(Float.NaN) }
     var liveFrameTick by remember { mutableIntStateOf(0) }
     var pinnedOverride by remember { mutableStateOf<PinnedOverride?>(null) }
+    var currentPageDisplayBitmap by remember(currentPhoto.id) { mutableStateOf<Bitmap?>(null) }
+    val actionsAlpha by animateFloatAsState(
+        targetValue = if (isAdjustingExposure) 0.35f else 1f,
+        animationSpec = tween(durationMillis = 150),
+        label = "viewerActionsAlpha",
+    )
 
     // Single coroutine owns the entire EditSession lifecycle (open -> render -> destroy) so native
     // destroy() can never race with an in-flight renderPreview() FFI call on Dispatchers.Default.
@@ -256,7 +290,9 @@ fun PhotoViewerScreen(
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    modifier = Modifier.padding(end = 12.dp),
+                    modifier = Modifier
+                        .padding(end = 12.dp)
+                        .rotateInPlaceWithBounds(uiRotation),
                 ) {
                     CircularProgressIndicator(
                         color = colors.accent,
@@ -277,7 +313,9 @@ fun PhotoViewerScreen(
                 color = colors.muted,
                 fontSize = 12.sp,
                 fontFamily = FontFamily.Monospace,
-                modifier = Modifier.padding(end = 16.dp),
+                modifier = Modifier
+                    .padding(end = 16.dp)
+                    .rotateInPlaceWithBounds(uiRotation),
             )
         }
 
@@ -310,6 +348,9 @@ fun PhotoViewerScreen(
                 }
 
                 val isCurrentPage = item.id == currentPhoto.id
+                LaunchedEffect(isCurrentPage, bmp) {
+                    if (isCurrentPage) currentPageDisplayBitmap = bmp
+                }
                 val pageOverride = pinnedOverride?.takeIf { it.photoId == item.id }
                 val shownBitmap = when {
                     isCurrentPage && isAdjustingExposure && livePreviewBitmap != null && liveFrameTick >= 0 ->
@@ -441,92 +482,212 @@ fun PhotoViewerScreen(
                 }
             }
 
-            // Translucent bottom-right concentric quarter-arc exposure roulette overlaid on top of the photo
+            // Unified frosted-glass bottom-right quarter-disc exposure roulette overlaid on top of the photo
+            val activeBackdropBitmap = when {
+                isAdjustingExposure && livePreviewBitmap != null && liveFrameTick >= 0 -> livePreviewBitmap
+                activeOverride?.bitmap != null -> activeOverride.bitmap
+                else -> currentPageDisplayBitmap
+            }
             ExposureRouletteOverlay(
                 visible = isAdjustingExposure,
                 ev = draftEv,
+                backdropBitmap = activeBackdropBitmap,
+                backdropTick = liveFrameTick,
                 uiRotationDegrees = uiRotation,
                 modifier = Modifier.fillMaxSize(),
             )
         }
 
-        // Film, EV & Flash metadata caption under the photo
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 20.dp, vertical = 10.dp),
-            horizontalAlignment = Alignment.CenterHorizontally,
-        ) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                Text(
-                    text = currentPhoto.filmName,
-                    color = colors.onBackground,
-                    fontSize = 15.sp,
-                    fontWeight = FontWeight.SemiBold,
-                )
-                val evDisplay = if (abs(displayedEv) < 0.05f) "EV 0.0" else "EV %+.1f".format(Locale.US, displayedEv)
-                Text(
-                    text = evDisplay,
-                    color = if (isAdjustingExposure || abs(displayedEv) >= 0.05f) colors.accent else colors.muted,
-                    fontSize = 13.sp,
-                    fontFamily = FontFamily.Monospace,
-                    fontWeight = FontWeight.Medium,
-                )
-                if (currentPhoto.flashStrength >= 0.01f) {
-                    Text(
-                        text = "FLASH ${(currentPhoto.flashStrength * 100f).roundToInt()}%",
-                        color = colors.accent,
-                        fontSize = 12.sp,
-                        fontFamily = FontFamily.Monospace,
-                        fontWeight = FontWeight.Medium,
-                    )
+        val sharePhoto: () -> Unit = {
+            val uri = Uri.parse(currentPhoto.exportUri)
+            val share = Intent(Intent.ACTION_SEND).apply {
+                type = "image/jpeg"
+                putExtra(Intent.EXTRA_STREAM, uri)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            runCatching {
+                context.startActivity(Intent.createChooser(share, "Share film photo"))
+            }
+        }
+        val evDisplay = if (abs(displayedEv) < 0.05f) "EV 0.0" else "EV %+.1f".format(Locale.US, displayedEv)
+        val mp = (currentPhoto.width.toLong() * currentPhoto.height) / 1_000_000f
+
+        Crossfade(
+            targetState = isLandscape,
+            animationSpec = tween(durationMillis = 180),
+            label = "viewerBottomChrome",
+        ) { landscapeMode ->
+            if (!landscapeMode) {
+                Column(modifier = Modifier.fillMaxWidth()) {
+                    // Film, EV & Flash metadata caption under the photo
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 20.dp, vertical = 10.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Text(
+                                text = currentPhoto.filmName,
+                                color = colors.onBackground,
+                                fontSize = 15.sp,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                            Text(
+                                text = evDisplay,
+                                color = if (isAdjustingExposure || abs(displayedEv) >= 0.05f) colors.accent else colors.muted,
+                                fontSize = 13.sp,
+                                fontFamily = FontFamily.Monospace,
+                                fontWeight = FontWeight.Medium,
+                            )
+                            if (currentPhoto.flashStrength >= 0.01f) {
+                                Text(
+                                    text = "FLASH ${(currentPhoto.flashStrength * 100f).roundToInt()}%",
+                                    color = colors.accent,
+                                    fontSize = 12.sp,
+                                    fontFamily = FontFamily.Monospace,
+                                    fontWeight = FontWeight.Medium,
+                                )
+                            }
+                        }
+                        Spacer(Modifier.height(3.dp))
+                        val hdrBadge = if (currentPhoto.negativeIsHdr) " · 10-bit HDR Negative" else ""
+                        Text(
+                            text = "${currentPhoto.width}×${currentPhoto.height} (${"%.1f".format(mp)} MP)$hdrBadge",
+                            color = colors.muted,
+                            fontSize = 11.sp,
+                            fontFamily = FontFamily.Monospace,
+                        )
+                    }
+
+                    // Minimal bottom actions: Share | Delete (exposure is adjusted by holding directly on the photo)
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 24.dp, vertical = 12.dp)
+                            .graphicsLayer { alpha = actionsAlpha },
+                        horizontalArrangement = Arrangement.SpaceEvenly,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        ViewerActionButton(
+                            icon = Icons.Outlined.Share,
+                            label = "Share",
+                            onClick = sharePhoto,
+                        )
+                        ViewerActionButton(
+                            icon = Icons.Outlined.Delete,
+                            label = "Delete",
+                            danger = true,
+                            onClick = { confirmDelete = true },
+                        )
+                    }
+                }
+            } else {
+                // Landscape side rail occupying the original bottom area:
+                // rotated upright with wrapped description at top and compact Share (top) / Delete (bottom) tiles below.
+                val railWidth = 112.dp
+                BoxWithConstraints(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(railWidth)
+                        .clipToBounds(),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    val railHeight = maxWidth
+                    Column(
+                        modifier = Modifier
+                            .requiredSize(width = railWidth, height = railHeight)
+                            .graphicsLayer { rotationZ = landscapeRailAngle.value }
+                            .padding(horizontal = 10.dp, vertical = 16.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        // Compact wrapped description block
+                        Column(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                        ) {
+                            Text(
+                                text = currentPhoto.filmName,
+                                color = colors.onBackground,
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                textAlign = TextAlign.Center,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            Spacer(Modifier.height(4.dp))
+                            Text(
+                                text = evDisplay,
+                                color = if (isAdjustingExposure || abs(displayedEv) >= 0.05f) colors.accent else colors.muted,
+                                fontSize = 12.sp,
+                                fontFamily = FontFamily.Monospace,
+                                fontWeight = FontWeight.Medium,
+                                textAlign = TextAlign.Center,
+                            )
+                            if (currentPhoto.flashStrength >= 0.01f) {
+                                Spacer(Modifier.height(2.dp))
+                                Text(
+                                    text = "FLASH ${(currentPhoto.flashStrength * 100f).roundToInt()}%",
+                                    color = colors.accent,
+                                    fontSize = 11.sp,
+                                    fontFamily = FontFamily.Monospace,
+                                    fontWeight = FontWeight.Medium,
+                                    textAlign = TextAlign.Center,
+                                )
+                            }
+                            Spacer(Modifier.height(6.dp))
+                            Text(
+                                text = "${currentPhoto.width}×${currentPhoto.height}",
+                                color = colors.muted,
+                                fontSize = 10.sp,
+                                fontFamily = FontFamily.Monospace,
+                                textAlign = TextAlign.Center,
+                            )
+                            Text(
+                                text = "${"%.1f".format(mp)} MP",
+                                color = colors.muted,
+                                fontSize = 10.sp,
+                                fontFamily = FontFamily.Monospace,
+                                textAlign = TextAlign.Center,
+                            )
+                            if (currentPhoto.negativeIsHdr) {
+                                Text(
+                                    text = "10-bit HDR",
+                                    color = colors.muted,
+                                    fontSize = 10.sp,
+                                    fontFamily = FontFamily.Monospace,
+                                    textAlign = TextAlign.Center,
+                                )
+                            }
+                        }
+
+                        // Compact vertical tiles stacked up-and-down: Share on top, Delete below
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .graphicsLayer { alpha = actionsAlpha },
+                            verticalArrangement = Arrangement.spacedBy(10.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                        ) {
+                            CompactViewerActionTile(
+                                icon = Icons.Outlined.Share,
+                                label = "Share",
+                                onClick = sharePhoto,
+                            )
+                            CompactViewerActionTile(
+                                icon = Icons.Outlined.Delete,
+                                label = "Delete",
+                                danger = true,
+                                onClick = { confirmDelete = true },
+                            )
+                        }
+                    }
                 }
             }
-            Spacer(Modifier.height(3.dp))
-            val mp = (currentPhoto.width.toLong() * currentPhoto.height) / 1_000_000f
-            val hdrBadge = if (currentPhoto.negativeIsHdr) " · 10-bit HDR Negative" else ""
-            Text(
-                text = "${currentPhoto.width}×${currentPhoto.height} (${"%.1f".format(mp)} MP)$hdrBadge",
-                color = colors.muted,
-                fontSize = 11.sp,
-                fontFamily = FontFamily.Monospace,
-            )
-        }
-
-        // Minimal bottom actions: Share | Delete (exposure is adjusted by holding directly on the photo)
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 24.dp, vertical = 12.dp),
-            horizontalArrangement = Arrangement.SpaceEvenly,
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            ViewerActionButton(
-                icon = Icons.Outlined.Share,
-                label = "Share",
-                iconRotationDegrees = uiRotation,
-                onClick = {
-                    val uri = Uri.parse(currentPhoto.exportUri)
-                    val share = Intent(Intent.ACTION_SEND).apply {
-                        type = "image/jpeg"
-                        putExtra(Intent.EXTRA_STREAM, uri)
-                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                    }
-                    runCatching {
-                        context.startActivity(Intent.createChooser(share, "Share film photo"))
-                    }
-                },
-            )
-            ViewerActionButton(
-                icon = Icons.Outlined.Delete,
-                label = "Delete",
-                danger = true,
-                iconRotationDegrees = uiRotation,
-                onClick = { confirmDelete = true },
-            )
         }
     }
 
@@ -560,7 +721,6 @@ private fun ViewerActionButton(
     icon: ImageVector,
     label: String,
     danger: Boolean = false,
-    iconRotationDegrees: Float = 0f,
     onClick: () -> Unit,
 ) {
     val colors = PotatoTheme.colors
@@ -580,8 +740,44 @@ private fun ViewerActionButton(
             imageVector = icon,
             contentDescription = label,
             tint = tint,
-            modifier = Modifier.graphicsLayer { rotationZ = iconRotationDegrees },
         )
         Text(text = label, color = tint, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+    }
+}
+
+@Composable
+private fun CompactViewerActionTile(
+    icon: ImageVector,
+    label: String,
+    danger: Boolean = false,
+    onClick: () -> Unit,
+) {
+    val colors = PotatoTheme.colors
+    val shape = RoundedCornerShape(14.dp)
+    val tint = if (danger) colors.danger else colors.onBackground
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(shape)
+            .background(colors.surface)
+            .border(1.dp, colors.muted.copy(alpha = 0.25f), shape)
+            .clickable(onClick = onClick)
+            .padding(horizontal = 8.dp, vertical = 10.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = label,
+            tint = tint,
+            modifier = Modifier.size(20.dp),
+        )
+        Text(
+            text = label,
+            color = tint,
+            fontSize = 11.sp,
+            fontWeight = FontWeight.Medium,
+            maxLines = 1,
+        )
     }
 }

@@ -48,6 +48,7 @@ import app.potato.camera.ui.camera.CameraScreen
 import app.potato.camera.ui.gallery.GalleryScreen
 import app.potato.camera.ui.gallery.PhotoViewerScreen
 import app.potato.camera.ui.orientation.LocalUiRotation
+import app.potato.camera.ui.orientation.LocalUiTargetRotation
 import app.potato.camera.ui.theme.PotatoTheme
 import app.potato.camera.ui.theme.ThemeMode
 
@@ -106,7 +107,10 @@ class MainActivity : ComponentActivity() {
                     animationSpec = tween(durationMillis = 260, easing = FastOutSlowInEasing),
                     label = "uiRotation",
                 )
-                CompositionLocalProvider(LocalUiRotation provides animatedUiRotation) {
+                CompositionLocalProvider(
+                    LocalUiRotation provides animatedUiRotation,
+                    LocalUiTargetRotation provides vm.uiRotationDegrees,
+                ) {
                     val colors = PotatoTheme.colors
                     var hasPermission by remember {
                         mutableStateOf(
