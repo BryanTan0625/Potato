@@ -3,6 +3,7 @@ package app.potato.camera.ui.camera
 import android.Manifest
 import android.opengl.GLSurfaceView
 import android.view.HapticFeedbackConstants
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
@@ -101,6 +102,7 @@ import app.potato.camera.camera.mapViewfinderTapToSource
 import app.potato.camera.preview.FilmPreviewRenderer
 import app.potato.camera.ui.components.FILTER_SCRUB_STEP_DP
 import app.potato.camera.ui.components.FilmBoxArt
+import app.potato.camera.ui.components.FilmGridOverlay
 import app.potato.camera.ui.components.FilmPickerStrip
 import app.potato.camera.ui.components.RATIO_SCRUB_STEP_DP
 import app.potato.camera.ui.components.RULER_FULL_RANGE_DP
@@ -117,7 +119,7 @@ import kotlinx.coroutines.delay
 import uniffi.potato_core.FilmInfo
 import kotlin.math.abs
 
-private enum class ActiveControl { FILTER, EV, ZOOM, RATIO }
+private enum class ActiveControl { FILTER_GRID, FILTER_STRIP, EV, ZOOM, RATIO }
 
 private const val PILL_HOLD_ENGAGE_MS = 200L
 
@@ -135,9 +137,14 @@ fun CameraScreen(vm: CameraViewModel) {
     val settings by vm.settings.collectAsState()
 
     var activeControl by remember { mutableStateOf<ActiveControl?>(null) }
-    var lastNonNullControl by remember { mutableStateOf<ActiveControl?>(null) }
+    var lastBottomDrawerControl by remember { mutableStateOf<ActiveControl?>(null) }
     LaunchedEffect(activeControl) {
-        if (activeControl != null) lastNonNullControl = activeControl
+        if (activeControl != null && activeControl != ActiveControl.FILTER_GRID) {
+            lastBottomDrawerControl = activeControl
+        }
+    }
+    BackHandler(enabled = activeControl == ActiveControl.FILTER_GRID) {
+        activeControl = null
     }
     var showSettings by remember { mutableStateOf(false) }
     var showBlackout by remember { mutableStateOf(false) }
@@ -338,7 +345,7 @@ fun CameraScreen(vm: CameraViewModel) {
                     .pointerInput(profile) {
                         if (profile != null) {
                             detectTransformGestures { _, _, gestureZoom, _ ->
-                                if (abs(gestureZoom - 1f) > 0.004f) {
+                                if (currentActiveControl != ActiveControl.FILTER_GRID && abs(gestureZoom - 1f) > 0.004f) {
                                     val next = (currentZoom * gestureZoom).coerceIn(profile.zoomMin, profile.zoomMax)
                                     vm.updateZoom(next)
                                 }
@@ -433,6 +440,24 @@ fun CameraScreen(vm: CameraViewModel) {
                         Text(text = camState.message, color = colors.danger, fontSize = 14.sp)
                     }
                 }
+
+                // Half-transparent 3×3 filter grid over the live view (opened by tapping the Filter box)
+                androidx.compose.animation.AnimatedVisibility(
+                    visible = activeControl == ActiveControl.FILTER_GRID,
+                    enter = fadeIn(tween(150)),
+                    exit = fadeOut(tween(140)),
+                    modifier = Modifier.fillMaxSize(),
+                ) {
+                    FilmGridOverlay(
+                        films = vm.films,
+                        selectedFilmId = vm.selectedFilm?.id.orEmpty(),
+                        onSelect = { film ->
+                            vm.selectFilm(film)
+                            activeControl = null
+                        },
+                        onDismiss = { activeControl = null },
+                    )
+                }
             }
 
             vm.message?.let { msg ->
@@ -454,10 +479,10 @@ fun CameraScreen(vm: CameraViewModel) {
                 }
             }
 
-            // 3. Active adjustment wheel / canister strip — floats as an overlay at the bottom
+            // 3. Active adjustment wheel / strip — floats as an overlay at the bottom
             //    of the viewfinder area so the live view never shifts or resizes when opened.
             androidx.compose.animation.AnimatedVisibility(
-                visible = activeControl != null,
+                visible = activeControl != null && activeControl != ActiveControl.FILTER_GRID,
                 enter = fadeIn(tween(140)),
                 exit = fadeOut(tween(140)),
                 modifier = Modifier
@@ -475,8 +500,10 @@ fun CameraScreen(vm: CameraViewModel) {
                         .padding(vertical = 8.dp),
                     contentAlignment = Alignment.Center,
                 ) {
-                    when (activeControl ?: lastNonNullControl) {
-                        ActiveControl.FILTER -> {
+                    val drawerControl = activeControl?.takeIf { it != ActiveControl.FILTER_GRID }
+                        ?: lastBottomDrawerControl
+                    when (drawerControl) {
+                        ActiveControl.FILTER_STRIP -> {
                             FilmPickerStrip(
                                 films = vm.films,
                                 selectedFilmId = vm.selectedFilm?.id.orEmpty(),
@@ -520,7 +547,7 @@ fun CameraScreen(vm: CameraViewModel) {
                                 onSelect = { vm.selectAspectRatio(it) },
                             )
                         }
-                        null -> {}
+                        ActiveControl.FILTER_GRID, null -> {}
                     }
                 }
             }
@@ -658,10 +685,10 @@ fun CameraScreen(vm: CameraViewModel) {
             FilterBoxButton(
                 filmId = activeFilm?.id ?: "portrait400",
                 films = vm.films,
-                selected = activeControl == ActiveControl.FILTER,
+                selected = activeControl == ActiveControl.FILTER_GRID || activeControl == ActiveControl.FILTER_STRIP,
                 uiRotationDegrees = uiRotation,
                 modifier = Modifier.align(Alignment.CenterEnd),
-                onScrubStart = { activeControl = ActiveControl.FILTER },
+                onScrubStart = { activeControl = ActiveControl.FILTER_STRIP },
                 onScrubPreview = { vm.previewFilm(it) },
                 onScrubEnd = {
                     vm.commitSelectedFilm()
@@ -669,7 +696,7 @@ fun CameraScreen(vm: CameraViewModel) {
                 },
                 onClick = {
                     view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
-                    activeControl = if (activeControl == ActiveControl.FILTER) null else ActiveControl.FILTER
+                    activeControl = if (activeControl == ActiveControl.FILTER_GRID) null else ActiveControl.FILTER_GRID
                 },
             )
         }

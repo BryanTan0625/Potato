@@ -133,4 +133,20 @@ class RulerScaleTest {
         assertEquals(0, wrappedFilmIndex(5f, 0))
         assertEquals(0, wrappedFilmIndex(-3f, 1))
     }
+
+    @Test
+    fun `initialGridScrollIndex keeps selected film visible in 3x3 viewport`() {
+        // Items 0..8 sit in rows 0..2 -> stay at top of grid (index 0)
+        for (i in 0..8) {
+            assertEquals(0, initialGridScrollIndex(i))
+        }
+        // Items 9..11 sit in row 3 -> scroll down 1 row (index 3) so rows 1..3 are visible
+        for (i in 9..11) {
+            assertEquals(3, initialGridScrollIndex(i))
+        }
+        // Row 4 (items 12..14) -> scroll to row 2 (index 6)
+        assertEquals(6, initialGridScrollIndex(12))
+        // Missing selection falls back cleanly to 0
+        assertEquals(0, initialGridScrollIndex(-1))
+    }
 }
