@@ -9,12 +9,11 @@ import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
-import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.requiredSize
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.GenericShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -52,8 +51,9 @@ import kotlin.math.sin
  * Unified frosted-glass bottom-right quarter-disc exposure roulette overlaid while the user
  * presses and drags to adjust EV (`-2.0 .. +2.0` in 1/3-stop clicks).
  *
- * Uses a real GPU-blurred copy of the active photo clipped cleanly to the quarter-disc on
- * Android 12+ (with a smooth smoked-glass shader fallback on API 29–30), fine radial ticks
+ * Strictly anchored and clipped to the rendered photo's exact display bounds (never spilling
+ * into the surrounding letterbox background). Uses a real GPU-blurred copy of the active photo
+ * on Android 12+ (with a smooth smoked-glass shader fallback on API 29–30), fine radial ticks
  * along the specular glass rim, a glowing fixed `225°` amber index marker, and the EV readout
  * nested calmly inside the corner hub.
  */
@@ -114,327 +114,360 @@ fun ExposureRouletteOverlay(
     }
 
     val supportsRealBlur = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
-    val liveBackdrop = backdropBitmap?.takeIf { supportsRealBlur && !it.isRecycled }
+    val validBitmap = backdropBitmap?.takeIf { !it.isRecycled && it.width > 0 && it.height > 0 }
+    val liveBackdrop = validBitmap?.takeIf { supportsRealBlur }
     val hasLiveBackdrop = liveBackdrop != null
 
     BoxWithConstraints(
         modifier = modifier
             .fillMaxSize()
             .clipToBounds(),
+        contentAlignment = Alignment.Center,
     ) {
         val widthPx = constraints.maxWidth.toFloat()
         val heightPx = constraints.maxHeight.toFloat()
-        val minDim = minOf(widthPx, heightPx)
-        if (minDim <= 0f) return@BoxWithConstraints
+        if (widthPx <= 0f || heightPx <= 0f) return@BoxWithConstraints
+
+        // Match PhotoViewerScreen's exact ContentScale.Fit + uiRotation photo footprint
+        val padHPx = with(density) { backdropHorizontalPadding.toPx() }
+        val vpW = (widthPx - padHPx * 2f).coerceAtLeast(1f)
+        val vpH = heightPx.coerceAtLeast(1f)
+        val rotT = (abs(uiRotationDegrees) / 90f).coerceIn(0f, 1f)
+        val targetWPx = vpW + (vpH - vpW) * rotT
+        val targetHPx = vpH + (vpW - vpH) * rotT
+
+        val drawnWPx: Float
+        val drawnHPx: Float
+        if (validBitmap != null) {
+            val bmpW = validBitmap.width.toFloat()
+            val bmpH = validBitmap.height.toFloat()
+            val fitScale = minOf(targetWPx / bmpW, targetHPx / bmpH)
+            drawnWPx = bmpW * fitScale
+            drawnHPx = bmpH * fitScale
+        } else {
+            drawnWPx = targetWPx
+            drawnHPx = targetHPx
+        }
+
+        val photoWPx = (drawnWPx + (drawnHPx - drawnWPx) * rotT).coerceIn(1f, vpW)
+        val photoHPx = (drawnHPx + (drawnWPx - drawnHPx) * rotT).coerceIn(1f, vpH)
+        val minPhotoDim = minOf(photoWPx, photoHPx)
+        if (minPhotoDim <= 0f) return@BoxWithConstraints
 
         val scale = 0.90f + 0.10f * progress
         val discR = with(density) {
-            (minDim * 0.56f).coerceIn(176.dp.toPx(), 248.dp.toPx()) * scale
+            val maxAllowed = minOf(232.dp.toPx(), minPhotoDim * 0.82f)
+            val minAllowed = minOf(152.dp.toPx(), maxAllowed)
+            (minPhotoDim * 0.56f).coerceIn(minAllowed, maxAllowed) * scale
         }
 
-        // Layer 1: GPU-blurred real-time photo backdrop clipped strictly to the bottom-right quarter-disc
-        if (liveBackdrop != null) {
-            val discShape = remember(discR) {
-                GenericShape { size, _ ->
-                    addOval(
-                        Rect(
-                            left = size.width - discR,
-                            top = size.height - discR,
-                            right = size.width + discR,
-                            bottom = size.height + discR,
-                        )
-                    )
-                }
-            }
-            val blurPx = with(density) { 22.dp.toPx() }
+        val photoWDp = with(density) { photoWPx.toDp() }
+        val photoHDp = with(density) { photoHPx.toDp() }
+        val drawnWDp = with(density) { drawnWPx.toDp() }
+        val drawnHDp = with(density) { drawnHPx.toDp() }
 
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .graphicsLayer {
-                        alpha = progress
-                        shape = discShape
-                        clip = true
-                    },
-            ) {
+        // Bounded strictly to the photo's exact on-screen rectangle so the disc never bleeds into margins
+        Box(
+            modifier = Modifier
+                .size(width = photoWDp, height = photoHDp)
+                .clipToBounds(),
+            contentAlignment = Alignment.Center,
+        ) {
+            // Layer 1: GPU-blurred real-time photo backdrop clipped strictly to the bottom-right quarter-disc
+            if (liveBackdrop != null) {
+                val discShape = remember(discR) {
+                    GenericShape { size, _ ->
+                        addOval(
+                            Rect(
+                                left = size.width - discR,
+                                top = size.height - discR,
+                                right = size.width + discR,
+                                bottom = size.height + discR,
+                            )
+                        )
+                    }
+                }
+                val blurPx = with(density) { 22.dp.toPx() }
+
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
-                        .background(colors.background)
                         .graphicsLayer {
-                            renderEffect = BlurEffect(blurPx, blurPx, TileMode.Clamp)
+                            alpha = progress
+                            shape = discShape
+                            clip = true
                         },
+                    contentAlignment = Alignment.Center,
                 ) {
-                    BoxWithConstraints(
+                    Box(
                         modifier = Modifier
                             .fillMaxSize()
-                            .padding(horizontal = backdropHorizontalPadding)
-                            .clipToBounds(),
+                            .graphicsLayer {
+                                renderEffect = BlurEffect(blurPx, blurPx, TileMode.Clamp)
+                            },
                         contentAlignment = Alignment.Center,
                     ) {
-                        val rotT = (abs(uiRotationDegrees) / 90f).coerceIn(0f, 1f)
-                        val targetW = maxWidth + (maxHeight - maxWidth) * rotT
-                        val targetH = maxHeight + (maxWidth - maxHeight) * rotT
                         if (backdropTick >= 0) {
                             Image(
                                 bitmap = liveBackdrop.asImageBitmap(),
                                 contentDescription = null,
                                 contentScale = ContentScale.Fit,
                                 modifier = Modifier
-                                    .requiredSize(width = targetW, height = targetH)
+                                    .requiredSize(width = drawnWDp, height = drawnHDp)
                                     .graphicsLayer { rotationZ = uiRotationDegrees },
                             )
                         }
                     }
                 }
             }
-        }
 
-        // Layer 2: Ambient shadow, frosted glass tint, specular rim, radial ticks, amber index & hub readout
-        Canvas(modifier = Modifier.fillMaxSize()) {
-            val pivot = Offset(size.width, size.height)
+            // Layer 2: Ambient shadow, frosted glass tint, specular rim, radial ticks, amber index & hub readout
+            Canvas(modifier = Modifier.fillMaxSize()) {
+                val pivot = Offset(size.width, size.height)
+                val dialScale = (discR / 215.dp.toPx()).coerceIn(0.68f, 1.06f)
 
-            // 1. Soft exterior ambient shadow just outside the glass rim (zero darkening inside)
-            val shadowSpread = 22.dp.toPx()
-            val shadowOuterR = discR + shadowSpread
-            val rimStop = (discR / shadowOuterR).coerceIn(0.01f, 0.99f)
-            val shadowMaxAlpha = (if (isDark) 0.28f else 0.16f) * progress
-            drawCircle(
-                brush = Brush.radialGradient(
-                    colorStops = arrayOf(
-                        0f to Color.Transparent,
-                        (rimStop - 0.002f).coerceAtLeast(0f) to Color.Transparent,
-                        rimStop to Color.Black.copy(alpha = shadowMaxAlpha),
-                        (rimStop + (1f - rimStop) * 0.45f) to Color.Black.copy(alpha = shadowMaxAlpha * 0.36f),
-                        1f to Color.Transparent,
+                // 1. Soft exterior ambient shadow just outside the glass rim (clipped strictly within photo bounds)
+                val shadowSpread = 20.dp.toPx() * dialScale
+                val shadowOuterR = discR + shadowSpread
+                val rimStop = (discR / shadowOuterR).coerceIn(0.01f, 0.99f)
+                val shadowMaxAlpha = (if (isDark) 0.28f else 0.16f) * progress
+                drawCircle(
+                    brush = Brush.radialGradient(
+                        colorStops = arrayOf(
+                            0f to Color.Transparent,
+                            (rimStop - 0.002f).coerceAtLeast(0f) to Color.Transparent,
+                            rimStop to Color.Black.copy(alpha = shadowMaxAlpha),
+                            (rimStop + (1f - rimStop) * 0.45f) to Color.Black.copy(alpha = shadowMaxAlpha * 0.36f),
+                            1f to Color.Transparent,
+                        ),
+                        center = pivot,
+                        radius = shadowOuterR,
                     ),
-                    center = pivot,
                     radius = shadowOuterR,
-                ),
-                radius = shadowOuterR,
-                center = pivot,
-            )
+                    center = pivot,
+                )
 
-            // 2. Unified smoked frosted-glass tint inside the quarter-disc
-            val glassTintBrush = if (isDark) {
-                if (hasLiveBackdrop) {
-                    Brush.radialGradient(
-                        colorStops = arrayOf(
-                            0.00f to Color(0xFF12100E).copy(alpha = 0.72f * progress),
-                            0.58f to Color(0xFF171513).copy(alpha = 0.56f * progress),
-                            0.88f to Color(0xFF201D19).copy(alpha = 0.44f * progress),
-                            1.00f to Color(0xFF2B2722).copy(alpha = 0.50f * progress),
-                        ),
-                        center = pivot,
-                        radius = discR,
-                    )
+                // 2. Unified smoked frosted-glass tint inside the quarter-disc
+                val glassTintBrush = if (isDark) {
+                    if (hasLiveBackdrop) {
+                        Brush.radialGradient(
+                            colorStops = arrayOf(
+                                0.00f to Color(0xFF12100E).copy(alpha = 0.72f * progress),
+                                0.58f to Color(0xFF171513).copy(alpha = 0.56f * progress),
+                                0.88f to Color(0xFF201D19).copy(alpha = 0.44f * progress),
+                                1.00f to Color(0xFF2B2722).copy(alpha = 0.50f * progress),
+                            ),
+                            center = pivot,
+                            radius = discR,
+                        )
+                    } else {
+                        Brush.radialGradient(
+                            colorStops = arrayOf(
+                                0.00f to Color(0xFF12100E).copy(alpha = 0.88f * progress),
+                                0.62f to Color(0xFF181614).copy(alpha = 0.80f * progress),
+                                1.00f to Color(0xFF25221E).copy(alpha = 0.72f * progress),
+                            ),
+                            center = pivot,
+                            radius = discR,
+                        )
+                    }
                 } else {
-                    Brush.radialGradient(
-                        colorStops = arrayOf(
-                            0.00f to Color(0xFF12100E).copy(alpha = 0.88f * progress),
-                            0.62f to Color(0xFF181614).copy(alpha = 0.80f * progress),
-                            1.00f to Color(0xFF25221E).copy(alpha = 0.72f * progress),
-                        ),
-                        center = pivot,
-                        radius = discR,
-                    )
+                    if (hasLiveBackdrop) {
+                        Brush.radialGradient(
+                            colorStops = arrayOf(
+                                0.00f to Color(0xFFFAF8F5).copy(alpha = 0.76f * progress),
+                                0.60f to Color(0xFFF6F3EE).copy(alpha = 0.62f * progress),
+                                0.90f to Color(0xFFF2EEE8).copy(alpha = 0.50f * progress),
+                                1.00f to Color(0xFFFFFFFF).copy(alpha = 0.60f * progress),
+                            ),
+                            center = pivot,
+                            radius = discR,
+                        )
+                    } else {
+                        Brush.radialGradient(
+                            colorStops = arrayOf(
+                                0.00f to Color(0xFFFAF8F5).copy(alpha = 0.90f * progress),
+                                0.65f to Color(0xFFF4F1EC).copy(alpha = 0.82f * progress),
+                                1.00f to Color(0xFFECE8E1).copy(alpha = 0.76f * progress),
+                            ),
+                            center = pivot,
+                            radius = discR,
+                        )
+                    }
                 }
-            } else {
-                if (hasLiveBackdrop) {
-                    Brush.radialGradient(
-                        colorStops = arrayOf(
-                            0.00f to Color(0xFFFAF8F5).copy(alpha = 0.76f * progress),
-                            0.60f to Color(0xFFF6F3EE).copy(alpha = 0.62f * progress),
-                            0.90f to Color(0xFFF2EEE8).copy(alpha = 0.50f * progress),
-                            1.00f to Color(0xFFFFFFFF).copy(alpha = 0.60f * progress),
-                        ),
-                        center = pivot,
-                        radius = discR,
-                    )
-                } else {
-                    Brush.radialGradient(
-                        colorStops = arrayOf(
-                            0.00f to Color(0xFFFAF8F5).copy(alpha = 0.90f * progress),
-                            0.65f to Color(0xFFF4F1EC).copy(alpha = 0.82f * progress),
-                            1.00f to Color(0xFFECE8E1).copy(alpha = 0.76f * progress),
-                        ),
-                        center = pivot,
-                        radius = discR,
-                    )
-                }
-            }
-            drawCircle(
-                brush = glassTintBrush,
-                radius = discR,
-                center = pivot,
-            )
+                drawCircle(
+                    brush = glassTintBrush,
+                    radius = discR,
+                    center = pivot,
+                )
 
-            // Subtle inner-rim specular glass sheen fading inward over ~18 dp
-            val sheenInnerStop = ((discR - 18.dp.toPx()) / discR).coerceIn(0.6f, 0.96f)
-            drawCircle(
-                brush = Brush.radialGradient(
+                // Subtle inner-rim specular glass sheen fading inward over ~18 dp
+                val sheenInnerStop = ((discR - 18.dp.toPx() * dialScale) / discR).coerceIn(0.6f, 0.96f)
+                drawCircle(
+                    brush = Brush.radialGradient(
+                        colorStops = arrayOf(
+                            0f to Color.Transparent,
+                            sheenInnerStop to Color.Transparent,
+                            1f to rimColor.copy(alpha = (if (isDark) 0.08f else 0.24f) * progress),
+                        ),
+                        center = pivot,
+                        radius = discR,
+                    ),
+                    radius = discR,
+                    center = pivot,
+                )
+
+                // 3. Whisper-thin 1 dp luminous glass specular rim peaking at 225° (0.625 sweep fraction)
+                val rimStroke = 1.1.dp.toPx()
+                val rimPeakAlpha = if (isDark) 0.42f else 0.72f
+                val rimEdgeAlpha = if (isDark) 0.12f else 0.24f
+                val rimBrush = Brush.sweepGradient(
                     colorStops = arrayOf(
-                        0f to Color.Transparent,
-                        sheenInnerStop to Color.Transparent,
-                        1f to rimColor.copy(alpha = (if (isDark) 0.08f else 0.24f) * progress),
+                        0.48f to rimColor.copy(alpha = rimEdgeAlpha * progress),
+                        0.55f to rimColor.copy(alpha = (rimPeakAlpha * 0.62f) * progress),
+                        0.625f to rimColor.copy(alpha = rimPeakAlpha * progress),
+                        0.70f to rimColor.copy(alpha = (rimPeakAlpha * 0.62f) * progress),
+                        0.77f to rimColor.copy(alpha = rimEdgeAlpha * progress),
                     ),
                     center = pivot,
-                    radius = discR,
-                ),
-                radius = discR,
-                center = pivot,
-            )
+                )
+                drawArc(
+                    brush = rimBrush,
+                    startAngle = 178f,
+                    sweepAngle = 94f,
+                    useCenter = false,
+                    topLeft = Offset(pivot.x - discR, pivot.y - discR),
+                    size = Size(discR * 2f, discR * 2f),
+                    style = Stroke(width = rimStroke),
+                )
 
-            // 3. Whisper-thin 1 dp luminous glass specular rim peaking at 225° (0.625 sweep fraction)
-            val rimStroke = 1.1.dp.toPx()
-            val rimPeakAlpha = if (isDark) 0.42f else 0.72f
-            val rimEdgeAlpha = if (isDark) 0.12f else 0.24f
-            val rimBrush = Brush.sweepGradient(
-                colorStops = arrayOf(
-                    0.48f to rimColor.copy(alpha = rimEdgeAlpha * progress),
-                    0.55f to rimColor.copy(alpha = (rimPeakAlpha * 0.62f) * progress),
-                    0.625f to rimColor.copy(alpha = rimPeakAlpha * progress),
-                    0.70f to rimColor.copy(alpha = (rimPeakAlpha * 0.62f) * progress),
-                    0.77f to rimColor.copy(alpha = rimEdgeAlpha * progress),
-                ),
-                center = pivot,
-            )
-            drawArc(
-                brush = rimBrush,
-                startAngle = 178f,
-                sweepAngle = 94f,
-                useCenter = false,
-                topLeft = Offset(pivot.x - discR, pivot.y - discR),
-                size = Size(discR * 2f, discR * 2f),
-                style = Stroke(width = rimStroke),
-            )
+                // 4. Precision radial ticks (-2.0 .. +2.0 EV) with subtle 1/9-EV vernier hairlines
+                val needleAngleDeg = 225f
+                val degPerEv = 36f // 12° per 1/3-stop detent, 4° per fine vernier hairline
+                val outerTickEnd = discR - 7.dp.toPx() * dialScale
+                val labelRadius = outerTickEnd - 25.dp.toPx() * dialScale
+                tickLabelPaint.textSize = 10.5.sp.toPx() * dialScale.coerceAtLeast(0.82f)
 
-            // 4. Precision radial ticks (-2.0 .. +2.0 EV) with subtle 1/9-EV vernier hairlines
-            val needleAngleDeg = 225f
-            val degPerEv = 36f // 12° per 1/3-stop detent, 4° per fine vernier hairline
-            val outerTickEnd = discR - 7.dp.toPx()
-            val labelRadius = outerTickEnd - 25.dp.toPx()
+                for (fineIdx in -18..18) {
+                    val tickEv = fineIdx / 9f
+                    val angleDeg = needleAngleDeg + (animatedEv - tickEv) * degPerEv
+                    if (angleDeg < 181f || angleDeg > 269f) continue
 
-            for (fineIdx in -18..18) {
-                val tickEv = fineIdx / 9f
-                val angleDeg = needleAngleDeg + (animatedEv - tickEv) * degPerEv
-                if (angleDeg < 181f || angleDeg > 269f) continue
+                    val distFromCenter = abs(angleDeg - needleAngleDeg) / 44f
+                    val edgeAlpha = (1f - distFromCenter * distFromCenter * 0.86f).coerceIn(0.08f, 1f) * progress
 
-                val distFromCenter = abs(angleDeg - needleAngleDeg) / 44f
-                val edgeAlpha = (1f - distFromCenter * distFromCenter * 0.86f).coerceIn(0.08f, 1f) * progress
+                    val isZero = fineIdx == 0
+                    val isWholeStop = fineIdx % 9 == 0
+                    val isThirdStop = fineIdx % 3 == 0
 
-                val isZero = fineIdx == 0
-                val isWholeStop = fineIdx % 9 == 0
-                val isThirdStop = fineIdx % 3 == 0
+                    // Gently yield directly underneath the glowing amber index needle
+                    val underNeedleFade = if (abs(angleDeg - needleAngleDeg) < 2.2f) 0.25f else 1f
 
-                // Gently yield directly underneath the glowing amber index needle
-                val underNeedleFade = if (abs(angleDeg - needleAngleDeg) < 2.2f) 0.25f else 1f
+                    val tickLen = when {
+                        isZero -> 18.dp.toPx()
+                        isWholeStop -> 15.dp.toPx()
+                        isThirdStop -> 10.dp.toPx()
+                        else -> 6.dp.toPx()
+                    } * dialScale
+                    val tickAlpha = when {
+                        isZero -> 0.94f
+                        isWholeStop -> 0.84f
+                        isThirdStop -> 0.56f
+                        else -> 0.24f
+                    } * edgeAlpha * underNeedleFade
+                    val strokeW = when {
+                        isZero -> 1.9.dp.toPx()
+                        isWholeStop -> 1.5.dp.toPx()
+                        isThirdStop -> 1.1.dp.toPx()
+                        else -> 0.85.dp.toPx()
+                    }
 
-                val tickLen = when {
-                    isZero -> 18.dp.toPx()
-                    isWholeStop -> 15.dp.toPx()
-                    isThirdStop -> 10.dp.toPx()
-                    else -> 6.dp.toPx()
+                    val tickStartR = outerTickEnd - tickLen
+                    val rad = angleDeg * (PI / 180.0)
+                    val cosA = cos(rad).toFloat()
+                    val sinA = sin(rad).toFloat()
+
+                    drawLine(
+                        color = onDiscColor.copy(alpha = tickAlpha),
+                        start = Offset(pivot.x + cosA * tickStartR, pivot.y + sinA * tickStartR),
+                        end = Offset(pivot.x + cosA * outerTickEnd, pivot.y + sinA * outerTickEnd),
+                        strokeWidth = strokeW,
+                        cap = StrokeCap.Round,
+                    )
+
+                    if (isWholeStop) {
+                        val whole = fineIdx / 9
+                        val label = when {
+                            whole == 0 -> "0"
+                            whole > 0 -> "+$whole"
+                            else -> "$whole"
+                        }
+                        val lx = pivot.x + cosA * labelRadius
+                        val ly = pivot.y + sinA * labelRadius
+                        tickLabelPaint.color = onDiscColor.copy(
+                            alpha = (if (isZero) 0.92f else 0.72f) * edgeAlpha,
+                        ).toArgb()
+                        val fm = tickLabelPaint.fontMetrics
+                        val baseline = ly - (fm.ascent + fm.descent) * 0.5f
+                        val nativeCanvas = drawContext.canvas.nativeCanvas
+                        nativeCanvas.save()
+                        nativeCanvas.rotate(uiRotationDegrees, lx, ly)
+                        nativeCanvas.drawText(label, lx, baseline, tickLabelPaint)
+                        nativeCanvas.restore()
+                    }
                 }
-                val tickAlpha = when {
-                    isZero -> 0.94f
-                    isWholeStop -> 0.84f
-                    isThirdStop -> 0.56f
-                    else -> 0.24f
-                } * edgeAlpha * underNeedleFade
-                val strokeW = when {
-                    isZero -> 1.9.dp.toPx()
-                    isWholeStop -> 1.5.dp.toPx()
-                    isThirdStop -> 1.1.dp.toPx()
-                    else -> 0.85.dp.toPx()
-                }
 
-                val tickStartR = outerTickEnd - tickLen
-                val rad = angleDeg * (PI / 180.0)
-                val cosA = cos(rad).toFloat()
-                val sinA = sin(rad).toFloat()
+                // 5. Glowing fixed amber index marker ticking inward from the outer rim at 225°
+                val needleRad = needleAngleDeg * (PI / 180.0)
+                val nCos = cos(needleRad).toFloat()
+                val nSin = sin(needleRad).toFloat()
+                val needleOuter = discR - 2.dp.toPx()
+                val needleInner = discR - 23.dp.toPx() * dialScale
+                val needleStart = Offset(pivot.x + nCos * needleInner, pivot.y + nSin * needleInner)
+                val needleEnd = Offset(pivot.x + nCos * needleOuter, pivot.y + nSin * needleOuter)
 
+                // Soft luminous amber glow halo
                 drawLine(
-                    color = onDiscColor.copy(alpha = tickAlpha),
-                    start = Offset(pivot.x + cosA * tickStartR, pivot.y + sinA * tickStartR),
-                    end = Offset(pivot.x + cosA * outerTickEnd, pivot.y + sinA * outerTickEnd),
-                    strokeWidth = strokeW,
+                    color = accentColor.copy(alpha = (if (isDark) 0.28f else 0.20f) * progress),
+                    start = needleStart,
+                    end = needleEnd,
+                    strokeWidth = 7.5.dp.toPx(),
+                    cap = StrokeCap.Round,
+                )
+                // Crisp amber indicator bar
+                drawLine(
+                    color = accentColor.copy(alpha = progress),
+                    start = needleStart,
+                    end = needleEnd,
+                    strokeWidth = 3.0.dp.toPx(),
                     cap = StrokeCap.Round,
                 )
 
-                if (isWholeStop) {
-                    val whole = fineIdx / 9
-                    val label = when {
-                        whole == 0 -> "0"
-                        whole > 0 -> "+$whole"
-                        else -> "$whole"
-                    }
-                    val lx = pivot.x + cosA * labelRadius
-                    val ly = pivot.y + sinA * labelRadius
-                    tickLabelPaint.color = onDiscColor.copy(
-                        alpha = (if (isZero) 0.92f else 0.72f) * edgeAlpha,
-                    ).toArgb()
-                    val fm = tickLabelPaint.fontMetrics
-                    val baseline = ly - (fm.ascent + fm.descent) * 0.5f
-                    val nativeCanvas = drawContext.canvas.nativeCanvas
-                    nativeCanvas.save()
-                    nativeCanvas.rotate(uiRotationDegrees, lx, ly)
-                    nativeCanvas.drawText(label, lx, baseline, tickLabelPaint)
-                    nativeCanvas.restore()
-                }
+                // 6. Calm inner-corner hub EV readout (proportionally scaled to discR)
+                readoutValuePaint.textSize = 27.sp.toPx() * dialScale
+                readoutUnitPaint.textSize = 11.sp.toPx() * dialScale
+
+                val hubDist = discR * 0.46f
+                val hubCenter = Offset(pivot.x + nCos * hubDist, pivot.y + nSin * hubDist)
+                val evValueText = if (abs(ev) < 0.04f) "0.0" else "%+.1f".format(Locale.US, ev)
+
+                readoutValuePaint.color = accentColor.copy(alpha = progress).toArgb()
+                readoutUnitPaint.color = onDiscColor.copy(alpha = 0.68f * progress).toArgb()
+
+                val valFm = readoutValuePaint.fontMetrics
+                val unitFm = readoutUnitPaint.fontMetrics
+                val valueCenterY = hubCenter.y - 6.dp.toPx() * dialScale
+                val unitCenterY = hubCenter.y + 15.dp.toPx() * dialScale
+                val valueBaseline = valueCenterY - (valFm.ascent + valFm.descent) * 0.5f
+                val unitBaseline = unitCenterY - (unitFm.ascent + unitFm.descent) * 0.5f
+
+                val nativeCanvas = drawContext.canvas.nativeCanvas
+                nativeCanvas.save()
+                nativeCanvas.rotate(uiRotationDegrees, hubCenter.x, hubCenter.y)
+                nativeCanvas.drawText(evValueText, hubCenter.x, valueBaseline, readoutValuePaint)
+                nativeCanvas.drawText("EV", hubCenter.x, unitBaseline, readoutUnitPaint)
+                nativeCanvas.restore()
             }
-
-            // 5. Glowing fixed amber index marker ticking inward from the outer rim at 225°
-            val needleRad = needleAngleDeg * (PI / 180.0)
-            val nCos = cos(needleRad).toFloat()
-            val nSin = sin(needleRad).toFloat()
-            val needleOuter = discR - 2.dp.toPx()
-            val needleInner = discR - 23.dp.toPx()
-            val needleStart = Offset(pivot.x + nCos * needleInner, pivot.y + nSin * needleInner)
-            val needleEnd = Offset(pivot.x + nCos * needleOuter, pivot.y + nSin * needleOuter)
-
-            // Soft luminous amber glow halo
-            drawLine(
-                color = accentColor.copy(alpha = (if (isDark) 0.28f else 0.20f) * progress),
-                start = needleStart,
-                end = needleEnd,
-                strokeWidth = 7.5.dp.toPx(),
-                cap = StrokeCap.Round,
-            )
-            // Crisp amber indicator bar
-            drawLine(
-                color = accentColor.copy(alpha = progress),
-                start = needleStart,
-                end = needleEnd,
-                strokeWidth = 3.0.dp.toPx(),
-                cap = StrokeCap.Round,
-            )
-
-            // 6. Calm inner-corner hub EV readout (replaces the detached floating pill)
-            val readoutScale = (discR / 215.dp.toPx()).coerceIn(0.80f, 1.06f)
-            readoutValuePaint.textSize = 27.sp.toPx() * readoutScale
-            readoutUnitPaint.textSize = 11.sp.toPx() * readoutScale
-
-            val hubDist = discR * 0.47f
-            val hubCenter = Offset(pivot.x + nCos * hubDist, pivot.y + nSin * hubDist)
-            val evValueText = if (abs(ev) < 0.04f) "0.0" else "%+.1f".format(Locale.US, ev)
-
-            readoutValuePaint.color = accentColor.copy(alpha = progress).toArgb()
-            readoutUnitPaint.color = onDiscColor.copy(alpha = 0.68f * progress).toArgb()
-
-            val valFm = readoutValuePaint.fontMetrics
-            val unitFm = readoutUnitPaint.fontMetrics
-            val valueCenterY = hubCenter.y - 6.dp.toPx() * readoutScale
-            val unitCenterY = hubCenter.y + 15.dp.toPx() * readoutScale
-            val valueBaseline = valueCenterY - (valFm.ascent + valFm.descent) * 0.5f
-            val unitBaseline = unitCenterY - (unitFm.ascent + unitFm.descent) * 0.5f
-
-            val nativeCanvas = drawContext.canvas.nativeCanvas
-            nativeCanvas.save()
-            nativeCanvas.rotate(uiRotationDegrees, hubCenter.x, hubCenter.y)
-            nativeCanvas.drawText(evValueText, hubCenter.x, valueBaseline, readoutValuePaint)
-            nativeCanvas.drawText("EV", hubCenter.x, unitBaseline, readoutUnitPaint)
-            nativeCanvas.restore()
         }
     }
 }
