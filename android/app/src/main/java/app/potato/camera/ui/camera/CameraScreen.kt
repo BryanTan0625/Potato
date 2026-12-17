@@ -7,6 +7,7 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
@@ -31,10 +32,10 @@ import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.PressInteraction
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -71,10 +72,12 @@ import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.changedToUpIgnoreConsumed
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.onClick
@@ -91,14 +94,20 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import app.potato.camera.CameraViewModel
 import app.potato.camera.camera.CameraController
 import app.potato.camera.camera.FlashMode
+import app.potato.camera.camera.PhotoRatio
 import app.potato.camera.camera.aspect
+import app.potato.camera.camera.fitAspectRect
+import app.potato.camera.camera.mapViewfinderTapToSource
 import app.potato.camera.preview.FilmPreviewRenderer
 import app.potato.camera.ui.components.FILTER_SCRUB_STEP_DP
 import app.potato.camera.ui.components.FilmBoxArt
 import app.potato.camera.ui.components.FilmPickerStrip
+import app.potato.camera.ui.components.RATIO_SCRUB_STEP_DP
 import app.potato.camera.ui.components.RULER_FULL_RANGE_DP
+import app.potato.camera.ui.components.RatioPickerStrip
 import app.potato.camera.ui.components.RulerScale
 import app.potato.camera.ui.components.RulerWheel
+import app.potato.camera.ui.components.clampedRatioIndex
 import app.potato.camera.ui.components.wrappedFilmIndex
 import app.potato.camera.ui.orientation.LocalUiRotation
 import app.potato.camera.ui.orientation.rotateInPlaceWithBounds
@@ -108,7 +117,7 @@ import kotlinx.coroutines.delay
 import uniffi.potato_core.FilmInfo
 import kotlin.math.abs
 
-private enum class ActiveControl { FILTER, EV, ZOOM }
+private enum class ActiveControl { FILTER, EV, ZOOM, RATIO }
 
 private const val PILL_HOLD_ENGAGE_MS = 200L
 
@@ -211,13 +220,33 @@ fun CameraScreen(vm: CameraViewModel) {
         }
     }
 
-    val previewAspect = when (camState) {
+    val sourceAspect = when (camState) {
         is CameraController.State.Ready -> 1f / camState.previewSize.aspect()
         else -> 3f / 4f
+    }
+    val animatedAspect by animateFloatAsState(
+        targetValue = vm.aspectRatio.portraitAspect,
+        animationSpec = tween(durationMillis = 220, easing = FastOutSlowInEasing),
+        label = "viewfinderAspect",
+    )
+    val density = LocalDensity.current
+    val cornerRadiusPx = with(density) { 6.dp.toPx() }
+    val bgArgb = colors.background.toArgb()
+
+    LaunchedEffect(rendererRef, animatedAspect) {
+        rendererRef?.setTargetAspect(animatedAspect)
+    }
+    LaunchedEffect(rendererRef, sourceAspect) {
+        rendererRef?.setSourceAspect(sourceAspect)
+    }
+    LaunchedEffect(rendererRef, bgArgb, cornerRadiusPx) {
+        rendererRef?.setBackdropStyle(bgArgb, cornerRadiusPx)
     }
 
     val currentZoom by rememberUpdatedState(vm.zoom)
     val currentActiveControl by rememberUpdatedState(activeControl)
+    val currentRatio by rememberUpdatedState(vm.aspectRatio)
+    val currentSourceAspect by rememberUpdatedState(sourceAspect)
 
     Column(
         modifier = Modifier
@@ -262,18 +291,50 @@ fun CameraScreen(vm: CameraViewModel) {
         }
 
         // 2. Middle: Live View (real-time 33^3 LUT + halation + vignette + grain + grid + tap-to-focus)
-        Box(
+        //    GLSurfaceView stays constant-sized while OpenGL renders the smoothly animated aspect frame
+        //    so ratio transitions have zero SurfaceView resize flicker.
+        BoxWithConstraints(
             modifier = Modifier
                 .weight(1f)
                 .fillMaxWidth(),
             contentAlignment = Alignment.Center,
         ) {
+            AndroidView(
+                factory = { ctx ->
+                    GLSurfaceView(ctx).apply {
+                        setEGLContextClientVersion(3)
+                        val renderer = FilmPreviewRenderer(
+                            onSurfaceTexture = { st ->
+                                surfaceTextureRef = st
+                                vm.onSurfaceTexture(st)
+                            },
+                            requestRender = { runCatching { requestRender() } },
+                        )
+                        renderer.setTargetAspect(vm.aspectRatio.portraitAspect)
+                        renderer.setSourceAspect(sourceAspect)
+                        renderer.setBackdropStyle(bgArgb, cornerRadiusPx)
+                        setRenderer(renderer)
+                        renderMode = GLSurfaceView.RENDERMODE_WHEN_DIRTY
+                        vm.currentPreviewLut?.let { renderer.setFilmLut(it) }
+                        rendererRef = renderer
+                        glViewRef = this
+                    }
+                },
+                modifier = Modifier.fillMaxSize(),
+            )
+
+            val (frameW, frameH) = fitAspectRect(
+                maxW = constraints.maxWidth.toFloat(),
+                maxH = constraints.maxHeight.toFloat(),
+                aspect = animatedAspect,
+            )
+            val frameWidthDp = with(density) { frameW.toDp() }
+            val frameHeightDp = with(density) { frameH.toDp() }
+
             Box(
                 modifier = Modifier
-                    .fillMaxWidth()
-                    .aspectRatio(previewAspect.coerceIn(0.5f, 1f))
+                    .size(width = frameWidthDp, height = frameHeightDp)
                     .clip(RoundedCornerShape(6.dp))
-                    .background(Color.Black)
                     .pointerInput(profile) {
                         if (profile != null) {
                             detectTransformGestures { _, _, gestureZoom, _ ->
@@ -293,32 +354,17 @@ fun CameraScreen(vm: CameraViewModel) {
                                 val ny = (offset.y / size.height).coerceIn(0f, 1f)
                                 view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
                                 focusPoint = FocusPoint(nx, ny, System.currentTimeMillis())
-                                vm.focusAt(nx, ny)
+                                val (srcX, srcY) = mapViewfinderTapToSource(
+                                    normX = nx,
+                                    normY = ny,
+                                    viewAspect = currentRatio.portraitAspect,
+                                    sourceAspect = currentSourceAspect,
+                                )
+                                vm.focusAt(srcX, srcY)
                             }
                         }
                     },
             ) {
-                AndroidView(
-                    factory = { ctx ->
-                        GLSurfaceView(ctx).apply {
-                            setEGLContextClientVersion(3)
-                            val renderer = FilmPreviewRenderer(
-                                onSurfaceTexture = { st ->
-                                    surfaceTextureRef = st
-                                    vm.onSurfaceTexture(st)
-                                },
-                                requestRender = { runCatching { requestRender() } },
-                            )
-                            setRenderer(renderer)
-                            renderMode = GLSurfaceView.RENDERMODE_WHEN_DIRTY
-                            vm.currentPreviewLut?.let { renderer.setFilmLut(it) }
-                            rendererRef = renderer
-                            glViewRef = this
-                        }
-                    },
-                    modifier = Modifier.fillMaxSize(),
-                )
-
                 // Optional 3x3 Rule-of-Thirds composition grid (always translucent white/cream over live preview)
                 if (settings.showGrid) {
                     val gridColor = colors.viewfinderGrid
@@ -467,13 +513,20 @@ fun CameraScreen(vm: CameraViewModel) {
                                 )
                             }
                         }
+                        ActiveControl.RATIO -> {
+                            RatioPickerStrip(
+                                ratios = PhotoRatio.entries,
+                                selectedRatio = vm.aspectRatio,
+                                onSelect = { vm.selectAspectRatio(it) },
+                            )
+                        }
                         null -> {}
                     }
                 }
             }
         }
 
-        // 4. Controls above shutter: EV | Zoom (Filter moved to bottom-right for single-hand thumb reach)
+        // 4. Controls above shutter: EV | Zoom | Ratio (Filter moved to bottom-right for single-hand thumb reach)
         val activeFilm = vm.selectedFilm
         val evScale = remember(profile) {
             if (profile != null && profile.aeCompensationMax > profile.aeCompensationMin) {
@@ -499,11 +552,19 @@ fun CameraScreen(vm: CameraViewModel) {
                 RulerScale(min = 1f, max = 1f)
             }
         }
+        val ratioScale = remember {
+            RulerScale(
+                min = 0f,
+                max = PhotoRatio.entries.lastIndex.toFloat(),
+                step = 1f,
+                defaultValue = PhotoRatio.DEFAULT.ordinal.toFloat(),
+            )
+        }
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 24.dp, vertical = 8.dp),
-            horizontalArrangement = Arrangement.spacedBy(20.dp, Alignment.CenterHorizontally),
+                .padding(horizontal = 16.dp, vertical = 8.dp),
+            horizontalArrangement = Arrangement.spacedBy(14.dp, Alignment.CenterHorizontally),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             ControlPill(
@@ -536,6 +597,30 @@ fun CameraScreen(vm: CameraViewModel) {
                 onClick = {
                     view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
                     activeControl = if (activeControl == ActiveControl.ZOOM) null else ActiveControl.ZOOM
+                },
+            )
+            ControlPill(
+                title = "RATIO",
+                value = vm.aspectRatio.label,
+                selected = activeControl == ActiveControl.RATIO,
+                highlighted = !vm.aspectRatio.isDefault,
+                uiRotationDegrees = uiRotation,
+                scrubScale = ratioScale,
+                scrubValue = vm.aspectRatio.ordinal.toFloat(),
+                scrubFullRangeDp = RATIO_SCRUB_STEP_DP * PhotoRatio.entries.lastIndex,
+                invertScrubDirection = true,
+                onScrubStart = { activeControl = ActiveControl.RATIO },
+                onScrubValueChange = { rawIdx ->
+                    val idx = clampedRatioIndex(rawIdx, PhotoRatio.entries.size)
+                    vm.previewAspectRatio(PhotoRatio.entries[idx])
+                },
+                onScrubEnd = {
+                    vm.commitAspectRatio()
+                    activeControl = null
+                },
+                onClick = {
+                    view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                    activeControl = if (activeControl == ActiveControl.RATIO) null else ActiveControl.RATIO
                 },
             )
         }
@@ -631,6 +716,8 @@ private fun ControlPill(
     uiRotationDegrees: Float = 0f,
     scrubScale: RulerScale? = null,
     scrubValue: Float = 0f,
+    scrubFullRangeDp: Float = RULER_FULL_RANGE_DP,
+    invertScrubDirection: Boolean = false,
     onScrubStart: (() -> Unit)? = null,
     onScrubValueChange: ((Float) -> Unit)? = null,
     onScrubEnd: (() -> Unit)? = null,
@@ -649,6 +736,8 @@ private fun ControlPill(
 
     val latestScale by rememberUpdatedState(scrubScale)
     val latestValue by rememberUpdatedState(scrubValue)
+    val latestFullRangeDp by rememberUpdatedState(scrubFullRangeDp)
+    val latestInvertScrub by rememberUpdatedState(invertScrubDirection)
     val latestOnClick by rememberUpdatedState(onClick)
     val latestOnScrubStart by rememberUpdatedState(onScrubStart)
     val latestOnScrubValueChange by rememberUpdatedState(onScrubValueChange)
@@ -667,8 +756,8 @@ private fun ControlPill(
                 }
             }
             .pointerInput(Unit) {
-                val fullRangePx = RULER_FULL_RANGE_DP.dp.toPx()
                 awaitEachGesture {
+                    val fullRangePx = latestFullRangeDp.dp.toPx().coerceAtLeast(1f)
                     val down = awaitFirstDown(requireUnconsumed = false)
                     val downPos = down.position
                     val slop = viewConfiguration.touchSlop
@@ -760,8 +849,9 @@ private fun ControlPill(
                             ch.consume()
 
                             if (scale.isValid && dx != 0f) {
-                                // Match RulerWheel: drag left increases value, drag right decreases value
-                                continuousNorm = (continuousNorm - dx / fullRangePx).coerceIn(0f, 1f)
+                                // RulerWheel dials (EV/Zoom): drag left increases value; direct chip strips (Ratio): drag right increases index
+                                val dir = if (latestInvertScrub) 1f else -1f
+                                continuousNorm = (continuousNorm + dir * dx / fullRangePx).coerceIn(0f, 1f)
                                 val next = scale.snap(scale.fromNorm(continuousNorm))
                                 val bucket = scale.hapticBucket(next)
                                 if (scale.crossedDefault(lastVal, next)) {

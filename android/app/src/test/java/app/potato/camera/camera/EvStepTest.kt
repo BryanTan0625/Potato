@@ -21,6 +21,7 @@ class EvStepTest {
         assertFalse(defaults.showGrid)
         assertFalse(defaults.saveLocation)
         assertEquals("portrait400", defaults.selectedFilmId)
+        assertEquals(PhotoRatio.RATIO_4_3, defaults.aspectRatio)
     }
 
     @Test
@@ -87,6 +88,7 @@ class EvStepTest {
         )
         val edited = original.copy(editEv = 1.33f, editRevision = original.editRevision + 1)
         assertEquals("cine800t", edited.filmId)
+        assertEquals(PhotoRatio.RATIO_4_3.name, edited.aspectRatio)
         assertEquals(1.33f, edited.editEv, 1e-4f)
         assertEquals(1, edited.editRevision)
     }

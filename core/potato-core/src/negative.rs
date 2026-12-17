@@ -104,6 +104,17 @@ impl Default for GainMapMeta {
 /// Decode a JPEG or Ultra HDR (`JPEG_R`) negative from memory, apply EXIF orientation so
 /// pixels are upright (`Orientation = 1`), and optionally area-downsample to `max_long_edge`.
 pub fn decode_negative_bytes(bytes: &[u8], max_long_edge: Option<u32>) -> Result<LinearImage, PotatoError> {
+    decode_negative_bytes_cropped(bytes, None, max_long_edge)
+}
+
+/// Decode a JPEG or Ultra HDR (`JPEG_R`) negative, apply EXIF orientation, optionally center-crop
+/// to `aspect_ratio` (`long / short >= 1.0`, orientation-aware), and optionally area-downsample to
+/// `max_long_edge`.
+pub fn decode_negative_bytes_cropped(
+    bytes: &[u8],
+    aspect_ratio: Option<f32>,
+    max_long_edge: Option<u32>,
+) -> Result<LinearImage, PotatoError> {
     let orientation = parse_exif_orientation(bytes).unwrap_or(1);
     let (primary_w, primary_h, mut primary_rgb) = decode_rgb_jpeg(bytes)?;
     primary_rgb.truncate(primary_w * primary_h * 3);
@@ -152,12 +163,13 @@ pub fn decode_negative_bytes(bytes: &[u8], max_long_edge: Option<u32>) -> Result
                 }
             });
 
-        // Free primary 8-bit buffer before rotation/downscaling
+        // Free primary 8-bit buffer before rotation/cropping/downscaling
         drop(primary_rgb);
         let img = apply_orientation(
             LinearImage::from_fp16(primary_w, primary_h, linear_pixels, true),
             orientation,
         );
+        let img = crop_center_aspect(img, aspect_ratio);
         return Ok(maybe_downscale(img, max_long_edge));
     }
 
@@ -166,6 +178,7 @@ pub fn decode_negative_bytes(bytes: &[u8], max_long_edge: Option<u32>) -> Result
         LinearImage::from_srgb8(primary_w, primary_h, primary_rgb),
         orientation,
     );
+    let img = crop_center_aspect(img, aspect_ratio);
     Ok(maybe_downscale(img, max_long_edge))
 }
 
@@ -468,6 +481,76 @@ fn apply_orientation(img: LinearImage, orientation: u16) -> LinearImage {
                 }
             });
             LinearImage { width: nw, height: nh, buffer: PixelBuffer::LinearFp16(out), is_ultra_hdr: img.is_ultra_hdr }
+        }
+    }
+}
+
+/// Center-crops an upright [LinearImage] to match `target_long_over_short` (`long / short >= 1.0`)
+/// while preserving its portrait/landscape orientation.
+///
+/// Zero-copy no-op when `target_long_over_short` is `None`, invalid, or already within `0.5%`
+/// of the image's native aspect ratio (such as default 4:3 on a native 4:3 sensor).
+pub fn crop_center_aspect(img: LinearImage, target_long_over_short: Option<f32>) -> LinearImage {
+    let Some(raw) = target_long_over_short else {
+        return img;
+    };
+    if !raw.is_finite() || raw <= 0.0 || img.width == 0 || img.height == 0 {
+        return img;
+    }
+
+    let long_over_short = raw.max(1.0);
+    let target_w_over_h = if img.width >= img.height {
+        long_over_short
+    } else {
+        1.0 / long_over_short
+    };
+    let cur_w_over_h = img.width as f32 / img.height as f32;
+    if (cur_w_over_h - target_w_over_h).abs() / target_w_over_h < 0.005 {
+        return img;
+    }
+
+    fn snap_even(v: f32, max_dim: usize) -> usize {
+        if max_dim < 2 {
+            return max_dim.max(1);
+        }
+        let max_even = max_dim & !1;
+        ((v / 2.0).round() as usize * 2).clamp(2, max_even)
+    }
+
+    let (cw, ch) = if cur_w_over_h > target_w_over_h {
+        (snap_even(img.height as f32 * target_w_over_h, img.width), img.height)
+    } else {
+        (img.width, snap_even(img.width as f32 / target_w_over_h, img.height))
+    };
+    if cw == img.width && ch == img.height {
+        return img;
+    }
+
+    let x0 = (img.width - cw) / 2;
+    let y0 = (img.height - ch) / 2;
+    let sw = img.width;
+
+    match img.buffer {
+        PixelBuffer::Srgb8(src) => {
+            let mut out = vec![0u8; cw * ch * 3];
+            out.par_chunks_mut(cw * 3).enumerate().for_each(|(dy, dst_row)| {
+                let src_start = ((y0 + dy) * sw + x0) * 3;
+                dst_row.copy_from_slice(&src[src_start..src_start + cw * 3]);
+            });
+            LinearImage { width: cw, height: ch, buffer: PixelBuffer::Srgb8(out), is_ultra_hdr: false }
+        }
+        PixelBuffer::LinearFp16(src) => {
+            let mut out = vec![0u16; cw * ch * 3];
+            out.par_chunks_mut(cw * 3).enumerate().for_each(|(dy, dst_row)| {
+                let src_start = ((y0 + dy) * sw + x0) * 3;
+                dst_row.copy_from_slice(&src[src_start..src_start + cw * 3]);
+            });
+            LinearImage {
+                width: cw,
+                height: ch,
+                buffer: PixelBuffer::LinearFp16(out),
+                is_ultra_hdr: img.is_ultra_hdr,
+            }
         }
     }
 }

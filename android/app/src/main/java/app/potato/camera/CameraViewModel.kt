@@ -16,6 +16,7 @@ import app.potato.camera.camera.CameraController
 import app.potato.camera.camera.CameraProfile
 import app.potato.camera.camera.DeviceCapabilityProbe
 import app.potato.camera.camera.FlashMode
+import app.potato.camera.camera.PhotoRatio
 import app.potato.camera.camera.Quality
 import app.potato.camera.data.PhotoEntity
 import app.potato.camera.data.PhotoRepository
@@ -83,6 +84,8 @@ class CameraViewModel(app: Application) : AndroidViewModel(app) {
         private set
     var zoom by mutableFloatStateOf(1f)
         private set
+    var aspectRatio by mutableStateOf(PhotoRatio.DEFAULT)
+        private set
     /** Always starts at OFF on every fresh launch to prevent accidental flashes. */
     var flashMode by mutableStateOf(FlashMode.OFF)
         private set
@@ -132,6 +135,9 @@ class CameraViewModel(app: Application) : AndroidViewModel(app) {
                 val match = films.firstOrNull { it.id == s.selectedFilmId }
                 if (match != null && selectedFilm?.id != match.id) {
                     applySelectedFilm(match)
+                }
+                if (aspectRatio != s.aspectRatio) {
+                    aspectRatio = s.aspectRatio
                 }
                 if (s.saveLocation && locationHelper.hasPermission()) {
                     locationHelper.startIfPermitted()
@@ -203,6 +209,26 @@ class CameraViewModel(app: Application) : AndroidViewModel(app) {
     fun updateZoom(value: Float) {
         zoom = value
         controller?.setZoom(value)
+    }
+
+    fun selectAspectRatio(ratio: PhotoRatio) {
+        aspectRatio = ratio
+        viewModelScope.launch { settingsRepo.setAspectRatio(ratio) }
+    }
+
+    /** Updates the live viewfinder and UI selection immediately without writing DataStore mid-scrub. */
+    fun previewAspectRatio(ratio: PhotoRatio) {
+        if (aspectRatio != ratio) {
+            aspectRatio = ratio
+        }
+    }
+
+    /** Persists the currently previewed aspect ratio once a hold-and-drag scrub finishes. */
+    fun commitAspectRatio() {
+        val current = aspectRatio
+        if (settings.value.aspectRatio != current) {
+            viewModelScope.launch { settingsRepo.setAspectRatio(current) }
+        }
     }
 
     fun cycleFlashMode() {
@@ -284,6 +310,7 @@ class CameraViewModel(app: Application) : AndroidViewModel(app) {
         val curSettings = settings.value
         val playSound = curSettings.shutterSound
         val shotQuality = curSettings.quality
+        val shotAspectRatio = aspectRatio
         val shotFlashStrength = if (curSettings.flashEffectEnabled) curSettings.flashEffectStrength else 0f
         val shotEv = ev
         val shotLocation = if (curSettings.saveLocation) locationHelper.currentLocation() else null
@@ -305,6 +332,7 @@ class CameraViewModel(app: Application) : AndroidViewModel(app) {
                         film = film,
                         captureEv = shotEv,
                         quality = shotQuality,
+                        aspectRatio = shotAspectRatio,
                         flashFired = image.flashFired,
                         flashEffectStrength = shotFlashStrength,
                         location = shotLocation,

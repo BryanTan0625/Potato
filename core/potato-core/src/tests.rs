@@ -6,7 +6,7 @@ use crate::emulsion::spectral::{planck, rgb_to_spectrum, Observer};
 use crate::emulsion::{encode_log, StockKind, MID_GREY};
 use crate::film::{f32_to_f16_bits, LUT_DIM};
 use crate::flash::{compute_off_axis_shadow, guided_filter, FlashGeometry, RawDepthMap};
-use crate::negative::{decode_negative_bytes, resize_linear, LinearImage};
+use crate::negative::{crop_center_aspect, decode_negative_bytes, resize_linear, LinearImage};
 use crate::pipeline::{render_linear_image, render_linear_image_with_flash, render_owned_image};
 use jpeg_encoder::{ColorType, Encoder};
 
@@ -434,9 +434,14 @@ fn edit_session_adjusts_exposure_monotonically_from_negative() {
         .encode(&src, w as u16, h as u16, ColorType::Rgb)
         .unwrap();
 
-    let session =
-        EditSession::open(neg_path.to_string_lossy().to_string(), "portrait400".to_string(), 512, None)
-            .expect("open edit session");
+    let session = EditSession::open(
+        neg_path.to_string_lossy().to_string(),
+        "portrait400".to_string(),
+        512,
+        None,
+        None,
+    )
+    .expect("open edit session");
 
     let dark = session.render_preview(-1.33, 0.0);
     let zero = session.render_preview(0.0, 0.0);
@@ -483,6 +488,7 @@ fn twenty_consecutive_renders_across_all_films_and_evs_succeed() {
             thumb_path: thumb_path.to_string_lossy().to_string(),
             jpeg_quality: 95,
             max_long_edge: None,
+            aspect_ratio: None,
         })
         .expect("consecutive render failed");
         assert_eq!(res.width, w as u32);
@@ -646,6 +652,7 @@ fn pdep_binary_roundtrip_and_edit_session_lazy_depth() {
         "portrait400".to_string(),
         256,
         None,
+        None,
     )
     .expect("open session");
     let _fallback_frame = session.render_preview(0.0, 0.7);
@@ -657,4 +664,120 @@ fn pdep_binary_roundtrip_and_edit_session_lazy_depth() {
 
     let _ = std::fs::remove_file(&neg_path);
     let _ = std::fs::remove_file(&dep_path);
+}
+
+#[test]
+fn crop_center_aspect_handles_all_five_film_ratios_in_portrait_and_landscape() {
+    let ratios = [
+        ("1:1", 1.0f32),
+        ("7:6", 7.0 / 6.0),
+        ("5:4", 5.0 / 4.0),
+        ("4:3", 4.0 / 3.0),
+        ("3:2", 3.0 / 2.0),
+    ];
+
+    // Landscape native 4:3 (400 x 300)
+    for (label, target) in ratios {
+        let mut srgb = vec![0u8; 400 * 300 * 3];
+        // Mark exact center pixel with distinctive RGB
+        let center_idx = (150 * 400 + 200) * 3;
+        srgb[center_idx..center_idx + 3].copy_from_slice(&[201, 137, 77]);
+
+        let cropped = crop_center_aspect(LinearImage::from_srgb8(400, 300, srgb), Some(target));
+        assert!(cropped.width >= cropped.height, "{label} landscape must stay landscape");
+        let actual = cropped.width as f32 / cropped.height as f32;
+        assert!(
+            (actual - target).abs() / target < 0.01,
+            "{label} landscape aspect drift: got {}x{} ({actual:.4}) vs {target:.4}",
+            cropped.width,
+            cropped.height
+        );
+        // Center pixel stays centered
+        let cx = cropped.width / 2;
+        let cy = cropped.height / 2;
+        match &cropped.buffer {
+            crate::negative::PixelBuffer::Srgb8(b) => {
+                let ci = (cy * cropped.width + cx) * 3;
+                assert_eq!(&b[ci..ci + 3], &[201, 137, 77], "{label} landscape center pixel shifted");
+            }
+            _ => panic!("expected Srgb8 buffer to remain Srgb8"),
+        }
+    }
+
+    // Portrait native 3:4 (300 x 400) with Ultra HDR LinearFp16 buffer
+    for (label, target) in ratios {
+        let fp = vec![4096u16; 300 * 400 * 3];
+        let cropped = crop_center_aspect(LinearImage::from_fp16(300, 400, fp, true), Some(target));
+        assert!(cropped.is_ultra_hdr, "{label} must preserve Ultra HDR flag");
+        if target > 1.01 {
+            assert!(cropped.height > cropped.width, "{label} portrait must stay portrait");
+        }
+        let actual = cropped.height as f32 / cropped.width as f32;
+        assert!(
+            (actual - target).abs() / target < 0.01,
+            "{label} portrait aspect drift: got {}x{} ({actual:.4}) vs {target:.4}",
+            cropped.width,
+            cropped.height
+        );
+    }
+}
+
+#[test]
+fn render_and_edit_session_apply_matching_aspect_crop() {
+    let dir = std::env::temp_dir();
+    let neg_path = dir.join("potato_ratio_test_neg.jpg");
+    let out_path = dir.join("potato_ratio_test_out.jpg");
+    let thumb_path = dir.join("potato_ratio_test_thumb.jpg");
+
+    let (w, h) = (320usize, 240usize); // 4:3 landscape
+    Encoder::new_file(&neg_path, 96)
+        .unwrap()
+        .encode(&vec![128u8; w * h * 3], w as u16, h as u16, ColorType::Rgb)
+        .unwrap();
+
+    // 1:1 crop -> 240x240
+    let res = render(RenderRequest {
+        negative_path: neg_path.to_string_lossy().to_string(),
+        film_id: "portrait400".to_string(),
+        edit_ev: 0.0,
+        flash_strength: 0.0,
+        depth_map_path: None,
+        output_path: out_path.to_string_lossy().to_string(),
+        thumb_path: thumb_path.to_string_lossy().to_string(),
+        jpeg_quality: 94,
+        max_long_edge: None,
+        aspect_ratio: Some(1.0),
+    })
+    .expect("render 1:1");
+    assert_eq!((res.width, res.height), (240, 240));
+
+    let session = EditSession::open(
+        neg_path.to_string_lossy().to_string(),
+        "portrait400".to_string(),
+        512,
+        None,
+        Some(1.0),
+    )
+    .expect("edit session 1:1");
+    assert_eq!((session.width(), session.height()), (240, 240));
+
+    // 3:2 crop -> 320x214 (nearest even to 320 / 1.5 = 213.33)
+    let res32 = render(RenderRequest {
+        negative_path: neg_path.to_string_lossy().to_string(),
+        film_id: "portrait400".to_string(),
+        edit_ev: 0.0,
+        flash_strength: 0.0,
+        depth_map_path: None,
+        output_path: out_path.to_string_lossy().to_string(),
+        thumb_path: thumb_path.to_string_lossy().to_string(),
+        jpeg_quality: 94,
+        max_long_edge: None,
+        aspect_ratio: Some(1.5),
+    })
+    .expect("render 3:2");
+    assert_eq!((res32.width, res32.height), (320, 214));
+
+    let _ = std::fs::remove_file(&neg_path);
+    let _ = std::fs::remove_file(&out_path);
+    let _ = std::fs::remove_file(&thumb_path);
 }

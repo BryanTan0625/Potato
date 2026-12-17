@@ -1,5 +1,6 @@
 package app.potato.camera.preview
 
+import android.graphics.Color
 import android.graphics.SurfaceTexture
 import android.opengl.GLES11Ext
 import android.opengl.GLES30
@@ -8,12 +9,17 @@ import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
 import android.util.Log
+import app.potato.camera.camera.PhotoRatio
+import app.potato.camera.camera.computeCenterCropScale
+import app.potato.camera.camera.fitAspectRect
 import uniffi.potato_core.PreviewLut
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.FloatBuffer
 import javax.microedition.khronos.egl.EGLConfig
 import javax.microedition.khronos.opengles.GL10
+import kotlin.math.abs
+import kotlin.math.roundToInt
 
 /**
  * OpenGL ES 3.0 live film viewfinder renderer.
@@ -36,12 +42,20 @@ class FilmPreviewRenderer(
     private var surfaceTexture: SurfaceTexture? = null
     private val texMatrix = FloatArray(16)
 
-    private var viewportW = 1080f
-    private var viewportH = 1440f
+    private var surfaceW = 1080
+    private var surfaceH = 1440
+
+    @Volatile private var targetAspect = PhotoRatio.DEFAULT.portraitAspect
+    @Volatile private var sourceAspect = 0.75f
+    @Volatile private var bgR = 0.055f
+    @Volatile private var bgG = 0.051f
+    @Volatile private var bgB = 0.047f
+    @Volatile private var cornerRadiusPx = 0f
 
     // Uniform locations
     private var aPos = 0
     private var uTexMatrix = 0
+    private var uCropScale = 0
     private var uCamera = 0
     private var uLut1 = 0
     private var uLut2 = 0
@@ -61,6 +75,8 @@ class FilmPreviewRenderer(
     private var uGrainShared = 0
     private var uResolution = 0
     private var uTime = 0
+    private var uCornerRadius = 0
+    private var uBgColor = 0
 
     // Pending / active film LUT state
     @Volatile private var pendingLut: PreviewLut? = null
@@ -74,6 +90,40 @@ class FilmPreviewRenderer(
     fun setFilmLut(lut: PreviewLut) {
         pendingLut = lut
         if (surfaceTexture != null) {
+            requestRender()
+        }
+    }
+
+    fun setTargetAspect(aspect: Float) {
+        val clamped = aspect.coerceIn(0.4f, 1.5f)
+        if (abs(clamped - targetAspect) > 1e-4f) {
+            targetAspect = clamped
+            if (surfaceTexture != null) requestRender()
+        }
+    }
+
+    fun setSourceAspect(aspect: Float) {
+        val clamped = aspect.coerceIn(0.4f, 1.5f)
+        if (abs(clamped - sourceAspect) > 1e-4f) {
+            sourceAspect = clamped
+            if (surfaceTexture != null) requestRender()
+        }
+    }
+
+    fun setBackdropStyle(backgroundColorArgb: Int, cornerRadiusPx: Float) {
+        val r = Color.red(backgroundColorArgb) / 255f
+        val g = Color.green(backgroundColorArgb) / 255f
+        val b = Color.blue(backgroundColorArgb) / 255f
+        val radius = cornerRadiusPx.coerceAtLeast(0f)
+        val changed = abs(r - bgR) > 1e-3f ||
+            abs(g - bgG) > 1e-3f ||
+            abs(b - bgB) > 1e-3f ||
+            abs(radius - this.cornerRadiusPx) > 0.25f
+        bgR = r
+        bgG = g
+        bgB = b
+        this.cornerRadiusPx = radius
+        if (changed && surfaceTexture != null) {
             requestRender()
         }
     }
@@ -92,6 +142,7 @@ class FilmPreviewRenderer(
         program = buildProgram(VERTEX, FRAGMENT)
         aPos = GLES30.glGetAttribLocation(program, "aPos")
         uTexMatrix = GLES30.glGetUniformLocation(program, "uTexMatrix")
+        uCropScale = GLES30.glGetUniformLocation(program, "uCropScale")
         uCamera = GLES30.glGetUniformLocation(program, "uCamera")
         uLut1 = GLES30.glGetUniformLocation(program, "uLut1")
         uLut2 = GLES30.glGetUniformLocation(program, "uLut2")
@@ -111,6 +162,8 @@ class FilmPreviewRenderer(
         uGrainShared = GLES30.glGetUniformLocation(program, "uGrainShared")
         uResolution = GLES30.glGetUniformLocation(program, "uResolution")
         uTime = GLES30.glGetUniformLocation(program, "uTime")
+        uCornerRadius = GLES30.glGetUniformLocation(program, "uCornerRadius")
+        uBgColor = GLES30.glGetUniformLocation(program, "uBgColor")
 
         val tex = IntArray(3)
         GLES30.glGenTextures(3, tex, 0)
@@ -146,9 +199,9 @@ class FilmPreviewRenderer(
     }
 
     override fun onSurfaceChanged(gl: GL10?, width: Int, height: Int) {
-        viewportW = width.coerceAtLeast(1).toFloat()
-        viewportH = height.coerceAtLeast(1).toFloat()
-        GLES30.glViewport(0, 0, width, height)
+        surfaceW = width.coerceAtLeast(1)
+        surfaceH = height.coerceAtLeast(1)
+        GLES30.glViewport(0, 0, surfaceW, surfaceH)
     }
 
     override fun onDrawFrame(gl: GL10?) {
@@ -168,8 +221,21 @@ class FilmPreviewRenderer(
             hasUploadedLut = true
         }
 
-        GLES30.glClearColor(0f, 0f, 0f, 1f)
+        // Clear full surface to theme background so aspect-ratio margins blend seamlessly
+        GLES30.glViewport(0, 0, surfaceW, surfaceH)
+        GLES30.glClearColor(bgR, bgG, bgB, 1f)
         GLES30.glClear(GLES30.GL_COLOR_BUFFER_BIT)
+
+        val (fitW, fitH) = fitAspectRect(surfaceW.toFloat(), surfaceH.toFloat(), targetAspect)
+        val vpW = fitW.roundToInt().coerceIn(1, surfaceW)
+        val vpH = fitH.roundToInt().coerceIn(1, surfaceH)
+        val vpX = (surfaceW - vpW) / 2
+        val vpY = (surfaceH - vpH) / 2
+        GLES30.glViewport(vpX, vpY, vpW, vpH)
+
+        val viewAspect = vpW.toFloat() / vpH.toFloat()
+        val (cropX, cropY) = computeCenterCropScale(viewAspect, sourceAspect)
+
         GLES30.glUseProgram(program)
 
         GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
@@ -185,7 +251,10 @@ class FilmPreviewRenderer(
         GLES30.glUniform1i(uLut2, 2)
 
         GLES30.glUniformMatrix4fv(uTexMatrix, 1, false, texMatrix, 0)
-        GLES30.glUniform2f(uResolution, viewportW, viewportH)
+        GLES30.glUniform2f(uCropScale, cropX, cropY)
+        GLES30.glUniform2f(uResolution, vpW.toFloat(), vpH.toFloat())
+        GLES30.glUniform1f(uCornerRadius, cornerRadiusPx)
+        GLES30.glUniform3f(uBgColor, bgR, bgG, bgB)
         // Quantize time to ~24 fps steps for authentic analog grain cadence
         val frameTick = ((SystemClock.uptimeMillis() / 42L) % 1024L).toFloat()
         GLES30.glUniform1f(uTime, frameTick)
@@ -278,12 +347,14 @@ class FilmPreviewRenderer(
         private const val VERTEX = """#version 300 es
 in vec2 aPos;
 uniform mat4 uTexMatrix;
+uniform vec2 uCropScale;
 out vec2 vCamUv;
 out vec2 vScreenUv;
 void main() {
     vec2 uv = aPos * 0.5 + 0.5;
     vScreenUv = uv;
-    vCamUv = (uTexMatrix * vec4(uv, 0.0, 1.0)).xy;
+    vec2 croppedUv = (uv - 0.5) * uCropScale + 0.5;
+    vCamUv = (uTexMatrix * vec4(croppedUv, 0.0, 1.0)).xy;
     gl_Position = vec4(aPos, 0.0, 1.0);
 }"""
 
@@ -311,6 +382,8 @@ uniform vec3 uGrainAmp;
 uniform float uGrainShared;
 uniform vec2 uResolution;
 uniform float uTime;
+uniform float uCornerRadius;
+uniform vec3 uBgColor;
 
 in vec2 vCamUv;
 in vec2 vScreenUv;
@@ -406,10 +479,23 @@ float valueNoise(vec2 p) {
     return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
 }
 
+vec3 applyRoundedCorners(vec3 rgb) {
+    if (uCornerRadius > 0.5) {
+        vec2 halfSize = uResolution * 0.5;
+        vec2 p = abs((vScreenUv - 0.5) * uResolution) - (halfSize - vec2(uCornerRadius));
+        if (p.x > 0.0 && p.y > 0.0) {
+            float dist = length(p) - uCornerRadius;
+            float mask = 1.0 - smoothstep(-0.75, 0.75, dist);
+            return mix(uBgColor, rgb, mask);
+        }
+    }
+    return rgb;
+}
+
 void main() {
     vec3 camSrgb = texture(uCamera, vCamUv).rgb;
     if (uHasLut == 0) {
-        fragColor = vec4(camSrgb, 1.0);
+        fragColor = vec4(applyRoundedCorners(camSrgb), 1.0);
         return;
     }
 
@@ -468,7 +554,7 @@ void main() {
 
     // 6. Stage-2 LUT (dye spectra -> scan / print / light-box -> display sRGB)
     vec3 srgb = sampleTetra(uLut2, dn, uLutSize);
-    fragColor = vec4(clamp(srgb, 0.0, 1.0), 1.0);
+    fragColor = vec4(applyRoundedCorners(clamp(srgb, 0.0, 1.0)), 1.0);
 }"""
     }
 }

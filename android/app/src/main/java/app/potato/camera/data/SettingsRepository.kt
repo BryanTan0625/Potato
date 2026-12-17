@@ -6,6 +6,7 @@ import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.floatPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
+import app.potato.camera.camera.PhotoRatio
 import app.potato.camera.camera.Quality
 import app.potato.camera.ui.theme.ThemeMode
 import kotlinx.coroutines.flow.Flow
@@ -23,6 +24,7 @@ data class UserSettings(
     /** Pre-shot 3D Xenon flash strength (`0.10 .. 1.00`, default `0.70` = 70%). */
     val flashEffectStrength: Float = PhotoRepository.DEFAULT_FLASH_STRENGTH,
     val selectedFilmId: String = "portrait400",
+    val aspectRatio: PhotoRatio = PhotoRatio.DEFAULT,
 )
 
 class SettingsRepository(private val context: Context) {
@@ -34,6 +36,7 @@ class SettingsRepository(private val context: Context) {
     private val keyFlashEffectEnabled = booleanPreferencesKey("flash_effect_enabled")
     private val keyFlashEffectStrength = floatPreferencesKey("flash_effect_strength")
     private val keyFilmId = stringPreferencesKey("selected_film_id")
+    private val keyAspectRatio = stringPreferencesKey("photo_aspect_ratio")
 
     val settings: Flow<UserSettings> = context.dataStore.data.map { prefs ->
         val q = prefs[keyQuality]?.let { raw ->
@@ -49,6 +52,7 @@ class SettingsRepository(private val context: Context) {
             flashEffectEnabled = prefs[keyFlashEffectEnabled] ?: true,
             flashEffectStrength = rawStrength.coerceIn(0.10f, 1.00f),
             selectedFilmId = prefs[keyFilmId] ?: "portrait400",
+            aspectRatio = PhotoRatio.fromRaw(prefs[keyAspectRatio]),
         )
     }
 
@@ -83,5 +87,9 @@ class SettingsRepository(private val context: Context) {
 
     suspend fun setSelectedFilmId(filmId: String) {
         context.dataStore.edit { it[keyFilmId] = filmId }
+    }
+
+    suspend fun setAspectRatio(ratio: PhotoRatio) {
+        context.dataStore.edit { it[keyAspectRatio] = ratio.name }
     }
 }

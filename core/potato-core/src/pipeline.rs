@@ -20,7 +20,7 @@ use crate::emulsion::{LOG_MAX, LOG_MIN, MID_GREY};
 use crate::exposure::exposure_gain;
 use crate::film::{get_film, halation_threshold_linear, FilmLuts, FilmSpec};
 use crate::flash::{FlashGeometry, FlashUniforms, RawDepthMap};
-use crate::negative::{decode_negative_bytes, resize_linear, LinearImage, PixelBuffer};
+use crate::negative::{decode_negative_bytes_cropped, resize_linear, LinearImage, PixelBuffer};
 use crate::PotatoError;
 
 const STRIP_ROWS: usize = 64;
@@ -39,6 +39,8 @@ pub struct RenderRequest {
     pub thumb_path: String,
     pub jpeg_quality: u8,
     pub max_long_edge: Option<u32>,
+    /// Optional target aspect ratio (`long / short >= 1.0`, orientation-aware center crop).
+    pub aspect_ratio: Option<f32>,
 }
 
 #[derive(Debug, Clone, uniffi::Record)]
@@ -80,12 +82,13 @@ impl EditSession {
         film_id: String,
         max_preview_edge: u32,
         depth_map_path: Option<String>,
+        aspect_ratio: Option<f32>,
     ) -> Result<std::sync::Arc<Self>, PotatoError> {
         let (film, luts) = get_film(&film_id).ok_or(PotatoError::InvalidFilm(film_id))?;
         let bytes = std::fs::read(&negative_path)
             .map_err(|e| PotatoError::Io(format!("Read {negative_path}: {e}")))?;
         let edge = max_preview_edge.clamp(320, 2560);
-        let proxy = decode_negative_bytes(&bytes, Some(edge))?;
+        let proxy = decode_negative_bytes_cropped(&bytes, aspect_ratio, Some(edge))?;
         let (pw, ph) = halation_proxy_dims(&proxy);
         let proxy_small = resize_linear(&proxy, pw, ph);
         let raw_depth = depth_map_path
@@ -191,7 +194,7 @@ pub fn render_file(req: &RenderRequest) -> Result<RenderOutput, PotatoError> {
 
     let bytes = std::fs::read(&req.negative_path)
         .map_err(|e| PotatoError::Io(format!("Read {}: {e}", req.negative_path)))?;
-    let neg = decode_negative_bytes(&bytes, req.max_long_edge)?;
+    let neg = decode_negative_bytes_cropped(&bytes, req.aspect_ratio, req.max_long_edge)?;
     drop(bytes);
 
     let (w, h) = (neg.width, neg.height);

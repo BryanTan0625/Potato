@@ -10,6 +10,7 @@ import android.os.Environment
 import android.provider.MediaStore
 import android.util.Log
 import androidx.exifinterface.media.ExifInterface
+import app.potato.camera.camera.PhotoRatio
 import app.potato.camera.camera.Quality
 import app.potato.camera.ml.DepthEstimator
 import kotlinx.coroutines.flow.Flow
@@ -53,6 +54,7 @@ class PhotoRepository(context: Context) {
         film: FilmInfo,
         captureEv: Float,
         quality: Quality,
+        aspectRatio: PhotoRatio = PhotoRatio.DEFAULT,
         flashFired: Boolean = false,
         flashEffectStrength: Float = DEFAULT_FLASH_STRENGTH,
         location: Location? = null,
@@ -74,7 +76,10 @@ class PhotoRepository(context: Context) {
         try {
             negFile.writeBytes(negativeBytes)
 
-            val savedDepthPath: String? = if (initialFlashStrength > 0f && depthEstimator.estimateToFile(negFile, depthFile)) {
+            val savedDepthPath: String? = if (
+                initialFlashStrength > 0f &&
+                depthEstimator.estimateToFile(negFile, depthFile, aspectRatio.longOverShort)
+            ) {
                 depthFile.absolutePath
             } else {
                 null
@@ -91,6 +96,7 @@ class PhotoRepository(context: Context) {
                     thumbPath = thumbFile.absolutePath,
                     jpegQuality = 95u.toUByte(),
                     maxLongEdge = maxLongEdge?.toUInt(),
+                    aspectRatio = aspectRatio.longOverShort,
                 )
             )
 
@@ -124,6 +130,7 @@ class PhotoRepository(context: Context) {
                 flashFired = flashFired,
                 flashStrength = initialFlashStrength,
                 depthMapPath = savedDepthPath,
+                aspectRatio = aspectRatio.name,
             )
             return entity
         } catch (e: Exception) {
@@ -156,6 +163,7 @@ class PhotoRepository(context: Context) {
         val clampedEv = newEditEv.coerceIn(-2f, 2f)
         val snappedEv = if (abs(clampedEv) < 0.01f) 0f else uniffi.potato_core.snapEv(clampedEv, 0.01f)
         val persistedDepthPath = existing.depthMapPath?.takeIf { File(it).exists() }
+        val photoAspect = PhotoRatio.fromRaw(existing.aspectRatio).longOverShort
 
         try {
             val renderOut = uniffi.potato_core.render(
@@ -169,6 +177,7 @@ class PhotoRepository(context: Context) {
                     thumbPath = thumbFile.absolutePath,
                     jpegQuality = 95u.toUByte(),
                     maxLongEdge = existing.maxLongEdge?.toUInt(),
+                    aspectRatio = photoAspect,
                 )
             )
 

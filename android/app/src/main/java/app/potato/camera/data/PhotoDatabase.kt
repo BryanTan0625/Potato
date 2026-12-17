@@ -12,6 +12,7 @@ import androidx.room.Room
 import androidx.room.RoomDatabase
 import androidx.room.migration.Migration
 import androidx.sqlite.db.SupportSQLiteDatabase
+import app.potato.camera.camera.PhotoRatio
 import kotlinx.coroutines.flow.Flow
 
 @Entity(tableName = "photos")
@@ -43,6 +44,8 @@ data class PhotoEntity(
     val flashStrength: Float = 0f,
     /** Optional path to cached 256×256 PDEP monocular depth map in `files/depth/{id}.bin`. */
     val depthMapPath: String? = null,
+    /** Capture-time photo aspect ratio (`PhotoRatio.name`, defaults to `RATIO_4_3`). */
+    val aspectRatio: String = PhotoRatio.DEFAULT.name,
 )
 
 @Dao
@@ -60,7 +63,7 @@ interface PhotoDao {
     suspend fun deleteById(id: String)
 }
 
-@Database(entities = [PhotoEntity::class], version = 2, exportSchema = false)
+@Database(entities = [PhotoEntity::class], version = 3, exportSchema = false)
 abstract class PhotoDatabase : RoomDatabase() {
     abstract fun photoDao(): PhotoDao
 
@@ -75,13 +78,19 @@ abstract class PhotoDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_2_3 = object : Migration(2, 3) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE photos ADD COLUMN aspectRatio TEXT NOT NULL DEFAULT 'RATIO_4_3'")
+            }
+        }
+
         fun get(context: Context): PhotoDatabase =
             instance ?: synchronized(this) {
                 instance ?: Room.databaseBuilder(
                     context.applicationContext,
                     PhotoDatabase::class.java,
                     "potato_photos.db",
-                ).addMigrations(MIGRATION_1_2).fallbackToDestructiveMigration().build().also { instance = it }
+                ).addMigrations(MIGRATION_1_2, MIGRATION_2_3).fallbackToDestructiveMigration().build().also { instance = it }
             }
     }
 }

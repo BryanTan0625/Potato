@@ -43,7 +43,7 @@ fn print_usage() {
     eprintln!(
         "Usage:
   potato-cli list
-  potato-cli render <input.jpg> --film <id> [--ev <stops>] [--flash <0..1>] [--depth <file.bin>] -o <output.jpg>
+  potato-cli render <input.jpg> --film <id> [--ev <stops>] [--flash <0..1>] [--depth <file.bin>] [--ratio <a:b>] -o <output.jpg>
   potato-cli contact-sheet [<input.jpg>] [--chart] -o <sheet.jpg>
   potato-cli exposure-ladder <film_id> [<input.jpg>] -o <ladder.jpg>
   potato-cli flash-ladder <film_id> [<input.jpg>] [--depth <file.bin>] -o <ladder.jpg>
@@ -62,6 +62,7 @@ fn cmd_render(args: &[String]) {
     let mut ev = 0.0f32;
     let mut flash = 0.0f32;
     let mut depth: Option<String> = None;
+    let mut aspect_ratio: Option<f32> = None;
     let mut output = "out.jpg".to_string();
 
     let mut i = 1;
@@ -83,6 +84,19 @@ fn cmd_render(args: &[String]) {
                 depth = Some(args[i + 1].clone());
                 i += 2;
             }
+            "--ratio" if i + 1 < args.len() => {
+                let raw = &args[i + 1];
+                aspect_ratio = raw.split_once(':').and_then(|(a, b)| {
+                    let fa: f32 = a.parse().ok()?;
+                    let fb: f32 = b.parse().ok()?;
+                    if fa > 0.0 && fb > 0.0 {
+                        Some(fa.max(fb) / fa.min(fb))
+                    } else {
+                        None
+                    }
+                });
+                i += 2;
+            }
             "-o" | "--out" if i + 1 < args.len() => {
                 output = args[i + 1].clone();
                 i += 2;
@@ -101,6 +115,7 @@ fn cmd_render(args: &[String]) {
         thumb_path: String::new(),
         jpeg_quality: 95,
         max_long_edge: None,
+        aspect_ratio,
     })
     .expect("Render failed");
 

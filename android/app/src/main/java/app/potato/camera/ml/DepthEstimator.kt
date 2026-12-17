@@ -6,8 +6,10 @@ import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.Matrix
 import android.graphics.Paint
+import android.graphics.Rect
 import android.util.Log
 import androidx.exifinterface.media.ExifInterface
+import app.potato.camera.camera.computeUprightCropRect
 import com.google.ai.edge.litert.Accelerator
 import com.google.ai.edge.litert.CompiledModel
 import com.google.ai.edge.litert.TensorBuffer
@@ -55,10 +57,10 @@ class DepthEstimator(context: Context) {
      * Returns `true` on success, `false` if the model is unavailable or inference fails (callers
      * fall back cleanly to `potato-core`'s luminance+radial heuristic).
      */
-    fun estimateToFile(jpegFile: File, outFile: File): Boolean {
+    fun estimateToFile(jpegFile: File, outFile: File, targetLongOverShort: Float? = null): Boolean {
         if (closed || !jpegFile.exists()) return false
         return runCatching {
-            executor.submit(Callable { estimateOnDepthThread(jpegFile, outFile) }).get()
+            executor.submit(Callable { estimateOnDepthThread(jpegFile, outFile, targetLongOverShort) }).get()
         }.onFailure {
             Log.w(TAG, "Depth estimation failed for ${jpegFile.name}: ${it.message}")
         }.getOrDefault(false)
@@ -111,14 +113,14 @@ class DepthEstimator(context: Context) {
             Log.w(TAG, "LiteRT $accelerator init failed: ${it.message}")
         }.getOrNull()
 
-    private fun estimateOnDepthThread(jpegFile: File, outFile: File): Boolean {
+    private fun estimateOnDepthThread(jpegFile: File, outFile: File, targetLongOverShort: Float?): Boolean {
         if (!ensureModelLoaded()) return false
         val activeModel = model ?: return false
         val inBufs = inputBuffers ?: return false
         val outBufs = outputBuffers ?: return false
 
         val t0 = System.currentTimeMillis()
-        val bitmap256 = decodeUpright256(jpegFile) ?: return false
+        val bitmap256 = decodeUpright256(jpegFile, targetLongOverShort) ?: return false
         try {
             bitmap256.getPixels(pixels, 0, INPUT_SIZE, 0, 0, INPUT_SIZE, INPUT_SIZE)
         } finally {
@@ -153,9 +155,10 @@ class DepthEstimator(context: Context) {
 
     /**
      * Decodes a memory-safe downsampled bitmap from [jpegFile], applies EXIF orientation so it is
-     * upright (matching `potato-core::negative::apply_orientation`), and scales to 256×256.
+     * upright (matching `potato-core::negative::apply_orientation`), optionally center-crops to
+     * [targetLongOverShort], and scales to 256×256.
      */
-    private fun decodeUpright256(jpegFile: File): Bitmap? {
+    private fun decodeUpright256(jpegFile: File, targetLongOverShort: Float?): Bitmap? {
         val orientation = runCatching {
             ExifInterface(jpegFile).getAttributeInt(
                 ExifInterface.TAG_ORIENTATION,
@@ -181,19 +184,17 @@ class DepthEstimator(context: Context) {
         val upright = applyExifOrientation(decoded, orientation)
         if (upright !== decoded) decoded.recycle()
 
-        if (upright.width == INPUT_SIZE && upright.height == INPUT_SIZE) {
+        val crop = computeUprightCropRect(upright.width, upright.height, targetLongOverShort)
+        val isFullFrame = crop[0] == 0 && crop[1] == 0 && crop[2] == upright.width && crop[3] == upright.height
+        if (isFullFrame && upright.width == INPUT_SIZE && upright.height == INPUT_SIZE) {
             return upright
         }
         return try {
             val scaled = Bitmap.createBitmap(INPUT_SIZE, INPUT_SIZE, Bitmap.Config.ARGB_8888)
             val canvas = Canvas(scaled)
-            val m = Matrix().apply {
-                setScale(
-                    INPUT_SIZE.toFloat() / upright.width.toFloat(),
-                    INPUT_SIZE.toFloat() / upright.height.toFloat(),
-                )
-            }
-            canvas.drawBitmap(upright, m, resizePaint)
+            val srcRect = Rect(crop[0], crop[1], crop[0] + crop[2], crop[1] + crop[3])
+            val dstRect = Rect(0, 0, INPUT_SIZE, INPUT_SIZE)
+            canvas.drawBitmap(upright, srcRect, dstRect, resizePaint)
             scaled
         } finally {
             upright.recycle()
