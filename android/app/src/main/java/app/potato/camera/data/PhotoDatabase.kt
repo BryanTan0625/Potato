@@ -46,6 +46,12 @@ data class PhotoEntity(
     val depthMapPath: String? = null,
     /** Capture-time photo aspect ratio (`PhotoRatio.name`, defaults to `RATIO_4_3`). */
     val aspectRatio: String = PhotoRatio.DEFAULT.name,
+    /** Capture-time GPS latitude if location was enabled. */
+    val latitude: Double? = null,
+    /** Capture-time GPS longitude if location was enabled. */
+    val longitude: Double? = null,
+    /** Cached reverse-geocoded place name (e.g. "Shibuya, Tokyo"). */
+    val locationName: String? = null,
 )
 
 @Dao
@@ -59,11 +65,17 @@ interface PhotoDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsert(photo: PhotoEntity)
 
+    @Query("UPDATE photos SET latitude = :latitude, longitude = :longitude, locationName = :locationName WHERE id = :id")
+    suspend fun updateLocation(id: String, latitude: Double, longitude: Double, locationName: String?)
+
     @Query("DELETE FROM photos WHERE id = :id")
     suspend fun deleteById(id: String)
+
+    @Query("DELETE FROM photos WHERE id IN (:ids)")
+    suspend fun deleteByIds(ids: List<String>)
 }
 
-@Database(entities = [PhotoEntity::class], version = 3, exportSchema = false)
+@Database(entities = [PhotoEntity::class], version = 4, exportSchema = false)
 abstract class PhotoDatabase : RoomDatabase() {
     abstract fun photoDao(): PhotoDao
 
@@ -84,13 +96,21 @@ abstract class PhotoDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_3_4 = object : Migration(3, 4) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE photos ADD COLUMN latitude REAL")
+                db.execSQL("ALTER TABLE photos ADD COLUMN longitude REAL")
+                db.execSQL("ALTER TABLE photos ADD COLUMN locationName TEXT")
+            }
+        }
+
         fun get(context: Context): PhotoDatabase =
             instance ?: synchronized(this) {
                 instance ?: Room.databaseBuilder(
                     context.applicationContext,
                     PhotoDatabase::class.java,
                     "potato_photos.db",
-                ).addMigrations(MIGRATION_1_2, MIGRATION_2_3).fallbackToDestructiveMigration().build().also { instance = it }
+                ).addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4).fallbackToDestructiveMigration().build().also { instance = it }
             }
     }
 }

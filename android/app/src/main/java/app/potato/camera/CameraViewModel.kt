@@ -99,6 +99,7 @@ class CameraViewModel(app: Application) : AndroidViewModel(app) {
     private val saveMutexByPhoto = ConcurrentHashMap<String, Mutex>()
     private val pendingEvByPhoto = ConcurrentHashMap<String, Float>()
     private val activeSaveCountByPhoto = ConcurrentHashMap<String, AtomicInteger>()
+    private val resolvingLocationIds = ConcurrentHashMap.newKeySet<String>()
     var lastThumbnail by mutableStateOf<Bitmap?>(null)
         private set
     /** Increments whenever a newly developed photo finishes so the gallery thumbnail plays a developing fade. */
@@ -339,6 +340,9 @@ class CameraViewModel(app: Application) : AndroidViewModel(app) {
                     )
                 }
                 repository.persistNewPhoto(entity)
+                if (entity.latitude != null && entity.longitude != null) {
+                    ensurePhotoLocationResolved(entity)
+                }
                 developedCounter++
                 Log.i(
                     TAG,
@@ -392,10 +396,35 @@ class CameraViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    fun ensurePhotoLocationResolved(photo: PhotoEntity) {
+        if (!resolvingLocationIds.add(photo.id)) return
+        viewModelScope.launch {
+            try {
+                repository.ensureLocationResolved(photo)
+            } catch (e: Exception) {
+                Log.w(TAG, "Location resolution skipped for ${photo.id}: ${e.message}")
+            } finally {
+                resolvingLocationIds.remove(photo.id)
+            }
+        }
+    }
+
     fun deletePhoto(photo: PhotoEntity) {
         pendingEvByPhoto.remove(photo.id)
+        resolvingLocationIds.remove(photo.id)
         viewModelScope.launch(Dispatchers.IO) {
             repository.delete(photo)
+        }
+    }
+
+    fun deletePhotos(photos: List<PhotoEntity>) {
+        if (photos.isEmpty()) return
+        photos.forEach {
+            pendingEvByPhoto.remove(it.id)
+            resolvingLocationIds.remove(it.id)
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            repository.deleteAll(photos)
         }
     }
 

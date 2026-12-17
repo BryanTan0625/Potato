@@ -172,6 +172,7 @@ class MainActivity : ComponentActivity() {
                                 photos = photos,
                                 onBack = { vm.openCamera() },
                                 onOpenPhoto = { vm.openViewer(it.id) },
+                                onDeletePhotos = { vm.deletePhotos(it) },
                             )
                         }
 
@@ -184,6 +185,7 @@ class MainActivity : ComponentActivity() {
                                 onBack = { vm.openGallery() },
                                 onAutoSaveExposure = { photo, newEv -> vm.autoSaveExposure(photo, newEv) },
                                 onDelete = { vm.deletePhoto(it) },
+                                onEnsureLocationResolved = { vm.ensurePhotoLocationResolved(it) },
                             )
                         }
                     }

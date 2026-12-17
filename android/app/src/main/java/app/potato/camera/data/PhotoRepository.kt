@@ -4,8 +4,11 @@ import android.content.ContentValues
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.location.Address
+import android.location.Geocoder
 import android.location.Location
 import android.net.Uri
+import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
 import android.util.Log
@@ -13,7 +16,12 @@ import androidx.exifinterface.media.ExifInterface
 import app.potato.camera.camera.PhotoRatio
 import app.potato.camera.camera.Quality
 import app.potato.camera.ml.DepthEstimator
+import app.potato.camera.util.PhotoMetadataFormatter
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import uniffi.potato_core.FilmInfo
 import uniffi.potato_core.RenderRequest
 import java.io.File
@@ -21,6 +29,8 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
+import kotlin.coroutines.resume
 import kotlin.math.abs
 
 /**
@@ -37,6 +47,7 @@ class PhotoRepository(context: Context) {
     private val thumbsDir = File(appContext.filesDir, "thumbs").apply { mkdirs() }
     private val tempDir = File(appContext.cacheDir, "renders").apply { mkdirs() }
     private val depthEstimator = DepthEstimator(appContext)
+    private val noExifGpsIds = ConcurrentHashMap.newKeySet<String>()
 
     val photos: Flow<List<PhotoEntity>> = dao.observeAll()
 
@@ -131,6 +142,8 @@ class PhotoRepository(context: Context) {
                 flashStrength = initialFlashStrength,
                 depthMapPath = savedDepthPath,
                 aspectRatio = aspectRatio.name,
+                latitude = location?.latitude,
+                longitude = location?.longitude,
             )
             return entity
         } catch (e: Exception) {
@@ -213,7 +226,25 @@ class PhotoRepository(context: Context) {
 
     /** Deletes negative, depth map, thumbnail, Room entry, and exported `DCIM/Potato` MediaStore entry. */
     suspend fun delete(photo: PhotoEntity) {
+        noExifGpsIds.remove(photo.id)
         dao.deleteById(photo.id)
+        deleteLocalAndExportFiles(photo)
+    }
+
+    /**
+     * Atomically removes all [photos] from Room in batches (so the gallery updates in one pass),
+     * then deletes their local negative/depth/thumb files and `DCIM/Potato` MediaStore exports.
+     */
+    suspend fun deleteAll(photos: List<PhotoEntity>) {
+        if (photos.isEmpty()) return
+        photos.forEach { noExifGpsIds.remove(it.id) }
+        photos.map { it.id }.chunked(500).forEach { chunk ->
+            dao.deleteByIds(chunk)
+        }
+        photos.forEach { deleteLocalAndExportFiles(it) }
+    }
+
+    private fun deleteLocalAndExportFiles(photo: PhotoEntity) {
         runCatching { File(photo.negativePath).delete() }
         runCatching { photo.depthMapPath?.let { File(it).delete() } }
         runCatching { File(photo.thumbPath).delete() }
@@ -242,6 +273,82 @@ class PhotoRepository(context: Context) {
         }.getOrNull()
 
         return fromExport ?: BitmapFactory.decodeFile(photo.thumbPath)
+    }
+
+    /**
+     * Backfills GPS coordinates from exported EXIF for pre-migration photos and reverse-geocodes
+     * coordinates into a cached human-readable place name when online. Safe to call repeatedly;
+     * updates Room so observers refresh automatically.
+     */
+    suspend fun ensureLocationResolved(photo: PhotoEntity) {
+        var lat = photo.latitude
+        var lon = photo.longitude
+
+        if (lat == null || lon == null) {
+            if (photo.id in noExifGpsIds) return
+            val exifLatLon = withContext(Dispatchers.IO) { readExifLatLong(photo) }
+            if (exifLatLon == null) {
+                noExifGpsIds.add(photo.id)
+                return
+            }
+            lat = exifLatLon[0]
+            lon = exifLatLon[1]
+            dao.updateLocation(photo.id, lat, lon, photo.locationName)
+        }
+
+        if (!photo.locationName.isNullOrBlank()) return
+
+        val resolvedName = reverseGeocode(lat, lon) ?: return
+        dao.updateLocation(photo.id, lat, lon, resolvedName)
+    }
+
+    private fun readExifLatLong(photo: PhotoEntity): DoubleArray? {
+        val fromExport = runCatching {
+            appContext.contentResolver.openInputStream(Uri.parse(photo.exportUri))?.use { stream ->
+                ExifInterface(stream).latLong
+            }
+        }.getOrNull()?.takeIf { it.size == 2 && it[0].isFinite() && it[1].isFinite() }
+        if (fromExport != null) return fromExport
+
+        return runCatching {
+            val negFile = File(photo.negativePath)
+            if (negFile.exists()) ExifInterface(negFile).latLong else null
+        }.getOrNull()?.takeIf { it.size == 2 && it[0].isFinite() && it[1].isFinite() }
+    }
+
+    private suspend fun reverseGeocode(latitude: Double, longitude: Double): String? {
+        if (!Geocoder.isPresent()) return null
+        val address: Address = withTimeoutOrNull(GEOCODE_TIMEOUT_MS) {
+            runCatching {
+                val geocoder = Geocoder(appContext, Locale.getDefault())
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    suspendCancellableCoroutine<Address?> { cont ->
+                        geocoder.getFromLocation(latitude, longitude, 1, object : Geocoder.GeocodeListener {
+                            override fun onGeocode(addresses: MutableList<Address>) {
+                                if (cont.isActive) cont.resume(addresses.firstOrNull())
+                            }
+
+                            override fun onError(errorMessage: String?) {
+                                if (cont.isActive) cont.resume(null)
+                            }
+                        })
+                    }
+                } else {
+                    withContext(Dispatchers.IO) {
+                        @Suppress("DEPRECATION")
+                        geocoder.getFromLocation(latitude, longitude, 1)?.firstOrNull()
+                    }
+                }
+            }.getOrNull()
+        } ?: return null
+
+        return PhotoMetadataFormatter.formatPlaceName(
+            subLocality = address.subLocality,
+            locality = address.locality,
+            subAdminArea = address.subAdminArea,
+            adminArea = address.adminArea,
+            countryName = address.countryName,
+        )
     }
 
     private fun writeExif(
@@ -332,6 +439,7 @@ class PhotoRepository(context: Context) {
         private const val TAG = "PotatoRepo"
         private const val ALBUM = "Potato"
         const val DEFAULT_FLASH_STRENGTH = 0.70f
+        private const val GEOCODE_TIMEOUT_MS = 4_000L
 
         private val COPIED_EXIF_TAGS = listOf(
             ExifInterface.TAG_MAKE,

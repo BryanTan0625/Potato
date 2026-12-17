@@ -12,7 +12,6 @@ import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
@@ -35,7 +34,9 @@ import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
+import androidx.compose.material.icons.outlined.DateRange
 import androidx.compose.material.icons.outlined.Delete
+import androidx.compose.material.icons.outlined.LocationOn
 import androidx.compose.material.icons.outlined.Share
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
@@ -59,7 +60,6 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
-import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.changedToUpIgnoreConsumed
 import androidx.compose.ui.input.pointer.pointerInput
@@ -80,6 +80,7 @@ import app.potato.camera.ui.orientation.LocalUiRotation
 import app.potato.camera.ui.orientation.LocalUiTargetRotation
 import app.potato.camera.ui.orientation.rotateInPlaceWithBounds
 import app.potato.camera.ui.theme.PotatoTheme
+import app.potato.camera.util.PhotoMetadataFormatter
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
@@ -112,6 +113,7 @@ fun PhotoViewerScreen(
     onBack: () -> Unit,
     onAutoSaveExposure: (PhotoEntity, Float) -> Unit,
     onDelete: (PhotoEntity) -> Unit,
+    onEnsureLocationResolved: (PhotoEntity) -> Unit = {},
 ) {
     BackHandler(onBack = onBack)
     val colors = PotatoTheme.colors
@@ -265,6 +267,29 @@ fun PhotoViewerScreen(
     }
     val isCurrentSaving = currentPhoto.id in savingPhotoIds
 
+    LaunchedEffect(
+        currentPhoto.id,
+        currentPhoto.latitude,
+        currentPhoto.longitude,
+        currentPhoto.locationName,
+    ) {
+        if (currentPhoto.latitude == null || currentPhoto.longitude == null || currentPhoto.locationName.isNullOrBlank()) {
+            onEnsureLocationResolved(currentPhoto)
+        }
+    }
+
+    val sharePhoto: () -> Unit = {
+        val uri = Uri.parse(currentPhoto.exportUri)
+        val share = Intent(Intent.ACTION_SEND).apply {
+            type = "image/jpeg"
+            putExtra(Intent.EXTRA_STREAM, uri)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        runCatching {
+            context.startActivity(Intent.createChooser(share, "Share film photo"))
+        }
+    }
+
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -272,7 +297,7 @@ fun PhotoViewerScreen(
             .statusBarsPadding()
             .navigationBarsPadding(),
     ) {
-        // Top bar: Back + subtle saving indicator + index counter
+        // Top bar: Back + subtle saving indicator + icon-only Share & Delete actions
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -293,7 +318,7 @@ fun PhotoViewerScreen(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                     modifier = Modifier
-                        .padding(end = 12.dp)
+                        .padding(end = 4.dp)
                         .rotateInPlaceWithBounds(uiRotation),
                 ) {
                     CircularProgressIndicator(
@@ -310,15 +335,27 @@ fun PhotoViewerScreen(
                     )
                 }
             }
-            Text(
-                text = "${pagerState.currentPage + 1} / ${photos.size}",
-                color = colors.muted,
-                fontSize = 12.sp,
-                fontFamily = FontFamily.Monospace,
-                modifier = Modifier
-                    .padding(end = 16.dp)
-                    .rotateInPlaceWithBounds(uiRotation),
-            )
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.graphicsLayer { alpha = actionsAlpha },
+            ) {
+                IconButton(onClick = sharePhoto) {
+                    Icon(
+                        imageVector = Icons.Outlined.Share,
+                        contentDescription = "Share",
+                        tint = colors.onBackground,
+                        modifier = Modifier.graphicsLayer { rotationZ = uiRotation },
+                    )
+                }
+                IconButton(onClick = { confirmDelete = true }) {
+                    Icon(
+                        imageVector = Icons.Outlined.Delete,
+                        contentDescription = "Delete",
+                        tint = colors.danger,
+                        modifier = Modifier.graphicsLayer { rotationZ = uiRotation },
+                    )
+                }
+            }
         }
 
         // Swipeable full-screen photo pager + translucent bottom-right quarter-arc exposure roulette
@@ -500,19 +537,28 @@ fun PhotoViewerScreen(
             )
         }
 
-        val sharePhoto: () -> Unit = {
-            val uri = Uri.parse(currentPhoto.exportUri)
-            val share = Intent(Intent.ACTION_SEND).apply {
-                type = "image/jpeg"
-                putExtra(Intent.EXTRA_STREAM, uri)
-                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-            }
-            runCatching {
-                context.startActivity(Intent.createChooser(share, "Share film photo"))
-            }
-        }
         val evDisplay = if (abs(displayedEv) < 0.05f) "EV 0.0" else "EV %+.1f".format(Locale.US, displayedEv)
         val mp = (currentPhoto.width.toLong() * currentPhoto.height) / 1_000_000f
+        val shootDateTime = remember(currentPhoto.createdAt) {
+            PhotoMetadataFormatter.formatShootDateTime(currentPhoto.createdAt)
+        }
+        val shootDate = remember(currentPhoto.createdAt) {
+            PhotoMetadataFormatter.formatShootDate(currentPhoto.createdAt)
+        }
+        val shootTime = remember(currentPhoto.createdAt) {
+            PhotoMetadataFormatter.formatShootTime(currentPhoto.createdAt)
+        }
+        val photoLat = currentPhoto.latitude
+        val photoLon = currentPhoto.longitude
+        val hasLocation = photoLat != null && photoLon != null
+        val locationLabel = remember(photoLat, photoLon, currentPhoto.locationName) {
+            if (photoLat != null && photoLon != null) {
+                currentPhoto.locationName?.takeIf { it.isNotBlank() }
+                    ?: PhotoMetadataFormatter.formatCoordinates(photoLat, photoLon)
+            } else {
+                null
+            }
+        }
 
         Crossfade(
             targetState = isLandscape,
@@ -520,76 +566,102 @@ fun PhotoViewerScreen(
             label = "viewerBottomChrome",
         ) { landscapeMode ->
             if (!landscapeMode) {
-                Column(modifier = Modifier.fillMaxWidth()) {
-                    // Film, EV & Flash metadata caption under the photo
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 20.dp, vertical = 10.dp),
-                        horizontalAlignment = Alignment.CenterHorizontally,
+                // Film, EV, Flash, Resolution, Shoot Date/Time, and optional Location caption under the photo
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(start = 20.dp, end = 20.dp, top = 10.dp, bottom = 14.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
+                        Text(
+                            text = currentPhoto.filmName,
+                            color = colors.onBackground,
+                            fontSize = 15.sp,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                        Text(
+                            text = evDisplay,
+                            color = if (isAdjustingExposure || abs(displayedEv) >= 0.05f) colors.accent else colors.muted,
+                            fontSize = 13.sp,
+                            fontFamily = FontFamily.Monospace,
+                            fontWeight = FontWeight.Medium,
+                        )
+                        if (currentPhoto.flashStrength >= 0.01f) {
                             Text(
-                                text = currentPhoto.filmName,
-                                color = colors.onBackground,
-                                fontSize = 15.sp,
-                                fontWeight = FontWeight.SemiBold,
-                            )
-                            Text(
-                                text = evDisplay,
-                                color = if (isAdjustingExposure || abs(displayedEv) >= 0.05f) colors.accent else colors.muted,
-                                fontSize = 13.sp,
+                                text = "FLASH ${(currentPhoto.flashStrength * 100f).roundToInt()}%",
+                                color = colors.accent,
+                                fontSize = 12.sp,
                                 fontFamily = FontFamily.Monospace,
                                 fontWeight = FontWeight.Medium,
                             )
-                            if (currentPhoto.flashStrength >= 0.01f) {
-                                Text(
-                                    text = "FLASH ${(currentPhoto.flashStrength * 100f).roundToInt()}%",
-                                    color = colors.accent,
-                                    fontSize = 12.sp,
-                                    fontFamily = FontFamily.Monospace,
-                                    fontWeight = FontWeight.Medium,
-                                )
-                            }
                         }
-                        Spacer(Modifier.height(3.dp))
-                        val hdrBadge = if (currentPhoto.negativeIsHdr) " · 10-bit HDR Negative" else ""
+                    }
+                    Spacer(Modifier.height(3.dp))
+                    val hdrBadge = if (currentPhoto.negativeIsHdr) " · 10-bit HDR Negative" else ""
+                    Text(
+                        text = "${currentPhoto.width}×${currentPhoto.height} (${"%.1f".format(mp)} MP)$hdrBadge",
+                        color = colors.muted,
+                        fontSize = 11.sp,
+                        fontFamily = FontFamily.Monospace,
+                    )
+                    Spacer(Modifier.height(4.dp))
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Outlined.DateRange,
+                            contentDescription = "Shoot date and time",
+                            tint = colors.muted,
+                            modifier = Modifier.size(13.dp),
+                        )
                         Text(
-                            text = "${currentPhoto.width}×${currentPhoto.height} (${"%.1f".format(mp)} MP)$hdrBadge",
+                            text = shootDateTime,
                             color = colors.muted,
                             fontSize = 11.sp,
                             fontFamily = FontFamily.Monospace,
                         )
                     }
-
-                    // Minimal bottom actions: Share | Delete (exposure is adjusted by holding directly on the photo)
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 24.dp, vertical = 12.dp)
-                            .graphicsLayer { alpha = actionsAlpha },
-                        horizontalArrangement = Arrangement.SpaceEvenly,
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        ViewerActionButton(
-                            icon = Icons.Outlined.Share,
-                            label = "Share",
-                            onClick = sharePhoto,
-                        )
-                        ViewerActionButton(
-                            icon = Icons.Outlined.Delete,
-                            label = "Delete",
-                            danger = true,
-                            onClick = { confirmDelete = true },
-                        )
+                    if (hasLocation && locationLabel != null) {
+                        Spacer(Modifier.height(5.dp))
+                        Row(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(8.dp))
+                                .clickable {
+                                    openLocationInMaps(
+                                        context = context,
+                                        latitude = photoLat!!,
+                                        longitude = photoLon!!,
+                                        label = currentPhoto.locationName,
+                                    )
+                                }
+                                .padding(horizontal = 8.dp, vertical = 3.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Outlined.LocationOn,
+                                contentDescription = "Photo location",
+                                tint = colors.accent,
+                                modifier = Modifier.size(14.dp),
+                            )
+                            Text(
+                                text = locationLabel,
+                                color = colors.onBackground.copy(alpha = 0.85f),
+                                fontSize = 12.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
                     }
                 }
             } else {
                 // Landscape side rail occupying the original bottom area:
-                // rotated upright with wrapped description at top and compact Share (top) / Delete (bottom) tiles below.
+                // rotated upright showing centered metadata (Share & Delete remain in the top-right bar).
                 val railWidth = 112.dp
                 BoxWithConstraints(
                     modifier = Modifier
@@ -605,87 +677,121 @@ fun PhotoViewerScreen(
                             .graphicsLayer { rotationZ = landscapeRailAngle.value }
                             .padding(horizontal = 10.dp, vertical = 16.dp),
                         horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.SpaceBetween,
+                        verticalArrangement = Arrangement.Center,
                     ) {
-                        // Compact wrapped description block
-                        Column(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalAlignment = Alignment.CenterHorizontally,
-                        ) {
+                        Text(
+                            text = currentPhoto.filmName,
+                            color = colors.onBackground,
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            textAlign = TextAlign.Center,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        Spacer(Modifier.height(4.dp))
+                        Text(
+                            text = evDisplay,
+                            color = if (isAdjustingExposure || abs(displayedEv) >= 0.05f) colors.accent else colors.muted,
+                            fontSize = 12.sp,
+                            fontFamily = FontFamily.Monospace,
+                            fontWeight = FontWeight.Medium,
+                            textAlign = TextAlign.Center,
+                        )
+                        if (currentPhoto.flashStrength >= 0.01f) {
+                            Spacer(Modifier.height(2.dp))
                             Text(
-                                text = currentPhoto.filmName,
-                                color = colors.onBackground,
-                                fontSize = 13.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                textAlign = TextAlign.Center,
-                                maxLines = 2,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                            Spacer(Modifier.height(4.dp))
-                            Text(
-                                text = evDisplay,
-                                color = if (isAdjustingExposure || abs(displayedEv) >= 0.05f) colors.accent else colors.muted,
-                                fontSize = 12.sp,
+                                text = "FLASH ${(currentPhoto.flashStrength * 100f).roundToInt()}%",
+                                color = colors.accent,
+                                fontSize = 11.sp,
                                 fontFamily = FontFamily.Monospace,
                                 fontWeight = FontWeight.Medium,
                                 textAlign = TextAlign.Center,
                             )
-                            if (currentPhoto.flashStrength >= 0.01f) {
-                                Spacer(Modifier.height(2.dp))
-                                Text(
-                                    text = "FLASH ${(currentPhoto.flashStrength * 100f).roundToInt()}%",
-                                    color = colors.accent,
-                                    fontSize = 11.sp,
-                                    fontFamily = FontFamily.Monospace,
-                                    fontWeight = FontWeight.Medium,
-                                    textAlign = TextAlign.Center,
-                                )
-                            }
-                            Spacer(Modifier.height(6.dp))
-                            Text(
-                                text = "${currentPhoto.width}×${currentPhoto.height}",
-                                color = colors.muted,
-                                fontSize = 10.sp,
-                                fontFamily = FontFamily.Monospace,
-                                textAlign = TextAlign.Center,
-                            )
-                            Text(
-                                text = "${"%.1f".format(mp)} MP",
-                                color = colors.muted,
-                                fontSize = 10.sp,
-                                fontFamily = FontFamily.Monospace,
-                                textAlign = TextAlign.Center,
-                            )
-                            if (currentPhoto.negativeIsHdr) {
-                                Text(
-                                    text = "10-bit HDR",
-                                    color = colors.muted,
-                                    fontSize = 10.sp,
-                                    fontFamily = FontFamily.Monospace,
-                                    textAlign = TextAlign.Center,
-                                )
-                            }
                         }
-
-                        // Compact vertical tiles stacked up-and-down: Share on top, Delete below
-                        Column(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .graphicsLayer { alpha = actionsAlpha },
-                            verticalArrangement = Arrangement.spacedBy(10.dp),
-                            horizontalAlignment = Alignment.CenterHorizontally,
+                        Spacer(Modifier.height(6.dp))
+                        Text(
+                            text = "${currentPhoto.width}×${currentPhoto.height}",
+                            color = colors.muted,
+                            fontSize = 10.sp,
+                            fontFamily = FontFamily.Monospace,
+                            textAlign = TextAlign.Center,
+                        )
+                        Text(
+                            text = "${"%.1f".format(mp)} MP",
+                            color = colors.muted,
+                            fontSize = 10.sp,
+                            fontFamily = FontFamily.Monospace,
+                            textAlign = TextAlign.Center,
+                        )
+                        if (currentPhoto.negativeIsHdr) {
+                            Text(
+                                text = "10-bit HDR",
+                                color = colors.muted,
+                                fontSize = 10.sp,
+                                fontFamily = FontFamily.Monospace,
+                                textAlign = TextAlign.Center,
+                            )
+                        }
+                        Spacer(Modifier.height(8.dp))
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(3.dp),
                         ) {
-                            CompactViewerActionTile(
-                                icon = Icons.Outlined.Share,
-                                label = "Share",
-                                onClick = sharePhoto,
+                            Icon(
+                                imageVector = Icons.Outlined.DateRange,
+                                contentDescription = "Shoot date and time",
+                                tint = colors.muted,
+                                modifier = Modifier.size(11.dp),
                             )
-                            CompactViewerActionTile(
-                                icon = Icons.Outlined.Delete,
-                                label = "Delete",
-                                danger = true,
-                                onClick = { confirmDelete = true },
+                            Text(
+                                text = shootDate,
+                                color = colors.muted,
+                                fontSize = 10.sp,
+                                fontFamily = FontFamily.Monospace,
                             )
+                        }
+                        Text(
+                            text = shootTime,
+                            color = colors.muted,
+                            fontSize = 10.sp,
+                            fontFamily = FontFamily.Monospace,
+                            textAlign = TextAlign.Center,
+                        )
+                        if (hasLocation && locationLabel != null) {
+                            Spacer(Modifier.height(8.dp))
+                            Row(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .clickable {
+                                        openLocationInMaps(
+                                            context = context,
+                                            latitude = photoLat!!,
+                                            longitude = photoLon!!,
+                                            label = currentPhoto.locationName,
+                                        )
+                                    }
+                                    .padding(horizontal = 4.dp, vertical = 3.dp),
+                                verticalAlignment = Alignment.Top,
+                                horizontalArrangement = Arrangement.spacedBy(3.dp),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Outlined.LocationOn,
+                                    contentDescription = "Photo location",
+                                    tint = colors.accent,
+                                    modifier = Modifier
+                                        .padding(top = 1.dp)
+                                        .size(12.dp),
+                                )
+                                Text(
+                                    text = locationLabel,
+                                    color = colors.onBackground.copy(alpha = 0.85f),
+                                    fontSize = 10.sp,
+                                    lineHeight = 13.sp,
+                                    textAlign = TextAlign.Start,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
                         }
                     }
                 }
@@ -718,68 +824,25 @@ fun PhotoViewerScreen(
     }
 }
 
-@Composable
-private fun ViewerActionButton(
-    icon: ImageVector,
-    label: String,
-    danger: Boolean = false,
-    onClick: () -> Unit,
+private fun openLocationInMaps(
+    context: android.content.Context,
+    latitude: Double,
+    longitude: Double,
+    label: String?,
 ) {
-    val colors = PotatoTheme.colors
-    val shape = RoundedCornerShape(16.dp)
-    val tint = if (danger) colors.danger else colors.onBackground
-    Row(
-        modifier = Modifier
-            .clip(shape)
-            .background(colors.surface)
-            .border(1.dp, colors.muted.copy(alpha = 0.25f), shape)
-            .clickable(onClick = onClick)
-            .padding(horizontal = 20.dp, vertical = 10.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(6.dp),
-    ) {
-        Icon(
-            imageVector = icon,
-            contentDescription = label,
-            tint = tint,
-        )
-        Text(text = label, color = tint, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+    val coords = String.format(Locale.US, "%.6f,%.6f", latitude, longitude)
+    val query = if (!label.isNullOrBlank()) {
+        "$coords(${Uri.encode(label)})"
+    } else {
+        coords
     }
-}
-
-@Composable
-private fun CompactViewerActionTile(
-    icon: ImageVector,
-    label: String,
-    danger: Boolean = false,
-    onClick: () -> Unit,
-) {
-    val colors = PotatoTheme.colors
-    val shape = RoundedCornerShape(14.dp)
-    val tint = if (danger) colors.danger else colors.onBackground
-    Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clip(shape)
-            .background(colors.surface)
-            .border(1.dp, colors.muted.copy(alpha = 0.25f), shape)
-            .clickable(onClick = onClick)
-            .padding(horizontal = 8.dp, vertical = 10.dp),
-        horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.spacedBy(4.dp),
-    ) {
-        Icon(
-            imageVector = icon,
-            contentDescription = label,
-            tint = tint,
-            modifier = Modifier.size(20.dp),
-        )
-        Text(
-            text = label,
-            color = tint,
-            fontSize = 11.sp,
-            fontWeight = FontWeight.Medium,
-            maxLines = 1,
-        )
+    val geoUri = Uri.parse("geo:$coords?q=$query")
+    val opened = runCatching {
+        context.startActivity(Intent(Intent.ACTION_VIEW, geoUri))
+        true
+    }.getOrDefault(false)
+    if (!opened) {
+        val webUri = Uri.parse("https://maps.google.com/?q=$coords")
+        runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, webUri)) }
     }
 }
