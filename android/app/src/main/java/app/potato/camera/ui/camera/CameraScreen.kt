@@ -677,7 +677,7 @@ fun CameraScreen(vm: CameraViewModel) {
                 enabled = camState is CameraController.State.Ready && !vm.shutterBusy,
                 modifier = Modifier.align(Alignment.Center),
                 onClick = {
-                    view.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+                    view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
                     vm.shoot()
                 },
             )
@@ -710,6 +710,7 @@ fun CameraScreen(vm: CameraViewModel) {
             onFlashEffectChange = { vm.updateFlashEffectEnabled(it) },
             onFlashEffectStrengthChange = { vm.updateFlashEffectStrength(it) },
             onShutterSoundChange = { vm.updateShutterSound(it) },
+            onShutterSoundPresetSelect = { vm.updateShutterSoundPreset(it) },
             onShowGridChange = { vm.updateShowGrid(it) },
             onSaveLocationChange = { wantEnabled ->
                 if (!wantEnabled) {

@@ -9,6 +9,7 @@ import androidx.datastore.preferences.preferencesDataStore
 import app.potato.camera.camera.PhotoRatio
 import app.potato.camera.camera.Quality
 import app.potato.camera.ui.theme.ThemeMode
+import app.potato.camera.util.ShutterSoundPreset
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
 
@@ -18,6 +19,7 @@ data class UserSettings(
     val themeMode: ThemeMode = ThemeMode.DARK,
     val quality: Quality = Quality.MAX,
     val shutterSound: Boolean = true,
+    val shutterSoundPreset: ShutterSoundPreset = ShutterSoundPreset.DEFAULT,
     val showGrid: Boolean = false,
     val saveLocation: Boolean = false,
     val flashEffectEnabled: Boolean = true,
@@ -31,6 +33,7 @@ class SettingsRepository(private val context: Context) {
     private val keyThemeMode = stringPreferencesKey("theme_mode")
     private val keyQuality = stringPreferencesKey("quality")
     private val keyShutterSound = booleanPreferencesKey("shutter_sound")
+    private val keyShutterSoundPreset = stringPreferencesKey("shutter_sound_preset")
     private val keyShowGrid = booleanPreferencesKey("show_grid")
     private val keySaveLocation = booleanPreferencesKey("save_location")
     private val keyFlashEffectEnabled = booleanPreferencesKey("flash_effect_enabled")
@@ -47,6 +50,7 @@ class SettingsRepository(private val context: Context) {
             themeMode = ThemeMode.fromRaw(prefs[keyThemeMode]),
             quality = q,
             shutterSound = prefs[keyShutterSound] ?: true,
+            shutterSoundPreset = ShutterSoundPreset.fromRaw(prefs[keyShutterSoundPreset]),
             showGrid = prefs[keyShowGrid] ?: false,
             saveLocation = prefs[keySaveLocation] ?: false,
             flashEffectEnabled = prefs[keyFlashEffectEnabled] ?: true,
@@ -66,6 +70,10 @@ class SettingsRepository(private val context: Context) {
 
     suspend fun setShutterSound(enabled: Boolean) {
         context.dataStore.edit { it[keyShutterSound] = enabled }
+    }
+
+    suspend fun setShutterSoundPreset(preset: ShutterSoundPreset) {
+        context.dataStore.edit { it[keyShutterSoundPreset] = preset.name }
     }
 
     suspend fun setShowGrid(enabled: Boolean) {

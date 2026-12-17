@@ -26,9 +26,13 @@ import app.potato.camera.ui.theme.ThemeMode
 import app.potato.camera.util.AnalogShutterAudio
 import app.potato.camera.util.LocationHelper
 import app.potato.camera.util.OrientationTracker
+import app.potato.camera.util.ShutterHaptics
+import app.potato.camera.util.ShutterSoundPreset
 import app.potato.camera.util.StorageGuard
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.collectLatest
@@ -116,6 +120,10 @@ class CameraViewModel(app: Application) : AndroidViewModel(app) {
     private var autoRotateEnabled: Boolean = false
 
     private val shutterAudio = AnalogShutterAudio()
+    private val shutterHaptics = ShutterHaptics(app)
+    private var auditionJob: Job? = null
+    @Volatile
+    private var lastPreparedShutterPreset: ShutterSoundPreset? = null
 
     init {
         viewModelScope.launch {
@@ -140,6 +148,13 @@ class CameraViewModel(app: Application) : AndroidViewModel(app) {
                 if (aspectRatio != s.aspectRatio) {
                     aspectRatio = s.aspectRatio
                 }
+                if (s.shutterSound && lastPreparedShutterPreset != s.shutterSoundPreset) {
+                    lastPreparedShutterPreset = s.shutterSoundPreset
+                    val presetToPrepare = s.shutterSoundPreset
+                    viewModelScope.launch(Dispatchers.Default) {
+                        shutterAudio.prepare(presetToPrepare)
+                    }
+                }
                 if (s.saveLocation && locationHelper.hasPermission()) {
                     locationHelper.startIfPermitted()
                 } else {
@@ -159,6 +174,9 @@ class CameraViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun onStop() {
+        auditionJob?.cancel()
+        shutterAudio.stop()
+        shutterHaptics.cancel()
         controller?.stop()
         locationHelper.stop()
     }
@@ -253,7 +271,32 @@ class CameraViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun updateShutterSound(enabled: Boolean) {
+        if (!enabled) {
+            auditionJob?.cancel()
+            shutterAudio.stop()
+            shutterHaptics.cancel()
+        }
         viewModelScope.launch { settingsRepo.setShutterSound(enabled) }
+    }
+
+    fun updateShutterSoundPreset(preset: ShutterSoundPreset) {
+        if (settings.value.shutterSoundPreset != preset) {
+            viewModelScope.launch { settingsRepo.setShutterSoundPreset(preset) }
+        }
+        auditionShutterPreset(preset)
+    }
+
+    fun auditionShutterPreset(preset: ShutterSoundPreset) {
+        auditionJob?.cancel()
+        shutterHaptics.cancel()
+        auditionJob = viewModelScope.launch(Dispatchers.Default) {
+            shutterAudio.prepare(preset)
+            if (isActive) {
+                lastPreparedShutterPreset = preset
+                shutterAudio.play(preset)
+            }
+        }
+        shutterHaptics.play(preset)
     }
 
     fun updateShowGrid(enabled: Boolean) {
@@ -310,6 +353,7 @@ class CameraViewModel(app: Application) : AndroidViewModel(app) {
         shutterBusy = true
         val curSettings = settings.value
         val playSound = curSettings.shutterSound
+        val shotShutterPreset = curSettings.shutterSoundPreset
         val shotQuality = curSettings.quality
         val shotAspectRatio = aspectRatio
         val shotFlashStrength = if (curSettings.flashEffectEnabled) curSettings.flashEffectStrength else 0f
@@ -321,7 +365,8 @@ class CameraViewModel(app: Application) : AndroidViewModel(app) {
             try {
                 val image = c.capture(
                     onShutterFiring = {
-                        if (playSound) shutterAudio.play()
+                        if (playSound) shutterAudio.play(shotShutterPreset)
+                        shutterHaptics.play(shotShutterPreset)
                         viewModelScope.launch(Dispatchers.Main.immediate) {
                             shotCounter++
                         }
@@ -429,9 +474,11 @@ class CameraViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     override fun onCleared() {
+        auditionJob?.cancel()
         locationHelper.stop()
         controller?.release()
         shutterAudio.release()
+        shutterHaptics.cancel()
         repository.close()
     }
 

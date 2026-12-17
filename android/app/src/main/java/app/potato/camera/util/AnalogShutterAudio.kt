@@ -3,37 +3,109 @@ package app.potato.camera.util
 import android.media.AudioAttributes
 import android.media.AudioFormat
 import android.media.AudioTrack
-import kotlin.math.PI
-import kotlin.math.exp
-import kotlin.math.sin
-import kotlin.random.Random
+import java.util.concurrent.ConcurrentHashMap
 
 /**
- * Synthesizes an authentic mechanical leaf-shutter click + subtle film-advance winding sound in PCM16.
- * Zero external audio assets required, low latency (`MODE_STATIC`), and respects the Shutter Sound setting.
+ * Low-latency mechanical shutter audio player supporting multiple [ShutterSoundPreset] profiles.
+ *
+ * Caches synthesized PCM16 buffers in memory (~272 KB total across all 7 presets) while keeping
+ * only a single active `AudioTrack.MODE_STATIC` instance alive at a time so AudioFlinger mixer
+ * tracks are never leaked or exhausted.
  */
-class AnalogShutterAudio {
-    private val sampleRate = 44100
-    private val pcmSamples: ShortArray = buildShutterAndWindPcm()
-    private var track: AudioTrack? = runCatching { createStaticTrack(pcmSamples) }.getOrNull()
+class AnalogShutterAudio(
+    private val source: ShutterSoundSource = SynthesizedShutterSoundSource(),
+    private val sampleRate: Int = ShutterSoundSource.DEFAULT_SAMPLE_RATE,
+) {
+    private val pcmCache = ConcurrentHashMap<ShutterSoundPreset, ShortArray>()
+    private val trackLock = Any()
 
-    fun play() {
-        val t = track ?: return
-        runCatching {
-            if (t.playState == AudioTrack.PLAYSTATE_PLAYING) {
-                t.stop()
+    private var activePreset: ShutterSoundPreset? = null
+    private var track: AudioTrack? = null
+    private var released = false
+
+    /**
+     * Pre-synthesizes PCM and prepares the static [AudioTrack] for [preset] so capture-time
+     * playback has sub-millisecond latency. Safe to call from a background thread.
+     */
+    fun prepare(preset: ShutterSoundPreset) {
+        val samples = getOrLoadPcm(preset)
+        synchronized(trackLock) {
+            if (released) return
+            if (activePreset == preset && track != null) return
+            swapTrackLocked(preset, samples)
+        }
+    }
+
+    /**
+     * Plays [preset] immediately. Reuses the prepared static [AudioTrack] when [preset] is
+     * already active, or swaps cleanly when auditioning another camera in Settings.
+     */
+    fun play(preset: ShutterSoundPreset = ShutterSoundPreset.DEFAULT) {
+        val samples = getOrLoadPcm(preset)
+        synchronized(trackLock) {
+            if (released) return
+            if (activePreset != preset || track == null) {
+                swapTrackLocked(preset, samples)
             }
-            t.reloadStaticData()
-            t.play()
+            val t = track ?: return
+            runCatching {
+                if (t.playState != AudioTrack.PLAYSTATE_STOPPED) {
+                    t.stop()
+                }
+                t.reloadStaticData()
+                t.play()
+            }
+        }
+    }
+
+    /**
+     * Stops any currently playing shutter sound (e.g., when muting Shutter Sound or backgrounding)
+     * without discarding the prepared static track or cached PCM buffers.
+     */
+    fun stop() {
+        synchronized(trackLock) {
+            if (released) return
+            runCatching {
+                track?.let { t ->
+                    if (t.playState != AudioTrack.PLAYSTATE_STOPPED) {
+                        t.stop()
+                    }
+                }
+            }
         }
     }
 
     fun release() {
-        runCatching { track?.release() }
-        track = null
+        synchronized(trackLock) {
+            released = true
+            releaseTrackLocked()
+        }
     }
 
-    private fun createStaticTrack(samples: ShortArray): AudioTrack {
+    private fun getOrLoadPcm(preset: ShutterSoundPreset): ShortArray =
+        pcmCache.computeIfAbsent(preset) { source.loadPcm16(it, sampleRate) }
+
+    private fun swapTrackLocked(preset: ShutterSoundPreset, samples: ShortArray) {
+        releaseTrackLocked()
+        track = runCatching { createStaticTrack(samples) }.getOrNull()
+        activePreset = if (track != null) preset else null
+    }
+
+    private fun releaseTrackLocked() {
+        runCatching {
+            track?.let { prev ->
+                if (prev.playState != AudioTrack.PLAYSTATE_STOPPED) {
+                    prev.stop()
+                }
+                prev.release()
+            }
+        }
+        track = null
+        activePreset = null
+    }
+
+    private fun createStaticTrack(samples: ShortArray): AudioTrack? {
+        if (samples.isEmpty()) return null
         val attrs = AudioAttributes.Builder()
             .setUsage(AudioAttributes.USAGE_ASSISTANCE_SONIFICATION)
             .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
@@ -43,58 +115,23 @@ class AnalogShutterAudio {
             .setSampleRate(sampleRate)
             .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
             .build()
-        return AudioTrack.Builder()
+        val built = AudioTrack.Builder()
             .setAudioAttributes(attrs)
             .setAudioFormat(format)
             .setTransferMode(AudioTrack.MODE_STATIC)
             .setBufferSizeInBytes(samples.size * 2)
             .build()
-            .apply { write(samples, 0, samples.size) }
-    }
 
-    private fun buildShutterAndWindPcm(): ShortArray {
-        // Total 520 ms: [0..18ms] blade open click, [26..55ms] blade close thud, [140..500ms] soft ratchet film wind
-        val totalSamples = (sampleRate * 0.52).toInt()
-        val out = ShortArray(totalSamples)
-        val rng = Random(1976)
-
-        for (i in 0 until totalSamples) {
-            val t = i.toDouble() / sampleRate
-            var v = 0.0
-
-            // 1. Leaf-shutter opening snap at t = 0
-            if (t < 0.022) {
-                val env = exp(-t * 260.0)
-                val body = sin(2.0 * PI * 1450.0 * t) * 0.45 + sin(2.0 * PI * 620.0 * t) * 0.35
-                val transient = (rng.nextDouble() * 2.0 - 1.0) * 0.65
-                v += (body + transient) * env * 0.85
-            }
-
-            // 2. Second curtain / blade closing dampened thud at t = 28 ms
-            if (t >= 0.028 && t < 0.068) {
-                val dt = t - 0.028
-                val env = exp(-dt * 190.0)
-                val body = sin(2.0 * PI * 420.0 * dt) * 0.55 + sin(2.0 * PI * 980.0 * dt) * 0.25
-                val transient = (rng.nextDouble() * 2.0 - 1.0) * 0.45
-                v += (body + transient) * env * 0.72
-            }
-
-            // 3. Soft mechanical film-advance gear ratchet ticks (140 ms .. 490 ms)
-            if (t >= 0.14 && t < 0.49) {
-                val dt = t - 0.14
-                // ~26 ratchet teeth/sec accelerating slightly then settling
-                val toothPhase = (dt * 28.0) % 1.0
-                val toothTime = toothPhase / 28.0
-                if (toothTime < 0.008) {
-                    val env = exp(-toothTime * 520.0) * (1.0 - (dt / 0.36).coerceIn(0.0, 1.0) * 0.35)
-                    val tick = sin(2.0 * PI * 2100.0 * toothTime) * 0.4 + (rng.nextDouble() * 2.0 - 1.0) * 0.5
-                    v += tick * env * 0.16
-                }
-            }
-
-            val clamped = v.coerceIn(-0.98, 0.98)
-            out[i] = (clamped * Short.MAX_VALUE).toInt().toShort()
+        if (built.state != AudioTrack.STATE_INITIALIZED) {
+            runCatching { built.release() }
+            return null
         }
-        return out
+
+        val written = built.write(samples, 0, samples.size)
+        if (written <= 0) {
+            runCatching { built.release() }
+            return null
+        }
+        return built
     }
 }

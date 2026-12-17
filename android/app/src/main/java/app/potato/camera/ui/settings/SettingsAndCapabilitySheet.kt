@@ -6,13 +6,17 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -35,8 +39,10 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import app.potato.camera.camera.CameraController
@@ -46,6 +52,7 @@ import app.potato.camera.camera.label
 import app.potato.camera.data.UserSettings
 import app.potato.camera.ui.theme.PotatoTheme
 import app.potato.camera.ui.theme.ThemeMode
+import app.potato.camera.util.ShutterSoundPreset
 import kotlin.math.roundToInt
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -57,6 +64,7 @@ fun SettingsAndCapabilitySheet(
     onFlashEffectChange: (Boolean) -> Unit,
     onFlashEffectStrengthChange: (Float) -> Unit,
     onShutterSoundChange: (Boolean) -> Unit,
+    onShutterSoundPresetSelect: (ShutterSoundPreset) -> Unit,
     onShowGridChange: (Boolean) -> Unit,
     onSaveLocationChange: (Boolean) -> Unit,
     profile: CameraProfile?,
@@ -199,13 +207,23 @@ fun SettingsAndCapabilitySheet(
             }
             HorizontalDivider(color = colors.muted.copy(alpha = 0.16f))
 
-            // 4. Shutter sound on/off
+            // 4. Shutter sound on/off + inline camera shutter picker & live audition
             SettingToggleRow(
                 title = "Shutter Sound",
-                subtitle = "Mechanical leaf shutter & film-wind audio",
+                subtitle = if (settings.shutterSound) {
+                    "${settings.shutterSoundPreset.displayName} · ${settings.shutterSoundPreset.subtitle}"
+                } else {
+                    "Mechanical shutter audio off"
+                },
                 checked = settings.shutterSound,
                 onCheckedChange = onShutterSoundChange,
             )
+            AnimatedVisibility(visible = settings.shutterSound) {
+                ShutterPresetPicker(
+                    selectedPreset = settings.shutterSoundPreset,
+                    onSelect = onShutterSoundPresetSelect,
+                )
+            }
             HorizontalDivider(color = colors.muted.copy(alpha = 0.16f))
 
             // 5. Grid lines on/off
@@ -298,6 +316,177 @@ fun SettingsAndCapabilitySheet(
 
             Spacer(Modifier.height(26.dp))
         }
+    }
+}
+
+@Composable
+private fun ShutterPresetPicker(
+    selectedPreset: ShutterSoundPreset,
+    onSelect: (ShutterSoundPreset) -> Unit,
+) {
+    val colors = PotatoTheme.colors
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(bottom = 14.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                text = "Camera Shutter",
+                color = colors.muted,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Medium,
+            )
+            Text(
+                text = "TAP TO PREVIEW",
+                color = colors.accent,
+                fontSize = 10.sp,
+                fontWeight = FontWeight.SemiBold,
+                fontFamily = FontFamily.Monospace,
+                letterSpacing = 0.8.sp,
+            )
+        }
+
+        // Full-width card for Potato's original default sound
+        ShutterPresetCard(
+            preset = ShutterSoundPreset.DEFAULT,
+            selected = selectedPreset == ShutterSoundPreset.DEFAULT,
+            compact = false,
+            onClick = { onSelect(ShutterSoundPreset.DEFAULT) },
+            modifier = Modifier.fillMaxWidth(),
+        )
+
+        // Symmetrical 2×3 grid for the 6 iconic film camera brands
+        ShutterSoundPreset.CAMERA_BRANDS.chunked(2).forEach { pair ->
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                pair.forEach { preset ->
+                    ShutterPresetCard(
+                        preset = preset,
+                        selected = selectedPreset == preset,
+                        compact = true,
+                        onClick = { onSelect(preset) },
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+                if (pair.size == 1) {
+                    Spacer(Modifier.weight(1f))
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ShutterPresetCard(
+    preset: ShutterSoundPreset,
+    selected: Boolean,
+    compact: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val colors = PotatoTheme.colors
+    val shape = RoundedCornerShape(10.dp)
+    val backgroundColor = if (selected) {
+        colors.accentFill.copy(alpha = if (colors.isDark) 0.16f else 0.14f)
+    } else {
+        colors.sheetControlSurface
+    }
+    val borderColor = if (selected) {
+        colors.accent
+    } else {
+        colors.muted.copy(alpha = 0.28f)
+    }
+
+    Column(
+        modifier = modifier
+            .clip(shape)
+            .background(backgroundColor)
+            .border(
+                width = if (selected) 1.5.dp else 1.dp,
+                color = borderColor,
+                shape = shape,
+            )
+            .selectable(
+                selected = selected,
+                role = Role.RadioButton,
+                onClick = onClick,
+            )
+            .padding(horizontal = 11.dp, vertical = 9.dp),
+    ) {
+        if (compact) {
+            // Stack format tag above camera name so longer names ("Hasselblad 500C/M") never clip on 360dp screens
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = preset.formatTag,
+                    color = if (selected) colors.accent else colors.muted,
+                    fontSize = 10.sp,
+                    fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                    fontFamily = FontFamily.Monospace,
+                    maxLines = 1,
+                )
+                if (selected) {
+                    Box(
+                        modifier = Modifier
+                            .size(6.dp)
+                            .clip(CircleShape)
+                            .background(colors.accent),
+                    )
+                }
+            }
+            Spacer(Modifier.height(3.dp))
+            Text(
+                text = preset.displayName,
+                color = colors.onBackground,
+                fontSize = 13.sp,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        } else {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = preset.displayName,
+                    color = colors.onBackground,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f).padding(end = 6.dp),
+                )
+                Text(
+                    text = preset.formatTag,
+                    color = if (selected) colors.accent else colors.muted,
+                    fontSize = 10.sp,
+                    fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                    fontFamily = FontFamily.Monospace,
+                    maxLines = 1,
+                )
+            }
+        }
+        Spacer(Modifier.height(2.dp))
+        Text(
+            text = preset.subtitle,
+            color = colors.muted,
+            fontSize = 11.sp,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
     }
 }
 
