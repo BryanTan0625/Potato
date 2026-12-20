@@ -1,5 +1,7 @@
 package app.potato.camera.ui.components
 
+import app.potato.camera.CameraViewModel
+import app.potato.camera.ui.camera.formatTimer
 import app.potato.camera.ui.camera.isDoubleTap
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -163,5 +165,30 @@ class RulerScaleTest {
         assertTrue(isDoubleTap(lastTapUpMs = 1000L, currentDownMs = 1300L))
         // Past timeout (> 300 ms)
         assertFalse(isDoubleTap(lastTapUpMs = 1000L, currentDownMs = 1301L))
+    }
+
+    @Test
+    fun `timer ruler scale snaps to whole seconds from OFF to 10s and formats cleanly`() {
+        val timerScale = RulerScale(
+            min = 0f,
+            max = CameraViewModel.MAX_TIMER_SECONDS.toFloat(),
+            step = 1f,
+            defaultValue = 0f,
+        )
+        assertTrue(timerScale.isValid)
+        assertEquals(0f, timerScale.snap(-1f), 1e-4f)
+        assertEquals(3f, timerScale.snap(2.6f), 1e-4f)
+        assertEquals(10f, timerScale.snap(12f), 1e-4f)
+
+        // Crossing back to OFF (0s) triggers default accent tick without double-firing
+        assertTrue(timerScale.crossedDefault(1f, 0f))
+        assertFalse(timerScale.crossedDefault(0f, 1f))
+        assertFalse(timerScale.crossedDefault(0f, 0f))
+
+        assertEquals("OFF", formatTimer(0))
+        assertEquals("OFF", formatTimer(-2))
+        assertEquals("1s", formatTimer(1))
+        assertEquals("3s", formatTimer(3))
+        assertEquals("10s", formatTimer(10))
     }
 }

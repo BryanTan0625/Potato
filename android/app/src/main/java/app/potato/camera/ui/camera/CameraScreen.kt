@@ -120,8 +120,9 @@ import app.potato.camera.ui.theme.PotatoTheme
 import kotlinx.coroutines.delay
 import uniffi.potato_core.FilmInfo
 import kotlin.math.abs
+import kotlin.math.roundToInt
 
-private enum class ActiveControl { FILTER_GRID, FILTER_STRIP, EV, ZOOM, RATIO }
+private enum class ActiveControl { FILTER_GRID, FILTER_STRIP, TIMER, EV, ZOOM, RATIO }
 
 private const val PILL_HOLD_ENGAGE_MS = 200L
 
@@ -163,9 +164,27 @@ fun CameraScreen(vm: CameraViewModel) {
     BackHandler(enabled = activeControl == ActiveControl.FILTER_GRID) {
         activeControl = null
     }
+    BackHandler(enabled = vm.isCountingDown) {
+        vm.cancelCountdown()
+    }
     var showSettings by remember { mutableStateOf(false) }
     var showBlackout by remember { mutableStateOf(false) }
     var focusPoint by remember { mutableStateOf<FocusPoint?>(null) }
+
+    // Countdown pop animation + second tick haptics
+    val countdownScale = remember { Animatable(1f) }
+    LaunchedEffect(vm.countdownRemaining) {
+        val rem = vm.countdownRemaining
+        if (rem > 0) {
+            activeControl = null
+            view.performHapticFeedback(
+                if (rem == 1) HapticFeedbackConstants.KEYBOARD_TAP
+                else HapticFeedbackConstants.CLOCK_TICK
+            )
+            countdownScale.snapTo(1.24f)
+            countdownScale.animateTo(1f, tween(260))
+        }
+    }
 
     val locationLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
@@ -304,7 +323,10 @@ fun CameraScreen(vm: CameraViewModel) {
                 Spacer(Modifier.size(48.dp))
             }
 
-            IconButton(onClick = { showSettings = true }) {
+            IconButton(onClick = {
+                vm.cancelCountdown()
+                showSettings = true
+            }) {
                 Icon(
                     imageVector = Icons.Outlined.Settings,
                     contentDescription = "Settings",
@@ -458,6 +480,33 @@ fun CameraScreen(vm: CameraViewModel) {
                     }
                 }
 
+                // Centered self-timer countdown badge inside the live viewfinder
+                if (vm.countdownRemaining > 0) {
+                    val badgeShape = RoundedCornerShape(48.dp)
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.Center)
+                            .graphicsLayer {
+                                rotationZ = uiRotation
+                                scaleX = countdownScale.value
+                                scaleY = countdownScale.value
+                            }
+                            .size(96.dp)
+                            .clip(badgeShape)
+                            .background(Color.Black.copy(alpha = 0.50f))
+                            .border(1.5.dp, colors.accent.copy(alpha = 0.82f), badgeShape),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            text = vm.countdownRemaining.toString(),
+                            color = Color(0xFFF7F4EE),
+                            fontSize = 48.sp,
+                            fontWeight = FontWeight.Bold,
+                            fontFamily = FontFamily.Monospace,
+                        )
+                    }
+                }
+
                 // Half-transparent 3×3 filter grid over the live view (opened by tapping the Filter box)
                 androidx.compose.animation.AnimatedVisibility(
                     visible = activeControl == ActiveControl.FILTER_GRID,
@@ -527,6 +576,19 @@ fun CameraScreen(vm: CameraViewModel) {
                                 onSelect = { vm.selectFilm(it) },
                             )
                         }
+                        ActiveControl.TIMER -> {
+                            RulerWheel(
+                                value = vm.timerSeconds.toFloat(),
+                                min = 0f,
+                                max = CameraViewModel.MAX_TIMER_SECONDS.toFloat(),
+                                step = 1f,
+                                defaultValue = 0f,
+                                majorEvery = 5,
+                                onValueChange = { vm.updateTimerSeconds(it.roundToInt()) },
+                                formatValue = { v -> formatTimer(v.roundToInt()) },
+                                modifier = Modifier.padding(horizontal = 16.dp),
+                            )
+                        }
                         ActiveControl.EV -> {
                             if (profile != null && profile.aeCompensationMax > profile.aeCompensationMin) {
                                 RulerWheel(
@@ -570,8 +632,16 @@ fun CameraScreen(vm: CameraViewModel) {
             }
         }
 
-        // 4. Controls above shutter: EV | Zoom | Ratio (Filter moved to bottom-right for single-hand thumb reach)
+        // 4. Controls above shutter: Timer | EV | Zoom | Ratio (Filter moved to bottom-right for single-hand thumb reach)
         val activeFilm = vm.selectedFilm
+        val timerScale = remember {
+            RulerScale(
+                min = 0f,
+                max = CameraViewModel.MAX_TIMER_SECONDS.toFloat(),
+                step = 1f,
+                defaultValue = 0f,
+            )
+        }
         val evScale = remember(profile) {
             if (profile != null && profile.aeCompensationMax > profile.aeCompensationMin) {
                 RulerScale(
@@ -607,10 +677,41 @@ fun CameraScreen(vm: CameraViewModel) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 20.dp, vertical = 6.dp),
-            horizontalArrangement = Arrangement.spacedBy(24.dp, Alignment.CenterHorizontally),
+                .padding(horizontal = 16.dp, vertical = 6.dp),
+            horizontalArrangement = Arrangement.spacedBy(18.dp, Alignment.CenterHorizontally),
             verticalAlignment = Alignment.CenterVertically,
         ) {
+            ControlPill(
+                contentDescription = "Self-timer ${formatTimer(vm.timerSeconds)}",
+                icon = { tint -> TimerIcon(tint = tint) },
+                value = formatTimer(vm.timerSeconds),
+                selected = activeControl == ActiveControl.TIMER,
+                highlighted = vm.timerSeconds > 0,
+                uiRotationDegrees = uiRotation,
+                scrubScale = timerScale,
+                scrubValue = vm.timerSeconds.toFloat(),
+                onScrubStart = {
+                    vm.cancelCountdown()
+                    activeControl = ActiveControl.TIMER
+                },
+                onScrubValueChange = { vm.updateTimerSeconds(it.roundToInt()) },
+                onScrubEnd = { activeControl = null },
+                onDoubleClick = {
+                    vm.cancelCountdown()
+                    val changed = vm.timerSeconds > 0
+                    view.performHapticFeedback(
+                        if (changed) HapticFeedbackConstants.LONG_PRESS
+                        else HapticFeedbackConstants.KEYBOARD_TAP
+                    )
+                    vm.updateTimerSeconds(0)
+                    activeControl = null
+                },
+                onClick = {
+                    vm.cancelCountdown()
+                    view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                    activeControl = if (activeControl == ActiveControl.TIMER) null else ActiveControl.TIMER
+                },
+            )
             ControlPill(
                 contentDescription = "Exposure compensation ${formatEv(vm.ev)}",
                 icon = { tint -> ExposureIcon(tint = tint) },
@@ -736,11 +837,12 @@ fun CameraScreen(vm: CameraViewModel) {
 
             ShutterButton(
                 busy = vm.shutterBusy,
-                enabled = camState is CameraController.State.Ready && !vm.shutterBusy,
+                countingDown = vm.isCountingDown,
+                enabled = camState is CameraController.State.Ready && (!vm.shutterBusy || vm.isCountingDown),
                 modifier = Modifier.align(Alignment.Center),
                 onClick = {
                     view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
-                    vm.shoot()
+                    vm.onShutterPressed()
                 },
             )
 
@@ -998,7 +1100,7 @@ private fun ControlPill(
     ) {
         Column(
             modifier = Modifier
-                .widthIn(min = 56.dp)
+                .widthIn(min = 52.dp)
                 .clip(shape)
                 .background(if (selected) colors.surface else Color.Transparent)
                 .then(
@@ -1009,7 +1111,7 @@ private fun ControlPill(
                     }
                 )
                 .indication(interactionSource, LocalIndication.current)
-                .padding(horizontal = 12.dp, vertical = 6.dp),
+                .padding(horizontal = 10.dp, vertical = 6.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {
             icon(iconTint)
@@ -1029,6 +1131,7 @@ private fun ControlPill(
 @Composable
 private fun ShutterButton(
     busy: Boolean,
+    countingDown: Boolean,
     enabled: Boolean,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
@@ -1055,40 +1158,59 @@ private fun ShutterButton(
     ) {
         Canvas(modifier = Modifier.fillMaxSize()) {
             val ringStroke = 3.dp.toPx()
-            if (busy) {
-                drawCircle(
-                    color = colors.muted.copy(alpha = 0.25f),
-                    style = Stroke(width = ringStroke),
-                )
-                drawArc(
-                    color = colors.accent,
-                    startAngle = angle,
-                    sweepAngle = 110f,
-                    useCenter = false,
-                    style = Stroke(width = ringStroke, cap = StrokeCap.Round),
-                )
-            } else {
-                drawCircle(
-                    color = colors.onBackground,
-                    style = Stroke(width = ringStroke),
-                )
-            }
-            val innerRadius = (size.minDimension / 2f) - 8.dp.toPx()
-            val innerFill = when {
-                !busy -> colors.shutterDisc
-                colors.isDark -> colors.shutterDisc.copy(alpha = 0.35f)
-                else -> colors.surface
-            }
-            drawCircle(
-                color = innerFill,
-                radius = innerRadius,
-            )
-            if (!colors.isDark) {
-                drawCircle(
-                    color = colors.muted.copy(alpha = 0.20f),
-                    radius = innerRadius,
-                    style = Stroke(width = 1.dp.toPx()),
-                )
+            when {
+                countingDown -> {
+                    drawCircle(
+                        color = colors.accent,
+                        style = Stroke(width = ringStroke),
+                    )
+                    val stopSize = 24.dp.toPx()
+                    val topLeft = Offset((size.width - stopSize) * 0.5f, (size.height - stopSize) * 0.5f)
+                    drawRoundRect(
+                        color = colors.danger,
+                        topLeft = topLeft,
+                        size = Size(stopSize, stopSize),
+                        cornerRadius = CornerRadius(6.dp.toPx()),
+                    )
+                }
+                busy -> {
+                    drawCircle(
+                        color = colors.muted.copy(alpha = 0.25f),
+                        style = Stroke(width = ringStroke),
+                    )
+                    drawArc(
+                        color = colors.accent,
+                        startAngle = angle,
+                        sweepAngle = 110f,
+                        useCenter = false,
+                        style = Stroke(width = ringStroke, cap = StrokeCap.Round),
+                    )
+                    val innerRadius = (size.minDimension / 2f) - 8.dp.toPx()
+                    val innerFill = if (colors.isDark) colors.shutterDisc.copy(alpha = 0.35f) else colors.surface
+                    drawCircle(color = innerFill, radius = innerRadius)
+                    if (!colors.isDark) {
+                        drawCircle(
+                            color = colors.muted.copy(alpha = 0.20f),
+                            radius = innerRadius,
+                            style = Stroke(width = 1.dp.toPx()),
+                        )
+                    }
+                }
+                else -> {
+                    drawCircle(
+                        color = colors.onBackground,
+                        style = Stroke(width = ringStroke),
+                    )
+                    val innerRadius = (size.minDimension / 2f) - 8.dp.toPx()
+                    drawCircle(color = colors.shutterDisc, radius = innerRadius)
+                    if (!colors.isDark) {
+                        drawCircle(
+                            color = colors.muted.copy(alpha = 0.20f),
+                            radius = innerRadius,
+                            style = Stroke(width = 1.dp.toPx()),
+                        )
+                    }
+                }
             }
         }
     }
@@ -1146,6 +1268,8 @@ private fun formatEv(v: Float): String {
     if (abs(v) < 0.04f) return "0.0"
     return "%+.1f".format(v)
 }
+
+internal fun formatTimer(seconds: Int): String = if (seconds <= 0) "OFF" else "${seconds}s"
 
 @Composable
 private fun FilterBoxButton(
@@ -1304,6 +1428,73 @@ private fun FilterBoxButton(
                 modifier = Modifier.fillMaxSize(),
             )
         }
+    }
+}
+
+/**
+ * Classic analog camera self-timer / stopwatch icon (20 dp).
+ */
+@Composable
+private fun TimerIcon(
+    tint: Color,
+    modifier: Modifier = Modifier,
+) {
+    Canvas(modifier = modifier.size(20.dp)) {
+        val w = size.width
+        val h = size.height
+        val cx = w * 0.50f
+        val cy = h * 0.57f
+        val r = w * 0.34f
+
+        // Top stopwatch crown cap & stem
+        drawLine(
+            color = tint,
+            start = Offset(w * 0.38f, h * 0.11f),
+            end = Offset(w * 0.62f, h * 0.11f),
+            strokeWidth = 1.55.dp.toPx(),
+            cap = StrokeCap.Round,
+        )
+        drawLine(
+            color = tint,
+            start = Offset(cx, h * 0.11f),
+            end = Offset(cx, cy - r),
+            strokeWidth = 1.45.dp.toPx(),
+            cap = StrokeCap.Round,
+        )
+
+        // Subtle side pusher nub at upper-right (~45°)
+        val pusherIn = r * 0.74f
+        val pusherOut = r * 0.94f
+        drawLine(
+            color = tint,
+            start = Offset(cx + pusherIn, cy - pusherIn),
+            end = Offset(cx + pusherOut, cy - pusherOut),
+            strokeWidth = 1.45.dp.toPx(),
+            cap = StrokeCap.Round,
+        )
+
+        // Dial ring
+        drawCircle(
+            color = tint,
+            radius = r,
+            center = Offset(cx, cy),
+            style = Stroke(width = 1.6.dp.toPx()),
+        )
+
+        // Angled countdown hand (~1:30) + center pivot dot
+        val handLen = r * 0.58f * 0.7071f
+        drawLine(
+            color = tint,
+            start = Offset(cx, cy),
+            end = Offset(cx + handLen, cy - handLen),
+            strokeWidth = 1.55.dp.toPx(),
+            cap = StrokeCap.Round,
+        )
+        drawCircle(
+            color = tint,
+            radius = 1.15.dp.toPx(),
+            center = Offset(cx, cy),
+        )
     }
 }
 

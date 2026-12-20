@@ -90,6 +90,13 @@ class CameraViewModel(app: Application) : AndroidViewModel(app) {
         private set
     var aspectRatio by mutableStateOf(PhotoRatio.DEFAULT)
         private set
+    /** Self-timer delay in seconds (`0` = Off, `1..10`). Starts Off on fresh launch like Flash. */
+    var timerSeconds by mutableIntStateOf(0)
+        private set
+    /** Active self-timer countdown remaining in seconds (`0` when idle). */
+    var countdownRemaining by mutableIntStateOf(0)
+        private set
+    val isCountingDown: Boolean get() = countdownRemaining > 0
     /** Always starts at OFF on every fresh launch to prevent accidental flashes. */
     var flashMode by mutableStateOf(FlashMode.OFF)
         private set
@@ -122,6 +129,7 @@ class CameraViewModel(app: Application) : AndroidViewModel(app) {
     private val shutterAudio = AnalogShutterAudio()
     private val shutterHaptics = ShutterHaptics(app)
     private var auditionJob: Job? = null
+    private var countdownJob: Job? = null
     @Volatile
     private var lastPreparedShutterPreset: ShutterSoundPreset? = null
 
@@ -164,9 +172,15 @@ class CameraViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    fun openGallery() { screen = AppScreen.Gallery }
+    fun openGallery() {
+        cancelCountdown()
+        screen = AppScreen.Gallery
+    }
     fun openCamera() { screen = AppScreen.Camera }
-    fun openViewer(photoId: String) { screen = AppScreen.Viewer(photoId) }
+    fun openViewer(photoId: String) {
+        cancelCountdown()
+        screen = AppScreen.Viewer(photoId)
+    }
 
     fun onSurfaceTexture(st: SurfaceTexture) {
         controller?.start(st)
@@ -174,6 +188,7 @@ class CameraViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun onStop() {
+        cancelCountdown()
         auditionJob?.cancel()
         shutterAudio.stop()
         shutterHaptics.cancel()
@@ -228,6 +243,54 @@ class CameraViewModel(app: Application) : AndroidViewModel(app) {
     fun updateZoom(value: Float) {
         zoom = value
         controller?.setZoom(value)
+    }
+
+    fun updateTimerSeconds(seconds: Int) {
+        timerSeconds = seconds.coerceIn(0, MAX_TIMER_SECONDS)
+    }
+
+    fun cancelCountdown() {
+        countdownJob?.cancel()
+        countdownJob = null
+        countdownRemaining = 0
+    }
+
+    /**
+     * Unified shutter button entrypoint:
+     * - Cancels an active countdown if one is running.
+     * - Fires immediately when [timerSeconds] is 0.
+     * - Runs a 1-second tick countdown and then calls [shoot] when [timerSeconds] > 0.
+     */
+    fun onShutterPressed() {
+        if (isCountingDown) {
+            cancelCountdown()
+            return
+        }
+        val delaySec = timerSeconds
+        if (delaySec <= 0) {
+            shoot()
+            return
+        }
+        if (controller == null || selectedFilm == null || shutterBusy) return
+        if (!StorageGuard.hasEnoughSpace(getApplication())) {
+            message = "Low storage space — free at least 80 MB to shoot"
+            return
+        }
+        countdownJob = viewModelScope.launch {
+            try {
+                for (sec in delaySec downTo 1) {
+                    countdownRemaining = sec
+                    delay(1000L)
+                }
+                countdownRemaining = 0
+                countdownJob = null
+                shoot()
+            } finally {
+                if (countdownRemaining != 0) {
+                    countdownRemaining = 0
+                }
+            }
+        }
     }
 
     fun selectAspectRatio(ratio: PhotoRatio) {
@@ -474,6 +537,7 @@ class CameraViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     override fun onCleared() {
+        cancelCountdown()
         auditionJob?.cancel()
         locationHelper.stop()
         controller?.release()
@@ -485,5 +549,6 @@ class CameraViewModel(app: Application) : AndroidViewModel(app) {
     companion object {
         private const val TAG = "PotatoVM"
         const val MIN_SHOT_INTERVAL_MS = 1500L
+        const val MAX_TIMER_SECONDS = 10
     }
 }
