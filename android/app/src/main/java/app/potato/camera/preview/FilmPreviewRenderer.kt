@@ -140,38 +140,36 @@ class FilmPreviewRenderer(
             lut2Tex = 0
         }
         program = runCatching { buildProgram(VERTEX, FRAGMENT) }
-            .onFailure { Log.e("PotatoGL", "Shader build failed; preview disabled", it) }
-            .getOrDefault(0)
-        if (program == 0) {
-            surfaceTexture?.release()
-            val st = SurfaceTexture(0)
-            surfaceTexture = st
-            return
-        }
-        aPos = GLES30.glGetAttribLocation(program, "aPos")
-        uTexMatrix = GLES30.glGetUniformLocation(program, "uTexMatrix")
-        uCropScale = GLES30.glGetUniformLocation(program, "uCropScale")
-        uCamera = GLES30.glGetUniformLocation(program, "uCamera")
-        uLut1 = GLES30.glGetUniformLocation(program, "uLut1")
-        uLut2 = GLES30.glGetUniformLocation(program, "uLut2")
-        uHasLut = GLES30.glGetUniformLocation(program, "uHasLut")
-        uLutSize = GLES30.glGetUniformLocation(program, "uLutSize")
-        uLogMin = GLES30.glGetUniformLocation(program, "uLogMin")
-        uLogMax = GLES30.glGetUniformLocation(program, "uLogMax")
-        uMonochrome = GLES30.glGetUniformLocation(program, "uMonochrome")
-        uHalationAmount = GLES30.glGetUniformLocation(program, "uHalationAmount")
-        uHalationThreshold = GLES30.glGetUniformLocation(program, "uHalationThreshold")
-        uHalationRadius = GLES30.glGetUniformLocation(program, "uHalationRadius")
-        uHalationTint = GLES30.glGetUniformLocation(program, "uHalationTint")
-        uVignette = GLES30.glGetUniformLocation(program, "uVignette")
-        uGrainSize = GLES30.glGetUniformLocation(program, "uGrainSize")
-        uGrainLayer = GLES30.glGetUniformLocation(program, "uGrainLayer")
-        uGrainAmp = GLES30.glGetUniformLocation(program, "uGrainAmp")
-        uGrainShared = GLES30.glGetUniformLocation(program, "uGrainShared")
-        uResolution = GLES30.glGetUniformLocation(program, "uResolution")
-        uTime = GLES30.glGetUniformLocation(program, "uTime")
-        uCornerRadius = GLES30.glGetUniformLocation(program, "uCornerRadius")
-        uBgColor = GLES30.glGetUniformLocation(program, "uBgColor")
+            .onFailure { Log.e("PotatoGL", "Film shader build failed; falling back to passthrough", it) }
+            .getOrElse {
+                runCatching { buildProgram(VERTEX, FRAGMENT_PASSTHROUGH) }
+                    .onFailure { Log.e("PotatoGL", "Passthrough shader build failed", it) }
+                    .getOrDefault(0)
+            }
+        aPos = if (program != 0) GLES30.glGetAttribLocation(program, "aPos") else -1
+        uTexMatrix = if (program != 0) GLES30.glGetUniformLocation(program, "uTexMatrix") else -1
+        uCropScale = if (program != 0) GLES30.glGetUniformLocation(program, "uCropScale") else -1
+        uCamera = if (program != 0) GLES30.glGetUniformLocation(program, "uCamera") else -1
+        uLut1 = if (program != 0) GLES30.glGetUniformLocation(program, "uLut1") else -1
+        uLut2 = if (program != 0) GLES30.glGetUniformLocation(program, "uLut2") else -1
+        uHasLut = if (program != 0) GLES30.glGetUniformLocation(program, "uHasLut") else -1
+        uLutSize = if (program != 0) GLES30.glGetUniformLocation(program, "uLutSize") else -1
+        uLogMin = if (program != 0) GLES30.glGetUniformLocation(program, "uLogMin") else -1
+        uLogMax = if (program != 0) GLES30.glGetUniformLocation(program, "uLogMax") else -1
+        uMonochrome = if (program != 0) GLES30.glGetUniformLocation(program, "uMonochrome") else -1
+        uHalationAmount = if (program != 0) GLES30.glGetUniformLocation(program, "uHalationAmount") else -1
+        uHalationThreshold = if (program != 0) GLES30.glGetUniformLocation(program, "uHalationThreshold") else -1
+        uHalationRadius = if (program != 0) GLES30.glGetUniformLocation(program, "uHalationRadius") else -1
+        uHalationTint = if (program != 0) GLES30.glGetUniformLocation(program, "uHalationTint") else -1
+        uVignette = if (program != 0) GLES30.glGetUniformLocation(program, "uVignette") else -1
+        uGrainSize = if (program != 0) GLES30.glGetUniformLocation(program, "uGrainSize") else -1
+        uGrainLayer = if (program != 0) GLES30.glGetUniformLocation(program, "uGrainLayer") else -1
+        uGrainAmp = if (program != 0) GLES30.glGetUniformLocation(program, "uGrainAmp") else -1
+        uGrainShared = if (program != 0) GLES30.glGetUniformLocation(program, "uGrainShared") else -1
+        uResolution = if (program != 0) GLES30.glGetUniformLocation(program, "uResolution") else -1
+        uTime = if (program != 0) GLES30.glGetUniformLocation(program, "uTime") else -1
+        uCornerRadius = if (program != 0) GLES30.glGetUniformLocation(program, "uCornerRadius") else -1
+        uBgColor = if (program != 0) GLES30.glGetUniformLocation(program, "uBgColor") else -1
 
         val tex = IntArray(3)
         GLES30.glGenTextures(3, tex, 0)
@@ -393,6 +391,8 @@ precision highp sampler3D;
 uniform samplerExternalOES uCamera;
 uniform sampler3D uLut1;
 uniform sampler3D uLut2;
+uniform mat4 uTexMatrix;
+uniform vec2 uCropScale;
 uniform int uHasLut;
 uniform float uLutSize;
 uniform float uLogMin;
@@ -531,11 +531,12 @@ void main() {
 
     // 2. Lens vignette in exposure domain (matching Rust aspect-normalized distance)
     float longEdge = max(uResolution.x, uResolution.y);
+    float vFalloff = 1.0;
     if (uVignette > 0.0001) {
         vec2 aspect = uResolution / longEdge;
         vec2 d = (vScreenUv - 0.5) * 2.0 * aspect;
-        float falloff = clamp(1.0 - uVignette * dot(d, d) * 0.85, 0.25, 1.0);
-        scene *= falloff;
+        vFalloff = clamp(1.0 - uVignette * dot(d, d) * 0.85, 0.25, 1.0);
+        scene *= vFalloff;
     }
 
     // 3. 9-tap physical halation using screen-space aspect-corrected offsets transformed into camera UV space
@@ -554,10 +555,6 @@ void main() {
         glow += highlightEnergy(vCamUv - dx2 + dy2, uHalationThreshold) * 0.08;
         glow += highlightEnergy(vCamUv + dx2 - dy2, uHalationThreshold) * 0.08;
         glow += highlightEnergy(vCamUv - dx2 - dy2, uHalationThreshold) * 0.08;
-        // Apply current pixel's vignette weighting to match post-vignette CPU halation falloff
-        vec2 vAspect = uResolution / longEdge;
-        vec2 vd = (vScreenUv - 0.5) * 2.0 * vAspect;
-        float vFalloff = (uVignette > 0.0001) ? clamp(1.0 - uVignette * dot(vd, vd) * 0.85, 0.25, 1.0) : 1.0;
         scene += uHalationTint * (glow * vFalloff * uHalationAmount);
     }
 
@@ -589,6 +586,16 @@ void main() {
     // 6. Stage-2 LUT (dye spectra -> scan / print / light-box -> display sRGB)
     vec3 srgb = sampleTetra(uLut2, dn, uLutSize);
     fragColor = vec4(applyRoundedCorners(clamp(srgb, 0.0, 1.0)), 1.0);
+}"""
+
+        private const val FRAGMENT_PASSTHROUGH = """#version 300 es
+#extension GL_OES_EGL_image_external_essl3 : require
+precision mediump float;
+uniform samplerExternalOES uCamera;
+in vec2 vCamUv;
+out vec4 fragColor;
+void main() {
+    fragColor = vec4(texture(uCamera, vCamUv).rgb, 1.0);
 }"""
     }
 }

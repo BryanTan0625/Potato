@@ -263,12 +263,18 @@ class CameraViewModel(app: Application) : AndroidViewModel(app) {
 
     fun onResumeCamera() {
         cameraScreenActive = true
+        pendingSurfaceTexture?.let { st ->
+            if (screen == AppScreen.Camera) {
+                controller?.start(st)
+            }
+        }
         if (settings.value.saveLocation) locationHelper.startIfPermitted()
     }
 
     fun onSurfaceTexture(st: SurfaceTexture) {
-        if (screen != AppScreen.Camera || !cameraScreenActive) return
+        if (screen != AppScreen.Camera) return
         pendingSurfaceTexture = st
+        if (!cameraScreenActive) return
         controller?.start(st)
         if (settings.value.saveLocation) locationHelper.startIfPermitted()
     }
