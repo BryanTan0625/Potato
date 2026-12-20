@@ -79,6 +79,7 @@ import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.changedToUpIgnoreConsumed
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.semantics.Role
@@ -125,6 +126,20 @@ import kotlin.math.roundToInt
 private enum class ActiveControl { FILTER_GRID, FILTER_STRIP, TIMER, EV, ZOOM, RATIO }
 
 private const val PILL_HOLD_ENGAGE_MS = 200L
+private const val LIVE_VIEW_WIDTH_FRACTION = 0.92f
+private const val VIEWFINDER_CORNER_RADIUS_DP = 12f
+private const val BOTTOM_DECK_LIFT_MAX_DP = 36f
+
+/**
+ * Computes the ergonomic bottom lift below the shutter bar (`36 dp` on standard/tall phones,
+ * smoothly clamping down to `0 dp` on compact or split-screen heights so the viewfinder never squishes).
+ */
+internal fun bottomDeckLiftDp(screenHeightDp: Float): Float {
+    val minH = 580f
+    val fullH = 740f
+    val t = ((screenHeightDp - minH) / (fullH - minH)).coerceIn(0f, 1f)
+    return BOTTOM_DECK_LIFT_MAX_DP * t
+}
 
 /**
  * Returns true when a second pointer-down occurs within Android's double-tap window
@@ -273,7 +288,8 @@ fun CameraScreen(vm: CameraViewModel) {
         label = "viewfinderAspect",
     )
     val density = LocalDensity.current
-    val cornerRadiusPx = with(density) { 6.dp.toPx() }
+    val bottomDeckLift = bottomDeckLiftDp(LocalConfiguration.current.screenHeightDp.toFloat()).dp
+    val cornerRadiusPx = with(density) { VIEWFINDER_CORNER_RADIUS_DP.dp.toPx() }
     val bgArgb = colors.background.toArgb()
 
     LaunchedEffect(rendererRef, animatedAspect) {
@@ -342,7 +358,7 @@ fun CameraScreen(vm: CameraViewModel) {
         BoxWithConstraints(
             modifier = Modifier
                 .weight(1f)
-                .fillMaxWidth(),
+                .fillMaxWidth(LIVE_VIEW_WIDTH_FRACTION),
             contentAlignment = Alignment.Center,
         ) {
             AndroidView(
@@ -380,7 +396,7 @@ fun CameraScreen(vm: CameraViewModel) {
             Box(
                 modifier = Modifier
                     .size(width = frameWidthDp, height = frameHeightDp)
-                    .clip(RoundedCornerShape(6.dp))
+                    .clip(RoundedCornerShape(VIEWFINDER_CORNER_RADIUS_DP.dp))
                     .pointerInput(profile) {
                         if (profile != null) {
                             detectTransformGestures { _, _, gestureZoom, _ ->
@@ -559,7 +575,7 @@ fun CameraScreen(vm: CameraViewModel) {
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 8.dp, vertical = 6.dp)
+                        .padding(vertical = 6.dp)
                         .clip(drawerShape)
                         .background(colors.overlayScrim)
                         .border(1.dp, colors.overlayBorder, drawerShape)
@@ -863,6 +879,10 @@ fun CameraScreen(vm: CameraViewModel) {
                     activeControl = if (activeControl == ActiveControl.FILTER_GRID) null else ActiveControl.FILTER_GRID
                 },
             )
+        }
+
+        if (bottomDeckLift > 0.dp) {
+            Spacer(Modifier.height(bottomDeckLift))
         }
     }
 

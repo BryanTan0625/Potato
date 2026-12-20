@@ -1,6 +1,7 @@
 package app.potato.camera.ui.components
 
 import app.potato.camera.CameraViewModel
+import app.potato.camera.ui.camera.bottomDeckLiftDp
 import app.potato.camera.ui.camera.formatTimer
 import app.potato.camera.ui.camera.isDoubleTap
 import org.junit.Assert.assertEquals
@@ -190,5 +191,14 @@ class RulerScaleTest {
         assertEquals("1s", formatTimer(1))
         assertEquals("3s", formatTimer(3))
         assertEquals("10s", formatTimer(10))
+    }
+
+    @Test
+    fun `bottomDeckLiftDp returns 36dp on standard phones and clamps smoothly on short screens`() {
+        assertEquals(36f, bottomDeckLiftDp(915f), 1e-4f)
+        assertEquals(36f, bottomDeckLiftDp(740f), 1e-4f)
+        assertEquals(18f, bottomDeckLiftDp(660f), 1e-4f)
+        assertEquals(0f, bottomDeckLiftDp(580f), 1e-4f)
+        assertEquals(0f, bottomDeckLiftDp(420f), 1e-4f)
     }
 }
