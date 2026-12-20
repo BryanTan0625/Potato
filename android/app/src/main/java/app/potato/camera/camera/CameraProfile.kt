@@ -61,5 +61,8 @@ data class CameraProfile(
 
 fun Size.megapixels(): Float = width.toLong() * height / 1_000_000f
 fun Size.area(): Long = width.toLong() * height
-fun Size.aspect(): Float = maxOf(width, height).toFloat() / minOf(width, height)
+fun Size.aspect(): Float {
+    val lo = minOf(width, height)
+    return if (lo > 0) maxOf(width, height).toFloat() / lo else 1f
+}
 fun Size.label(): String = "${width}×${height} (${"%.1f".format(megapixels())} MP)"

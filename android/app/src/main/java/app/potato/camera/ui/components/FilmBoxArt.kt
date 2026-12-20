@@ -43,6 +43,7 @@ fun FilmBoxArt(
     modifier: Modifier = Modifier,
     compact: Boolean = false,
     cornerRadius: Dp = if (compact) 7.dp else 6.5.dp,
+    contentDescription: String? = filmId,
 ) {
     val shape = RoundedCornerShape(cornerRadius)
     Box(
@@ -53,7 +54,7 @@ fun FilmBoxArt(
     ) {
         Image(
             painter = painterResource(id = filmBoxDrawableRes(filmId)),
-            contentDescription = filmId,
+            contentDescription = contentDescription,
             contentScale = ContentScale.Crop,
             modifier = Modifier.fillMaxSize(),
         )

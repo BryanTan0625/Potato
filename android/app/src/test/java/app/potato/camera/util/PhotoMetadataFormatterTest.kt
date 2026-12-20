@@ -34,6 +34,14 @@ class PhotoMetadataFormatterTest {
             "37.7749° N, 122.4194° W",
             PhotoMetadataFormatter.formatCoordinates(37.7749, -122.4194),
         )
+        assertEquals(
+            "Unknown location",
+            PhotoMetadataFormatter.formatCoordinates(Double.NaN, 122.0),
+        )
+        assertEquals(
+            "Unknown location",
+            PhotoMetadataFormatter.formatCoordinates(35.0, Double.POSITIVE_INFINITY),
+        )
     }
 
     @Test

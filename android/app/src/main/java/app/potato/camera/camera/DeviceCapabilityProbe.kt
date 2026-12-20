@@ -50,7 +50,11 @@ object DeviceCapabilityProbe {
             ?.takeIf { jpegSizes.isEmpty() || it.area() > jpegSizes.first().area() }
 
         val jpegR = jpegRSizes(map)
-        val maxResJpegR = maxResMap != null && jpegRSizes(maxResMap).isNotEmpty()
+        val maxResJpegRSizes = maxResMap?.let { jpegRSizes(it) }.orEmpty()
+        val maxResJpegR = maxResJpeg != null && maxResJpegRSizes.any {
+            it.area() >= maxResJpeg.area() * 0.95 &&
+                kotlin.math.abs(it.aspect() - maxResJpeg.aspect()) < 0.02f
+        }
 
         val (zMin, zMax) = zoomRange(c)
         val aeRange = c.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_RANGE)

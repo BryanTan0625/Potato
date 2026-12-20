@@ -27,6 +27,16 @@ use crate::PotatoError;
 
 const STRIP_ROWS: usize = 64;
 
+#[inline]
+fn sanitize_ev(ev: f32) -> f32 {
+    if ev.is_finite() { ev.clamp(-4.0, 4.0) } else { 0.0 }
+}
+
+#[inline]
+fn sanitize_flash(strength: f32) -> f32 {
+    if strength.is_finite() { strength.clamp(0.0, 1.0) } else { 0.0 }
+}
+
 #[derive(Debug, Clone, uniffi::Record)]
 pub struct RenderRequest {
     pub negative_path: String,
@@ -99,10 +109,10 @@ impl EditSession {
         )?;
         let (pw, ph) = halation_proxy_dims(&proxy);
         let proxy_small = resize_linear(&proxy, pw, ph);
-        let raw_depth = depth_map_path
-            .as_deref()
-            .filter(|p| !p.is_empty())
-            .and_then(|p| RawDepthMap::load_file(p).ok());
+        let raw_depth = match depth_map_path.as_deref().filter(|p| !p.is_empty()) {
+            Some(p) => Some(RawDepthMap::load_file(p)?),
+            None => None,
+        };
         let initial_geom = raw_depth.as_ref().map(|d| FlashGeometry::build(&proxy_small, proxy.is_ultra_hdr, Some(d)));
         let seed = proxy.checksum_seed();
         Ok(std::sync::Arc::new(Self {
@@ -142,7 +152,8 @@ impl EditSession {
     /// Renders the cached proxy at `edit_ev` (`-2.0 ..= +2.0`) and `flash_strength` (`0.0 ..= 1.0`).
     pub fn render_preview(&self, edit_ev: f32, flash_strength: f32) -> PreviewFrame {
         let t0 = std::time::Instant::now();
-        let flash_s = flash_strength.clamp(0.0, 1.0);
+        let flash_s = sanitize_flash(flash_strength);
+        let ev = sanitize_ev(edit_ev);
         let geom = if flash_s > 1e-4 {
             let mut guard = self.flash_geom.lock().unwrap_or_else(|e| e.into_inner());
             if guard.is_none() {
@@ -158,12 +169,21 @@ impl EditSession {
             Some(&self.proxy_small),
             self.film,
             self.luts,
-            edit_ev,
+            ev,
             flash_s,
             geom,
             self.seed,
         );
         let (w, h) = (self.proxy.width, self.proxy.height);
+        if w == 0 || h == 0 {
+            return PreviewFrame {
+                width: w as u32,
+                height: h as u32,
+                is_ultra_hdr_source: self.proxy.is_ultra_hdr,
+                rgba_bytes: Vec::new(),
+                elapsed_ms: t0.elapsed().as_millis() as u64,
+            };
+        }
         let mut rgba = vec![0u8; w * h * 4];
         let strip_bytes = w * 4 * STRIP_ROWS;
 
@@ -235,31 +255,40 @@ pub fn render_file(req: &RenderRequest) -> Result<RenderOutput, PotatoError> {
     let (w, h) = (neg.width, neg.height);
     let is_hdr = neg.is_ultra_hdr;
     let seed = neg.checksum_seed();
-    let flash_s = req.flash_strength.clamp(0.0, 1.0);
+    let edit_ev = sanitize_ev(req.edit_ev);
+    let flash_s = sanitize_flash(req.flash_strength);
 
     let (pw, ph) = halation_proxy_dims(&neg);
     let need_small = film.halation.amount > 1e-4 || flash_s > 1e-4;
     let small_proxy = if need_small { Some(resize_linear(&neg, pw, ph)) } else { None };
 
     let flash_geom = if flash_s > 1e-4 {
-        let raw_depth = req
-            .depth_map_path
-            .as_deref()
-            .filter(|p| !p.is_empty())
-            .and_then(|p| RawDepthMap::load_file(p).ok());
+        let raw_depth = match req.depth_map_path.as_deref().filter(|p| !p.is_empty()) {
+            Some(p) => Some(RawDepthMap::load_file(p)?),
+            None => None,
+        };
         Some(FlashGeometry::build(small_proxy.as_ref().unwrap(), is_hdr, raw_depth.as_ref()))
     } else {
         None
     };
 
     if !req.thumb_path.is_empty() {
-        let (tw, th, thumb_rgb) =
-            build_thumbnail_from_linear(&neg, film, luts, req.edit_ev, flash_s, flash_geom.clone(), seed, 512);
+        let (tw, th, thumb_rgb) = build_thumbnail_from_linear(
+            &neg,
+            small_proxy.as_ref(),
+            film,
+            luts,
+            edit_ev,
+            flash_s,
+            flash_geom.clone(),
+            seed,
+            512,
+        );
         encode_jpeg_file(&req.thumb_path, tw, th, &thumb_rgb, 88)?;
     }
 
     let rgb_out =
-        render_owned_image_with_flash(neg, small_proxy.as_ref(), film, luts, req.edit_ev, flash_s, flash_geom, seed);
+        render_owned_image_with_flash(neg, small_proxy.as_ref(), film, luts, edit_ev, flash_s, flash_geom, seed);
     encode_jpeg_file(&req.output_path, w, h, &rgb_out, req.jpeg_quality.clamp(70, 100))?;
 
     Ok(RenderOutput {
@@ -303,6 +332,7 @@ struct RenderUniforms {
 const INV_LOG_SPAN: f32 = 1.0 / (LOG_MAX - LOG_MIN);
 
 impl RenderUniforms {
+    #[allow(clippy::too_many_arguments)]
     fn with_sources(
         neg: &LinearImage,
         small_proxy: Option<&LinearImage>,
@@ -317,8 +347,8 @@ impl RenderUniforms {
         let long_edge = w.max(h).max(1) as f32;
         let aspect_x = w as f32 / long_edge;
         let aspect_y = h as f32 / long_edge;
-        let gain = exposure_gain(edit_ev.clamp(-4.0, 4.0));
-        let flash_s = flash_strength.clamp(0.0, 1.0);
+        let gain = exposure_gain(sanitize_ev(edit_ev));
+        let flash_s = sanitize_flash(flash_strength);
 
         let built_small;
         let need_small = film.halation.amount > 1e-4 || flash_s > 1e-4;
@@ -469,7 +499,7 @@ impl RenderUniforms {
                 let d = n * self.grain_amp[0] * (dn[0].max(0.0) + 0.02).sqrt();
                 dn = [dn[0] + d, dn[1] + d, dn[2] + d];
             } else {
-                for c in 0..3 {
+                for (c, d) in dn.iter_mut().enumerate() {
                     let k = self.grain_inv_layer[c];
                     let off = c as f32 * 71.3;
                     let fine = signed_noise(
@@ -478,7 +508,7 @@ impl RenderUniforms {
                         self.seed.wrapping_add((c as u32 + 1).wrapping_mul(0x9E37_79B9)),
                     );
                     let n = fine * self.grain_w_fine + shared * self.grain_w_shared;
-                    dn[c] += n * self.grain_amp[c] * (dn[c].max(0.0) + 0.02).sqrt();
+                    *d += n * self.grain_amp[c] * (d.max(0.0) + 0.02).sqrt();
                 }
             }
         }
@@ -514,9 +544,18 @@ pub fn render_owned_image_with_flash(
     flash_geom: Option<Arc<FlashGeometry>>,
     seed: u32,
 ) -> Vec<u8> {
-    let u = RenderUniforms::with_sources(&neg, small_proxy, film, luts, edit_ev, flash_strength, flash_geom, seed);
     let w = neg.width;
     let h = neg.height;
+    if w == 0 || h == 0 {
+        return Vec::new();
+    }
+    let expected = w.saturating_mul(h).saturating_mul(3);
+    match &neg.buffer {
+        PixelBuffer::Srgb8(b) if b.len() < expected => return Vec::new(),
+        PixelBuffer::LinearFp16(b) if b.len() < expected => return Vec::new(),
+        _ => {}
+    }
+    let u = RenderUniforms::with_sources(&neg, small_proxy, film, luts, edit_ev, flash_strength, flash_geom, seed);
 
     match neg.buffer {
         PixelBuffer::Srgb8(mut buf) => {
@@ -572,8 +611,17 @@ pub fn render_linear_image_with_flash(
     flash_geom: Option<Arc<FlashGeometry>>,
     seed: u32,
 ) -> Vec<u8> {
-    let u = RenderUniforms::with_sources(neg, None, film, luts, edit_ev, flash_strength, flash_geom, seed);
     let (w, h) = (neg.width, neg.height);
+    if w == 0 || h == 0 {
+        return Vec::new();
+    }
+    let expected = w.saturating_mul(h).saturating_mul(3);
+    match &neg.buffer {
+        PixelBuffer::Srgb8(b) if b.len() < expected => return Vec::new(),
+        PixelBuffer::LinearFp16(b) if b.len() < expected => return Vec::new(),
+        _ => {}
+    }
+    let u = RenderUniforms::with_sources(neg, None, film, luts, edit_ev, flash_strength, flash_geom, seed);
     let mut out = vec![0u8; w * h * 3];
     let strip_bytes = w * 3 * STRIP_ROWS;
 
@@ -596,6 +644,7 @@ pub fn render_linear_image_with_flash(
 #[allow(clippy::too_many_arguments)]
 fn build_thumbnail_from_linear(
     neg: &LinearImage,
+    small_proxy: Option<&LinearImage>,
     film: &FilmSpec,
     luts: &FilmLuts,
     edit_ev: f32,
@@ -604,6 +653,12 @@ fn build_thumbnail_from_linear(
     seed: u32,
     max_edge: usize,
 ) -> (usize, usize, Vec<u8>) {
+    // Reuse the ~480px halation/flash proxy when available to avoid re-scanning 50-200MP negatives.
+    if let Some(proxy) = small_proxy {
+        let (tw, th) = (proxy.width, proxy.height);
+        let rgb = render_linear_image_with_flash(proxy, film, luts, edit_ev, flash_strength, flash_geom, seed);
+        return (tw, th, rgb);
+    }
     let long = neg.width.max(neg.height).max(1);
     let scale = (max_edge as f32 / long as f32).min(1.0);
     let tw = ((neg.width as f32 * scale).round() as usize).max(1);
@@ -614,6 +669,13 @@ fn build_thumbnail_from_linear(
 }
 
 pub fn encode_jpeg_file(path: &str, w: usize, h: usize, rgb: &[u8], quality: u8) -> Result<(), PotatoError> {
+    let w_u16 = u16::try_from(w)
+        .map_err(|_| PotatoError::Encode(format!("JPEG width {w} exceeds 65535")))?;
+    let h_u16 = u16::try_from(h)
+        .map_err(|_| PotatoError::Encode(format!("JPEG height {h} exceeds 65535")))?;
+    if w_u16 == 0 || h_u16 == 0 {
+        return Err(PotatoError::Encode("JPEG dimensions must be non-zero".to_string()));
+    }
     if let Some(parent) = std::path::Path::new(path).parent() {
         if !parent.as_os_str().is_empty() {
             std::fs::create_dir_all(parent)
@@ -623,7 +685,7 @@ pub fn encode_jpeg_file(path: &str, w: usize, h: usize, rgb: &[u8], quality: u8)
     let encoder =
         Encoder::new_file(path, quality).map_err(|e| PotatoError::Encode(format!("Create JPEG {path}: {e}")))?;
     encoder
-        .encode(rgb, w as u16, h as u16, ColorType::Rgb)
+        .encode(rgb, w_u16, h_u16, ColorType::Rgb)
         .map_err(|e| PotatoError::Encode(format!("Encode JPEG {path}: {e}")))?;
     Ok(())
 }

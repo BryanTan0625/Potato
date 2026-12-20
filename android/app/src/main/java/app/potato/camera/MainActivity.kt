@@ -56,6 +56,7 @@ class MainActivity : ComponentActivity() {
     private val vm: CameraViewModel by viewModels()
     private var orientationListener: OrientationEventListener? = null
     private var autoRotateObserver: ContentObserver? = null
+    private var hasCameraPermission by mutableStateOf(false)
 
     private fun readSystemAutoRotate(): Boolean = runCatching {
         Settings.System.getInt(contentResolver, Settings.System.ACCELEROMETER_ROTATION, 0) == 1
@@ -65,6 +66,8 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
 
+        hasCameraPermission = ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) ==
+            PackageManager.PERMISSION_GRANTED
         vm.setAutoRotateEnabled(readSystemAutoRotate())
         autoRotateObserver = object : ContentObserver(Handler(Looper.getMainLooper())) {
             override fun onChange(selfChange: Boolean) {
@@ -112,25 +115,19 @@ class MainActivity : ComponentActivity() {
                     LocalUiTargetRotation provides vm.uiRotationDegrees,
                 ) {
                     val colors = PotatoTheme.colors
-                    var hasPermission by remember {
-                        mutableStateOf(
-                            ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) ==
-                                PackageManager.PERMISSION_GRANTED
-                        )
-                    }
                     val launcher = rememberLauncherForActivityResult(
                         ActivityResultContracts.RequestPermission()
-                    ) { granted -> hasPermission = granted }
+                    ) { granted -> hasCameraPermission = granted }
 
                     LaunchedEffect(Unit) {
-                        if (!hasPermission) launcher.launch(Manifest.permission.CAMERA)
+                        if (!hasCameraPermission) launcher.launch(Manifest.permission.CAMERA)
                     }
 
                     val photos by vm.photos.collectAsState()
 
                     when (val current = vm.screen) {
                         AppScreen.Camera -> {
-                            if (hasPermission) {
+                            if (hasCameraPermission) {
                                 CameraScreen(vm)
                             } else {
                                 Column(
@@ -196,6 +193,8 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
+        hasCameraPermission = ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) ==
+            PackageManager.PERMISSION_GRANTED
         vm.setAutoRotateEnabled(readSystemAutoRotate())
         autoRotateObserver?.let { obs ->
             runCatching {

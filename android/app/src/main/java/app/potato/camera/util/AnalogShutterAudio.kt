@@ -59,7 +59,8 @@ class AnalogShutterAudio(
                 }
                 t.play()
             }.onFailure { err ->
-                Log.w(TAG, "AudioTrack.play($preset) failed", err)
+                Log.w(TAG, "AudioTrack.play($preset) failed; resetting track", err)
+                releaseTrackLocked()
             }
         }
     }

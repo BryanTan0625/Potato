@@ -4,6 +4,7 @@
 //! a finish profile in `films/finishes/*.toml`. On first use a film bakes two 48³ LUTs:
 //! - **LUT 1**: log2 scene exposure (per channel) -> normalised dye-layer densities
 //! - **LUT 2**: normalised dye-layer densities -> display linear sRGB
+//!
 //! Grain is injected between the two, in density space.
 
 use std::sync::OnceLock;

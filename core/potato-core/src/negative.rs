@@ -118,11 +118,24 @@ pub fn decode_negative_bytes_cropped(
     max_long_edge: Option<u32>,
 ) -> Result<LinearImage, PotatoError> {
     let orientation = parse_exif_orientation(bytes).unwrap_or(1);
-    let (primary_w, primary_h, mut primary_rgb) = decode_rgb_jpeg(bytes)?;
+    let (mut primary_w, mut primary_h, mut primary_rgb) = decode_rgb_jpeg(bytes)?;
     primary_rgb.truncate(primary_w * primary_h * 3);
 
     // Check for an Ultra HDR secondary gain-map JPEG + hdrgm XMP metadata
     if let Some((meta, gm_w, gm_h, gm_bytes, gm_channels)) = extract_ultra_hdr_gain_map(bytes) {
+        // Downscale primary 8-bit sRGB before allocating full-res LinearFp16 when max_long_edge is set.
+        if let Some(limit) = max_long_edge.filter(|&l| l > 0) {
+            let long = primary_w.max(primary_h);
+            if long > limit as usize {
+                let scale = limit as f32 / long as f32;
+                let nw = ((primary_w as f32 * scale).round() as usize).max(1);
+                let nh = ((primary_h as f32 * scale).round() as usize).max(1);
+                primary_rgb = downsample_srgb8(&primary_rgb, primary_w, primary_h, nw, nh);
+                primary_w = nw;
+                primary_h = nh;
+            }
+        }
+
         let srgb_lut = srgb8_to_linear_lut();
         let mut linear_pixels = vec![0u16; primary_w * primary_h * 3];
 
@@ -187,8 +200,8 @@ pub fn decode_negative_bytes_cropped(
 fn decode_rgb_jpeg(bytes: &[u8]) -> Result<(usize, usize, Vec<u8>), PotatoError> {
     let opts = DecoderOptions::default()
         .jpeg_set_out_colorspace(ColorSpace::RGB)
-        .set_max_width(32768)
-        .set_max_height(32768);
+        .set_max_width(20000)
+        .set_max_height(20000);
     let mut decoder = JpegDecoder::new_with_options(bytes, opts);
     let pixels = decoder
         .decode()
@@ -287,66 +300,131 @@ fn find_primary_eoi(bytes: &[u8]) -> Option<usize> {
     None
 }
 
-fn parse_hdrgm_xmp(jpeg: &[u8]) -> Option<GainMapMeta> {
+fn downsample_srgb8(src: &[u8], sw: usize, sh: usize, nw: usize, nh: usize) -> Vec<u8> {
+    let mut out = vec![0u8; nw * nh * 3];
+    let x_ratio = sw as f32 / nw as f32;
+    let y_ratio = sh as f32 / nh as f32;
+    out.par_chunks_mut(nw * 3).enumerate().for_each(|(dy, row)| {
+        let sy0 = (dy as f32 * y_ratio).floor() as usize;
+        let sy1 = (((dy + 1) as f32 * y_ratio).ceil() as usize).clamp(sy0 + 1, sh);
+        for dx in 0..nw {
+            let sx0 = (dx as f32 * x_ratio).floor() as usize;
+            let sx1 = (((dx + 1) as f32 * x_ratio).ceil() as usize).clamp(sx0 + 1, sw);
+            let mut acc = [0u64; 3];
+            let mut count = 0u64;
+            for sy in sy0..sy1 {
+                let base = sy * sw * 3;
+                for sx in sx0..sx1 {
+                    let idx = base + sx * 3;
+                    acc[0] += src[idx] as u64;
+                    acc[1] += src[idx + 1] as u64;
+                    acc[2] += src[idx + 2] as u64;
+                    count += 1;
+                }
+            }
+            row[dx * 3] = (acc[0] / count) as u8;
+            row[dx * 3 + 1] = (acc[1] / count) as u8;
+            row[dx * 3 + 2] = (acc[2] / count) as u8;
+        }
+    });
+    out
+}
+
+/// Iterates APP1 (`0xE1`) segment payloads before SOS/EOI, skipping `0xFF` fill bytes
+/// and standalone markers.
+fn for_each_app1_segment<'a>(jpeg: &'a [u8], mut f: impl FnMut(&'a [u8]) -> bool) {
     if jpeg.len() < 4 || jpeg[0] != 0xFF || jpeg[1] != 0xD8 {
-        return None;
+        return;
     }
     let mut i = 2;
-    while i + 4 <= jpeg.len() {
+    while i + 1 < jpeg.len() {
         if jpeg[i] != 0xFF {
+            i += 1;
+            continue;
+        }
+        while i < jpeg.len() && jpeg[i] == 0xFF {
+            i += 1;
+        }
+        if i >= jpeg.len() {
             break;
         }
-        let marker = jpeg[i + 1];
-        if marker == 0xDA || marker == 0xD9 {
-            break;
+        let marker = jpeg[i];
+        i += 1;
+        match marker {
+            0x00 | 0x01 | 0xD0..=0xD7 | 0xD8 => continue,
+            0xDA | 0xD9 => break,
+            _ => {
+                if i + 2 > jpeg.len() {
+                    break;
+                }
+                let len = u16::from_be_bytes([jpeg[i], jpeg[i + 1]]) as usize;
+                if len < 2 || i + len > jpeg.len() {
+                    break;
+                }
+                if marker == 0xE1 && f(&jpeg[i + 2..i + len]) {
+                    break;
+                }
+                i += len;
+            }
         }
-        let len = u16::from_be_bytes([jpeg[i + 2], jpeg[i + 3]]) as usize;
-        if len < 2 || i + 2 + len > jpeg.len() {
-            break;
-        }
-        if marker == 0xE1 {
-            let payload = &jpeg[i + 4..i + 2 + len];
-            if let Ok(text) = std::str::from_utf8(payload).or_else(|_| {
-                payload
-                    .iter()
-                    .position(|&b| b == 0)
-                    .ok_or(())
-                    .and_then(|nul| std::str::from_utf8(&payload[nul + 1..]).map_err(|_| ()))
-            }) {
-                if text.contains("hdrgm:") {
-                    let mut meta = GainMapMeta::default();
-                    if let Some(v) = parse_hdrgm_field(text, "hdrgm:GainMapMin") {
-                        meta.gain_min = v;
-                    }
-                    if let Some(v) = parse_hdrgm_field(text, "hdrgm:GainMapMax") {
-                        meta.gain_max = v;
-                    } else if let Some(v) = parse_hdrgm_field(text, "hdrgm:HDRCapacityMax") {
-                        meta.gain_max = v;
-                    }
-                    if let Some(v) = parse_hdrgm_field(text, "hdrgm:Gamma") {
-                        meta.gamma = v;
-                    }
-                    if let Some(v) = parse_hdrgm_field(text, "hdrgm:OffsetSDR") {
-                        meta.offset_sdr = v;
-                    }
-                    if let Some(v) = parse_hdrgm_field(text, "hdrgm:OffsetHDR") {
-                        meta.offset_hdr = v;
-                    }
-                    return Some(meta);
+    }
+}
+
+fn parse_hdrgm_xmp(jpeg: &[u8]) -> Option<GainMapMeta> {
+    let mut found: Option<GainMapMeta> = None;
+    for_each_app1_segment(jpeg, |payload| {
+        if let Ok(text) = std::str::from_utf8(payload).or_else(|_| {
+            payload
+                .iter()
+                .position(|&b| b == 0)
+                .ok_or(())
+                .and_then(|nul| std::str::from_utf8(&payload[nul + 1..]).map_err(|_| ()))
+        }) {
+            if text.contains("hdrgm:") {
+                let mut meta = GainMapMeta::default();
+                let mut has_attr = false;
+                if let Some(v) = parse_hdrgm_field(text, "hdrgm:GainMapMin", -16.0, 16.0) {
+                    meta.gain_min = v;
+                    has_attr = true;
+                }
+                if let Some(v) = parse_hdrgm_field(text, "hdrgm:GainMapMax", -16.0, 16.0) {
+                    meta.gain_max = v;
+                    has_attr = true;
+                } else if let Some(v) = parse_hdrgm_field(text, "hdrgm:HDRCapacityMax", -16.0, 16.0) {
+                    meta.gain_max = v;
+                    has_attr = true;
+                }
+                if let Some(v) = parse_hdrgm_field(text, "hdrgm:Gamma", 0.01, 16.0) {
+                    meta.gamma = v;
+                }
+                if let Some(v) = parse_hdrgm_field(text, "hdrgm:OffsetSDR", 0.0, 4.0) {
+                    meta.offset_sdr = v;
+                }
+                if let Some(v) = parse_hdrgm_field(text, "hdrgm:OffsetHDR", 0.0, 4.0) {
+                    meta.offset_hdr = v;
+                }
+                if has_attr {
+                    found = Some(meta);
+                    return true;
                 }
             }
         }
-        i += 2 + len;
-    }
-    None
+        false
+    });
+    found
 }
 
-fn parse_hdrgm_field(xmp: &str, key: &str) -> Option<[f32; 3]> {
+fn parse_finite_clamped(s: &str, min_v: f32, max_v: f32) -> Option<f32> {
+    let v = s.trim().parse::<f32>().ok()?;
+    if v.is_finite() { Some(v.clamp(min_v, max_v)) } else { None }
+}
+
+fn parse_hdrgm_field(xmp: &str, key: &str, min_v: f32, max_v: f32) -> Option<[f32; 3]> {
     let attr_pat = format!("{key}=\"");
     if let Some(pos) = xmp.find(&attr_pat) {
         let rest = &xmp[pos + attr_pat.len()..];
         let end = rest.find('"')?;
-        let val: f32 = rest[..end].trim().parse().ok()?;
+        let val = parse_finite_clamped(&rest[..end], min_v, max_v)?;
         return Some([val, val, val]);
     }
     let open_tag = format!("<{key}>");
@@ -361,7 +439,7 @@ fn parse_hdrgm_field(xmp: &str, key: &str) -> Option<[f32; 3]> {
             while let Some(li) = cur.find("<rdf:li>") {
                 let after = &cur[li + 8..];
                 let li_end = after.find("</rdf:li>")?;
-                if let Ok(v) = after[..li_end].trim().parse::<f32>() {
+                if let Some(v) = parse_finite_clamped(&after[..li_end], min_v, max_v) {
                     vals.push(v);
                 }
                 cur = &after[li_end + 9..];
@@ -371,7 +449,7 @@ fn parse_hdrgm_field(xmp: &str, key: &str) -> Option<[f32; 3]> {
                 [a, b, c, ..] => Some([*a, *b, *c]),
                 _ => None,
             };
-        } else if let Ok(v) = inner.trim().parse::<f32>() {
+        } else if let Some(v) = parse_finite_clamped(inner, min_v, max_v) {
             return Some([v, v, v]);
         }
     }
@@ -379,59 +457,43 @@ fn parse_hdrgm_field(xmp: &str, key: &str) -> Option<[f32; 3]> {
 }
 
 pub fn parse_exif_orientation(jpeg: &[u8]) -> Option<u16> {
-    if jpeg.len() < 4 || jpeg[0] != 0xFF || jpeg[1] != 0xD8 {
-        return None;
-    }
-    let mut i = 2;
-    while i + 4 <= jpeg.len() {
-        if jpeg[i] != 0xFF {
-            break;
-        }
-        let marker = jpeg[i + 1];
-        if marker == 0xDA || marker == 0xD9 {
-            break;
-        }
-        let len = u16::from_be_bytes([jpeg[i + 2], jpeg[i + 3]]) as usize;
-        if len < 2 || i + 2 + len > jpeg.len() {
-            break;
-        }
-        if marker == 0xE1 {
-            let payload = &jpeg[i + 4..i + 2 + len];
-            if payload.starts_with(b"Exif\0\0") && payload.len() >= 14 {
-                let tiff = &payload[6..];
-                let le = match &tiff[0..2] {
-                    b"II" => true,
-                    b"MM" => false,
-                    _ => return None,
-                };
-                let rd16 = |off: usize| -> Option<u16> {
-                    let b = tiff.get(off..off + 2)?;
-                    Some(if le { u16::from_le_bytes([b[0], b[1]]) } else { u16::from_be_bytes([b[0], b[1]]) })
-                };
-                let rd32 = |off: usize| -> Option<u32> {
-                    let b = tiff.get(off..off + 4)?;
-                    Some(if le {
-                        u32::from_le_bytes([b[0], b[1], b[2], b[3]])
-                    } else {
-                        u32::from_be_bytes([b[0], b[1], b[2], b[3]])
-                    })
-                };
-                if rd16(2)? != 42 {
-                    return None;
-                }
-                let ifd0 = rd32(4)? as usize;
-                let count = rd16(ifd0)? as usize;
-                for e in 0..count {
-                    let base = ifd0 + 2 + e * 12;
-                    if rd16(base)? == 0x0112 {
-                        return rd16(base + 8);
-                    }
+    let mut orientation = None;
+    for_each_app1_segment(jpeg, |payload| {
+        if payload.starts_with(b"Exif\0\0") && payload.len() >= 14 {
+            let tiff = &payload[6..];
+            let le = match &tiff[0..2] {
+                b"II" => true,
+                b"MM" => false,
+                _ => return false,
+            };
+            let rd16 = |off: usize| -> Option<u16> {
+                let b = tiff.get(off..off + 2)?;
+                Some(if le { u16::from_le_bytes([b[0], b[1]]) } else { u16::from_be_bytes([b[0], b[1]]) })
+            };
+            let rd32 = |off: usize| -> Option<u32> {
+                let b = tiff.get(off..off + 4)?;
+                Some(if le {
+                    u32::from_le_bytes([b[0], b[1], b[2], b[3]])
+                } else {
+                    u32::from_be_bytes([b[0], b[1], b[2], b[3]])
+                })
+            };
+            if rd16(2) != Some(42) {
+                return false;
+            }
+            let Some(ifd0) = rd32(4).map(|v| v as usize) else { return false };
+            let Some(count) = rd16(ifd0).map(|v| v as usize) else { return false };
+            for e in 0..count {
+                let base = ifd0 + 2 + e * 12;
+                if rd16(base) == Some(0x0112) {
+                    orientation = rd16(base + 8);
+                    return true;
                 }
             }
         }
-        i += 2 + len;
-    }
-    None
+        false
+    });
+    orientation
 }
 
 #[inline]

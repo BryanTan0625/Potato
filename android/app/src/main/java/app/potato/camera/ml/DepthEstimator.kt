@@ -44,7 +44,8 @@ class DepthEstimator(context: Context) {
     private var model: CompiledModel? = null
     private var inputBuffers: List<TensorBuffer>? = null
     private var outputBuffers: List<TensorBuffer>? = null
-    private var initAttempted = false
+    private var initFailedPermanently = false
+    private var initAttempts = 0
     @Volatile private var closed = false
     private val pixels = IntArray(INPUT_SIZE * INPUT_SIZE)
     private val inputFloats = FloatArray(INPUT_SIZE * INPUT_SIZE * 3)
@@ -84,13 +85,13 @@ class DepthEstimator(context: Context) {
 
     private fun ensureModelLoaded(): Boolean {
         if (model != null) return true
-        if (initAttempted) return false
-        initAttempted = true
+        if (initFailedPermanently || initAttempts >= MAX_INIT_ATTEMPTS) return false
+        initAttempts++
 
         val started = System.currentTimeMillis()
         val loaded = tryCreateModel(Accelerator.GPU) ?: tryCreateModel(Accelerator.CPU)
         if (loaded == null) {
-            Log.w(TAG, "MiDaS LiteRT model unavailable; Xenon flash will use fallback heuristic")
+            Log.w(TAG, "MiDaS LiteRT model unavailable (attempt $initAttempts/$MAX_INIT_ATTEMPTS); Xenon flash will use fallback heuristic")
             return false
         }
         model = loaded
@@ -109,8 +110,11 @@ class DepthEstimator(context: Context) {
             )
             Log.i(TAG, "Compiled MiDaS model on $accelerator")
             m
-        }.onFailure {
-            Log.w(TAG, "LiteRT $accelerator init failed: ${it.message}")
+        }.onFailure { err ->
+            if (err is java.io.FileNotFoundException) {
+                initFailedPermanently = true
+            }
+            Log.w(TAG, "LiteRT $accelerator init failed: ${err.message}")
         }.getOrNull()
 
     private fun estimateOnDepthThread(jpegFile: File, outFile: File, targetLongOverShort: Float?): Boolean {
@@ -147,7 +151,10 @@ class DepthEstimator(context: Context) {
             return false
         }
 
-        val depthU8 = normalizeRobustToU8(rawDepth, INPUT_SIZE * INPUT_SIZE)
+        val depthU8 = normalizeRobustToU8(rawDepth, INPUT_SIZE * INPUT_SIZE) ?: run {
+            Log.w(TAG, "MiDaS returned degenerate/non-finite depth output; using fallback heuristic")
+            return false
+        }
         writePdepAtomically(outFile, INPUT_SIZE, INPUT_SIZE, depthU8)
         Log.i(TAG, "MiDaS depth estimated (${INPUT_SIZE}x$INPUT_SIZE) in ${System.currentTimeMillis() - t0} ms")
         return true
@@ -220,22 +227,6 @@ class DepthEstimator(context: Context) {
         return Bitmap.createBitmap(src, 0, 0, src.width, src.height, m, true)
     }
 
-    /** Robust 2nd..98th percentile normalization so single outliers never flatten depth range. */
-    private fun normalizeRobustToU8(values: FloatArray, count: Int): ByteArray {
-        val sorted = values.copyOf(count)
-        sorted.sort()
-        val lo = sorted[(count * 0.02f).toInt().coerceIn(0, count - 1)]
-        val hi = sorted[(count * 0.98f).toInt().coerceIn(0, count - 1)]
-        val span = (hi - lo).coerceAtLeast(1e-4f)
-        val invSpan = 255f / span
-        val out = ByteArray(count)
-        for (i in 0 until count) {
-            val v = ((values[i] - lo) * invSpan + 0.5f).toInt().coerceIn(0, 255)
-            out[i] = v.toByte()
-        }
-        return out
-    }
-
     private fun writePdepAtomically(outFile: File, width: Int, height: Int, data: ByteArray) {
         outFile.parentFile?.mkdirs()
         val tmp = File(outFile.parentFile, "${outFile.name}.tmp")
@@ -247,17 +238,50 @@ class DepthEstimator(context: Context) {
             putShort(width.toShort())
             putShort(height.toShort())
         }.array()
-        FileOutputStream(tmp).use { fos ->
-            fos.write(header)
-            fos.write(data)
-        }
-        if (!tmp.renameTo(outFile)) {
-            tmp.copyTo(outFile, overwrite = true)
+        try {
+            FileOutputStream(tmp).use { fos ->
+                fos.write(header)
+                fos.write(data)
+            }
+            if (!tmp.renameTo(outFile)) {
+                tmp.copyTo(outFile, overwrite = true)
+                tmp.delete()
+            }
+        } catch (e: Exception) {
             tmp.delete()
+            throw e
         }
     }
 
     companion object {
+        private const val MAX_INIT_ATTEMPTS = 3
+
+        /** Robust 2nd..98th percentile normalization filtering non-finite FP16 outliers. */
+        internal fun normalizeRobustToU8(values: FloatArray, count: Int): ByteArray? {
+            if (count <= 0 || values.size < count) return null
+            val finite = FloatArray(count)
+            var finiteCount = 0
+            for (i in 0 until count) {
+                val v = values[i]
+                if (v.isFinite()) {
+                    finite[finiteCount++] = v
+                }
+            }
+            if (finiteCount < 16) return null
+            finite.sort(0, finiteCount)
+            val lo = finite[(finiteCount * 0.02f).toInt().coerceIn(0, finiteCount - 1)]
+            val hi = finite[(finiteCount * 0.98f).toInt().coerceIn(0, finiteCount - 1)]
+            val span = hi - lo
+            if (!span.isFinite() || span <= 1e-4f) return null
+            val invSpan = 255f / span
+            val out = ByteArray(count)
+            for (i in 0 until count) {
+                val raw = values[i]
+                val clamped = if (raw.isFinite()) raw else lo
+                out[i] = ((clamped - lo) * invSpan + 0.5f).toInt().coerceIn(0, 255).toByte()
+            }
+            return out
+        }
         private const val TAG = "PotatoDepth"
         private const val MODEL_ASSET = "models/midas_small_256_fp16.tflite"
         private const val INPUT_SIZE = 256

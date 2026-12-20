@@ -72,6 +72,8 @@ class CameraController(context: Context, val profile: CameraProfile) {
     private var jpegRBroken = false
     private var wantOpen = false
     private var pending: CompletableDeferred<CapturedImage>? = null
+    private var pendingToken: Long = 0L
+    private var nextCaptureToken: Long = 1L
     private var pendingImageBytes: ByteArray? = null
     private var pendingResult: TotalCaptureResult? = null
     private var pendingCaptureFlashMode: FlashMode = FlashMode.OFF
@@ -205,8 +207,23 @@ class CameraController(context: Context, val profile: CameraProfile) {
      */
     suspend fun capture(onShutterFiring: (() -> Unit)? = null): CapturedImage = withTimeout(20_000) {
         val deferred = CompletableDeferred<CapturedImage>()
+        deferred.invokeOnCompletion { cause ->
+            if (cause != null) {
+                handler.post { clearPendingIfSame(deferred) }
+            }
+        }
         handler.post { captureInternal(deferred, onShutterFiring) }
         deferred.await()
+    }
+
+    private fun clearPendingIfSame(deferred: CompletableDeferred<CapturedImage>) {
+        if (pending === deferred) {
+            cancelPrecaptureTimeout()
+            cancelResultWaitTimeout()
+            pending = null
+            pendingImageBytes = null
+            pendingResult = null
+        }
     }
 
     // ------------------------------------------------------------------ internals
@@ -406,14 +423,16 @@ class CameraController(context: Context, val profile: CameraProfile) {
         cancelPrecaptureTimeout()
         cancelResultWaitTimeout()
         pending?.completeExceptionally(IllegalStateException("Superseded"))
+        val token = nextCaptureToken++
         pending = deferred
+        pendingToken = token
         pendingImageBytes = null
         pendingResult = null
         pendingCaptureFlashMode = if (profile.flashAvailable) flashMode else FlashMode.OFF
 
         val useFlashPrecapture = profile.flashAvailable && flashMode != FlashMode.OFF && ps != null
         if (!useFlashPrecapture) {
-            submitStillCapture(s, dev, r, cfg, onShutterFiring)
+            submitStillCapture(s, dev, r, cfg, token, onShutterFiring)
             return
         }
 
@@ -431,7 +450,7 @@ class CameraController(context: Context, val profile: CameraProfile) {
                 val curReader = reader
                 val curCfg = config
                 if (curSession != null && curDev != null && curReader != null && curCfg != null) {
-                    submitStillCapture(curSession, curDev, curReader, curCfg, onShutterFiring)
+                    submitStillCapture(curSession, curDev, curReader, curCfg, token, onShutterFiring)
                 } else {
                     pending = null
                     deferred.completeExceptionally(IllegalStateException("Camera closed during flash metering"))
@@ -439,8 +458,25 @@ class CameraController(context: Context, val profile: CameraProfile) {
             }
 
             var sawPrecapture = false
+            var triggerFrameNumber = Long.MAX_VALUE
+            val triggerTag = Any()
             val precaptureListener = object : CameraCaptureSession.CaptureCallback() {
+                override fun onCaptureStarted(
+                    session: CameraCaptureSession,
+                    request: CaptureRequest,
+                    timestamp: Long,
+                    frameNumber: Long,
+                ) {
+                    if (request.tag === triggerTag && frameNumber < triggerFrameNumber) {
+                        triggerFrameNumber = frameNumber
+                    }
+                }
+
                 private fun checkAe(result: CaptureResult) {
+                    // Ignore stale pre-trigger repeating frames so pre-flash metering actually runs.
+                    if (result.frameNumber < triggerFrameNumber && !sawPrecapture) {
+                        return
+                    }
                     val aeState = result.get(CaptureResult.CONTROL_AE_STATE)
                     if (aeState == null) {
                         fireOnce()
@@ -478,6 +514,7 @@ class CameraController(context: Context, val profile: CameraProfile) {
             val triggerReq = dev.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
                 addTarget(ps)
                 applyCommon(this, applyZoom = true)
+                setTag(triggerTag)
                 set(CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER, CameraMetadata.CONTROL_AE_PRECAPTURE_TRIGGER_START)
             }
             s.capture(triggerReq.build(), precaptureListener, handler)
@@ -489,7 +526,7 @@ class CameraController(context: Context, val profile: CameraProfile) {
         } catch (e: Exception) {
             Log.w(TAG, "AE precapture trigger failed, falling back to direct still capture", e)
             cancelPrecaptureTimeout()
-            submitStillCapture(s, dev, r, cfg, onShutterFiring)
+            submitStillCapture(s, dev, r, cfg, token, onShutterFiring)
         }
     }
 
@@ -498,13 +535,21 @@ class CameraController(context: Context, val profile: CameraProfile) {
         dev: CameraDevice,
         r: ImageReader,
         cfg: CaptureConfig,
+        token: Long,
         onShutterFiring: (() -> Unit)?,
     ) {
         val deferred = pending ?: return
-        onShutterFiring?.invoke()
+        var shutterNotified = false
+        fun notifyShutterOnce() {
+            if (!shutterNotified) {
+                shutterNotified = true
+                onShutterFiring?.invoke()
+            }
+        }
         try {
             val b = dev.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE)
             b.addTarget(r.surface)
+            b.setTag(token)
             // In full-sensor mode zoom must stay at 1x (HAL requirement).
             applyCommon(b, applyZoom = !cfg.maxResMode)
             if (cfg.maxResMode && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
@@ -514,10 +559,19 @@ class CameraController(context: Context, val profile: CameraProfile) {
             b.set(CaptureRequest.JPEG_ORIENTATION, (profile.sensorOrientation + deviceOrientation) % 360)
             b.set(CaptureRequest.JPEG_QUALITY, 100.toByte())
             s.capture(b.build(), object : CameraCaptureSession.CaptureCallback() {
+                override fun onCaptureStarted(
+                    session: CameraCaptureSession, request: CaptureRequest, timestamp: Long, frameNumber: Long,
+                ) {
+                    if (pending === deferred && request.tag == token) {
+                        notifyShutterOnce()
+                    }
+                }
+
                 override fun onCaptureCompleted(
                     session: CameraCaptureSession, request: CaptureRequest, result: TotalCaptureResult,
                 ) {
-                    if (pending !== deferred) return
+                    if (pending !== deferred || request.tag != token) return
+                    notifyShutterOnce()
                     pendingResult = result
                     tryCompleteCapture(forceWithoutResult = false)
                 }
@@ -525,7 +579,7 @@ class CameraController(context: Context, val profile: CameraProfile) {
                 override fun onCaptureFailed(
                     session: CameraCaptureSession, request: CaptureRequest, failure: CaptureFailure,
                 ) {
-                    if (pending !== deferred) return
+                    if (pending !== deferred || request.tag != token) return
                     cancelResultWaitTimeout()
                     pendingImageBytes = null
                     pendingResult = null
@@ -560,7 +614,8 @@ class CameraController(context: Context, val profile: CameraProfile) {
         } finally {
             image.close()
         }
-        if (pending == null) return
+        val active = pending ?: return
+        if (pendingToken == 0L) return
         pendingImageBytes = bytes
         if (pendingResult != null) {
             tryCompleteCapture(forceWithoutResult = false)
@@ -568,7 +623,12 @@ class CameraController(context: Context, val profile: CameraProfile) {
             // Wait briefly for TotalCaptureResult so FLASH_STATE_FIRED is accurate even if
             // ImageReader delivers bytes slightly before onCaptureCompleted fires.
             cancelResultWaitTimeout()
-            val timeout = Runnable { tryCompleteCapture(forceWithoutResult = true) }
+            val expectedToken = pendingToken
+            val timeout = Runnable {
+                if (pending === active && pendingToken == expectedToken) {
+                    tryCompleteCapture(forceWithoutResult = true)
+                }
+            }
             resultWaitTimeoutRunnable = timeout
             handler.postDelayed(timeout, 600L)
         }

@@ -124,17 +124,10 @@ fun FilmPickerStrip(
                     filmId = film.id,
                     compact = false,
                     cornerRadius = 6.5.dp,
+                    contentDescription = film.name,
                     modifier = Modifier.fillMaxSize(),
                 )
             }
         }
     }
-}
-
-fun parseHexColor(hex: String): Color {
-    val clean = hex.removePrefix("#")
-    return runCatching {
-        val rgb = clean.toLong(16)
-        Color(0xFF000000 or rgb)
-    }.getOrDefault(DarkPotatoColors.accent)
 }

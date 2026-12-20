@@ -15,8 +15,11 @@ if (-not (Test-Path "$sdk\cmdline-tools\latest\bin\android.exe")) {
     Remove-Item -Recurse -Force "$sdk\cmdline-tools\tmp"
 }
 
-$jdk = Get-ChildItem "C:\Program Files\Microsoft" -Directory -Filter "jdk-17*" | Select-Object -First 1 -ExpandProperty FullName
-$env:JAVA_HOME = $jdk
+if (-not $env:JAVA_HOME -or -not (Test-Path (Join-Path $env:JAVA_HOME 'bin\java.exe'))) {
+    $jdk = Get-ChildItem "C:\Program Files\Microsoft" -Directory -Filter "jdk-17*" -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty FullName
+    if (-not $jdk) { throw "JAVA_HOME is not set and Microsoft OpenJDK 17 was not found." }
+    $env:JAVA_HOME = $jdk
+}
 
 Write-Host "3. Installing Android SDK 35, Build-Tools 35, Platform-Tools, and NDK 27..."
 & "$sdk\cmdline-tools\latest\bin\android.exe" --no-metrics sdk install "platform-tools" "platforms;android-35" "build-tools;35.0.0" "ndk;27.2.12479018"

@@ -184,6 +184,7 @@ fun CameraScreen(vm: CameraViewModel) {
         vm.cancelCountdown()
     }
     var showSettings by remember { mutableStateOf(false) }
+    var locationStatusMessage by remember { mutableStateOf<String?>(null) }
     var showBlackout by remember { mutableStateOf(false) }
     var focusPoint by remember { mutableStateOf<FocusPoint?>(null) }
 
@@ -208,10 +209,11 @@ fun CameraScreen(vm: CameraViewModel) {
         val granted = grants[Manifest.permission.ACCESS_FINE_LOCATION] == true ||
             grants[Manifest.permission.ACCESS_COARSE_LOCATION] == true
         if (granted) {
+            locationStatusMessage = null
             vm.updateSaveLocation(true)
         } else {
             vm.updateSaveLocation(false)
-            vm.message = "Location permission denied — GPS tagging off"
+            locationStatusMessage = "Location permission denied — GPS tagging is off."
         }
     }
 
@@ -261,10 +263,11 @@ fun CameraScreen(vm: CameraViewModel) {
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
                 Lifecycle.Event.ON_RESUME -> {
+                    vm.onResumeCamera()
                     glViewRef?.onResume()
-                    surfaceTextureRef?.let { vm.onSurfaceTexture(it) }
                 }
                 Lifecycle.Event.ON_PAUSE -> {
+                    surfaceTextureRef = null
                     vm.onStop()
                     glViewRef?.onPause()
                 }
@@ -274,8 +277,14 @@ fun CameraScreen(vm: CameraViewModel) {
         lifecycleOwner.lifecycle.addObserver(observer)
         onDispose {
             lifecycleOwner.lifecycle.removeObserver(observer)
+            val rendererToRelease = rendererRef
+            val glView = glViewRef
+            surfaceTextureRef = null
             vm.onStop()
-            glViewRef?.onPause()
+            if (glView != null && rendererToRelease != null) {
+                runCatching { glView.queueEvent { rendererToRelease.release() } }
+            }
+            glView?.onPause()
         }
     }
 
@@ -353,7 +362,7 @@ fun CameraScreen(vm: CameraViewModel) {
             }
         }
 
-        // 2. Middle: Live View (real-time 33^3 LUT + halation + vignette + grain + grid + tap-to-focus)
+        // 2. Middle: Live View (real-time 48^3 LUT + halation + vignette + grain + grid + tap-to-focus)
         //    GLSurfaceView stays constant-sized while OpenGL renders the smoothly animated aspect frame
         //    so ratio transitions have zero SurfaceView resize flicker.
         BoxWithConstraints(
@@ -516,6 +525,24 @@ fun CameraScreen(vm: CameraViewModel) {
                     ) {
                         Text(text = camState.message, color = colors.danger, fontSize = 14.sp)
                     }
+                } else if (vm.isInitialized && (profile == null || vm.films.isEmpty())) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .background(colors.background.copy(alpha = 0.88f))
+                            .padding(24.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            text = if (profile == null) {
+                                "No compatible back camera found on this device."
+                            } else {
+                                "Film catalog unavailable. Please restart the app."
+                            },
+                            color = colors.danger,
+                            fontSize = 14.sp,
+                        )
+                    }
                 }
 
                 // Centered self-timer countdown badge inside the live viewfinder
@@ -552,12 +579,13 @@ fun CameraScreen(vm: CameraViewModel) {
                         modifier = Modifier
                             .align(Alignment.TopCenter)
                             .padding(top = 10.dp)
+                            .rotateInPlaceWithBounds(uiRotation)
                             .clip(pillShape)
                             .background(Color.Black.copy(alpha = 0.62f))
                             .border(1.dp, colors.accent.copy(alpha = 0.72f), pillShape)
-                            .padding(start = 11.dp, end = 6.dp, top = 5.dp, bottom = 5.dp),
+                            .padding(start = 11.dp, end = 4.dp, top = 2.dp, bottom = 2.dp),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
                         Text(
                             text = "1 / 2 · DOUBLE EXP",
@@ -569,16 +597,20 @@ fun CameraScreen(vm: CameraViewModel) {
                         )
                         Box(
                             modifier = Modifier
-                                .size(20.dp)
-                                .clip(RoundedCornerShape(10.dp))
+                                .size(32.dp)
+                                .clip(RoundedCornerShape(16.dp))
                                 .background(Color.White.copy(alpha = 0.14f))
+                                .semantics {
+                                    contentDescription = "Discard first double exposure"
+                                    role = Role.Button
+                                }
                                 .clickable {
                                     view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
                                     vm.discardPendingDoubleExposure()
                                 },
                             contentAlignment = Alignment.Center,
                         ) {
-                            Canvas(modifier = Modifier.size(8.dp)) {
+                            Canvas(modifier = Modifier.size(9.dp)) {
                                 val stroke = 1.6.dp.toPx()
                                 val c = Color(0xFFF3EFE8)
                                 drawLine(c, Offset(0f, 0f), Offset(size.width, size.height), stroke, StrokeCap.Round)
@@ -613,10 +645,15 @@ fun CameraScreen(vm: CameraViewModel) {
                     vm.message = null
                 }
                 val toastShape = RoundedCornerShape(8.dp)
+                val toastTopPadding = if (vm.hasPendingFirstExposure && activeControl != ActiveControl.FILTER_GRID) {
+                    54.dp
+                } else {
+                    12.dp
+                }
                 Box(
                     modifier = Modifier
                         .align(Alignment.TopCenter)
-                        .padding(12.dp)
+                        .padding(top = toastTopPadding, start = 12.dp, end = 12.dp)
                         .clip(toastShape)
                         .background(colors.elevatedSurface.copy(alpha = 0.94f))
                         .border(1.dp, colors.muted.copy(alpha = 0.22f), toastShape)
@@ -698,6 +735,8 @@ fun CameraScreen(vm: CameraViewModel) {
                                     formatValue = { v -> "%.1f×".format(v) },
                                     modifier = Modifier.padding(horizontal = 16.dp),
                                 )
+                            } else {
+                                Text("Zoom control not supported on this device", color = colors.muted, fontSize = 12.sp)
                             }
                         }
                         ActiveControl.RATIO -> {
@@ -941,7 +980,9 @@ fun CameraScreen(vm: CameraViewModel) {
                 busy = vm.shutterBusy,
                 countingDown = vm.isCountingDown,
                 doubleExpHalf = vm.hasPendingFirstExposure,
-                enabled = camState is CameraController.State.Ready && (!vm.shutterBusy || vm.isCountingDown),
+                enabled = camState is CameraController.State.Ready &&
+                    vm.selectedFilm != null &&
+                    (!vm.shutterBusy || vm.isCountingDown),
                 modifier = Modifier.align(Alignment.Center),
                 onClick = {
                     view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
@@ -985,8 +1026,10 @@ fun CameraScreen(vm: CameraViewModel) {
             onShowGridChange = { vm.updateShowGrid(it) },
             onSaveLocationChange = { wantEnabled ->
                 if (!wantEnabled) {
+                    locationStatusMessage = null
                     vm.updateSaveLocation(false)
                 } else if (vm.locationHelper.hasPermission()) {
+                    locationStatusMessage = null
                     vm.updateSaveLocation(true)
                 } else {
                     locationLauncher.launch(
@@ -997,10 +1040,14 @@ fun CameraScreen(vm: CameraViewModel) {
                     )
                 }
             },
+            locationStatusMessage = locationStatusMessage,
             profile = profile,
             cameraState = camState,
             coreVersion = vm.coreVersion,
-            onDismiss = { showSettings = false },
+            onDismiss = {
+                locationStatusMessage = null
+                showSettings = false
+            },
         )
     }
 }
@@ -1253,9 +1300,19 @@ private fun ShutterButton(
         label = "windingAngle",
     )
 
+    val shutterLabel = when {
+        countingDown -> "Cancel self-timer countdown"
+        busy -> "Developing exposure"
+        doubleExpHalf -> "Take second exposure"
+        else -> "Take photo"
+    }
     Box(
         modifier = modifier
             .size(76.dp)
+            .semantics {
+                contentDescription = shutterLabel
+                role = Role.Button
+            }
             .clickable(
                 enabled = enabled,
                 interactionSource = remember { MutableInteractionSource() },
@@ -1547,6 +1604,7 @@ private fun FilterBoxButton(
                 filmId = filmId,
                 compact = true,
                 cornerRadius = 7.dp,
+                contentDescription = films.firstOrNull { it.id == filmId }?.name ?: filmId,
                 modifier = Modifier.fillMaxSize(),
             )
         }

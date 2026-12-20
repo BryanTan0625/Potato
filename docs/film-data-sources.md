@@ -38,9 +38,12 @@ Run from `d:\Potato\core`:
 
 ```powershell
 cargo test --release -p potato-core
+cargo run --release -p potato-cli -- list
+cargo run --release -p potato-cli -- render input.jpg --film portrait400 -o out.jpg
 cargo run --release -p potato-cli -- contact-sheet -o sheet.jpg
 cargo run --release -p potato-cli -- contact-sheet --chart -o colorchecker.jpg
 cargo run --release -p potato-cli -- exposure-ladder portrait400 -o ladder_portra400.jpg
+cargo run --release -p potato-cli -- flash-ladder portrait400 -o flash_ladder_portra400.jpg
 cargo run --release -p potato-cli -- curves portrait400
 cargo run --release -p potato-cli -- bench
 ```

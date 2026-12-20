@@ -44,7 +44,7 @@ fn srgb_to_lab(srgb: [f32; 3]) -> [f32; 3] {
     let b = srgb_to_linear(srgb[2]);
     let x = (0.4124564 * r + 0.3575761 * g + 0.1804375 * b) / 0.95047;
     let y = (0.2126729 * r + 0.7151522 * g + 0.0721750 * b) / 1.00000;
-    let z = (0.0193339 * r + 0.1191920 * g + 0.9503041 * b) / 1.08883;
+    let z = (0.0193339 * r + 0.119_192 * g + 0.9503041 * b) / 1.08883;
     let f = |t: f32| {
         if t > 0.008856 {
             t.cbrt()
@@ -214,18 +214,18 @@ fn preview_lut_f16_matches_pipeline_lut_nodes() {
         // Sample every 19th node across both LUTs for speed while covering the full 3D lattice
         for (i, node) in luts.lut1.nodes.iter().enumerate().step_by(19) {
             let off = i * 8;
-            for c in 0..3 {
+            for (c, &expected) in node.iter().enumerate().take(3) {
                 let bits = u16::from_le_bytes([preview.lut1_rgba16f[off + c * 2], preview.lut1_rgba16f[off + c * 2 + 1]]);
                 let decoded = f16_bits_to_f32(bits);
-                assert!((decoded - node[c]).abs() < 2e-3, "lut1 mismatch on {} idx {i}: {decoded} vs {}", f.id, node[c]);
+                assert!((decoded - expected).abs() < 2e-3, "lut1 mismatch on {} idx {i}: {decoded} vs {expected}", f.id);
             }
         }
         for (i, node) in luts.lut2.nodes.iter().enumerate().step_by(19) {
             let off = i * 8;
-            for c in 0..3 {
+            for (c, &expected) in node.iter().enumerate().take(3) {
                 let bits = u16::from_le_bytes([preview.lut2_rgba16f[off + c * 2], preview.lut2_rgba16f[off + c * 2 + 1]]);
                 let decoded = f16_bits_to_f32(bits);
-                assert!((decoded - node[c]).abs() < 2e-3, "lut2 mismatch on {} idx {i}: {decoded} vs {}", f.id, node[c]);
+                assert!((decoded - expected).abs() < 2e-3, "lut2 mismatch on {} idx {i}: {decoded} vs {expected}", f.id);
             }
         }
     }
@@ -892,4 +892,108 @@ fn double_exposure_handles_mismatched_dimensions_and_edit_session_roundtrip() {
     let _ = std::fs::remove_file(&neg2);
     let _ = std::fs::remove_file(&out);
     let _ = std::fs::remove_file(&thumb);
+}
+
+#[test]
+fn non_finite_ev_and_flash_are_sanitized() {
+    let (spec, luts) = film::get_film("portrait400").unwrap();
+    let img = LinearImage::from_srgb8(16, 16, vec![128u8; 16 * 16 * 3]);
+    let base = render_linear_image_with_flash(&img, spec, luts, 0.0, 0.0, None, 7);
+    let nan_ev = render_linear_image_with_flash(&img, spec, luts, f32::NAN, f32::NAN, None, 7);
+    let inf_ev = render_linear_image_with_flash(&img, spec, luts, f32::INFINITY, f32::NEG_INFINITY, None, 7);
+    assert_eq!(base, nan_ev, "NaN EV/flash must sanitize to 0.0 rather than turning output black");
+    assert_eq!(base, inf_ev, "Inf EV/flash must sanitize to 0.0");
+}
+
+#[test]
+fn malformed_and_empty_jpegs_return_decode_error() {
+    assert!(decode_negative_bytes(&[], None).is_err());
+    assert!(decode_negative_bytes(b"not a jpeg", None).is_err());
+    assert!(decode_negative_bytes(&[0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x05], None).is_err());
+}
+
+#[test]
+fn boundary_and_zero_dimensions_do_not_panic() {
+    let (spec, luts) = film::get_film("cine800t").unwrap();
+    let zero = LinearImage::from_srgb8(0, 10, Vec::new());
+    assert!(render_owned_image(zero, spec, luts, 0.0, 1).is_empty());
+
+    for (w, h) in [(1usize, 1usize), (1, 32), (32, 1), (17, 13)] {
+        let neg = LinearImage::from_srgb8(w, h, vec![120u8; w * h * 3]);
+        let out = render_linear_image_with_flash(&neg, spec, luts, 0.0, 0.5, None, 42);
+        assert_eq!(out.len(), w * h * 3);
+    }
+}
+
+#[test]
+fn invalid_film_and_missing_depth_map_return_error() {
+    let tmp = std::env::temp_dir().join("potato_neg_test_missing_depth.jpg");
+    Encoder::new_file(&tmp, 90)
+        .unwrap()
+        .encode(&vec![128u8; 32 * 24 * 3], 32, 24, ColorType::Rgb)
+        .unwrap();
+    let out = std::env::temp_dir().join("potato_neg_test_missing_depth_out.jpg");
+
+    let bad_film = render(RenderRequest {
+        negative_path: tmp.to_string_lossy().to_string(),
+        second_negative_path: None,
+        film_id: "does_not_exist".to_string(),
+        edit_ev: 0.0,
+        flash_strength: 0.0,
+        depth_map_path: None,
+        output_path: out.to_string_lossy().to_string(),
+        thumb_path: String::new(),
+        jpeg_quality: 90,
+        max_long_edge: None,
+        aspect_ratio: None,
+    });
+    assert!(matches!(bad_film, Err(PotatoError::InvalidFilm(_))));
+
+    let bad_depth = EditSession::open(
+        tmp.to_string_lossy().to_string(),
+        None,
+        "portrait400".to_string(),
+        320,
+        Some("Z:\\definitely_missing_depth.bin".to_string()),
+        None,
+    );
+    assert!(bad_depth.is_err());
+
+    let bad_render_depth = render(RenderRequest {
+        negative_path: tmp.to_string_lossy().to_string(),
+        second_negative_path: None,
+        film_id: "portrait400".to_string(),
+        edit_ev: 0.0,
+        flash_strength: 0.6,
+        depth_map_path: Some("Z:\\definitely_missing_depth.bin".to_string()),
+        output_path: out.to_string_lossy().to_string(),
+        thumb_path: String::new(),
+        jpeg_quality: 90,
+        max_long_edge: None,
+        aspect_ratio: None,
+    });
+    assert!(bad_render_depth.is_err());
+
+    let _ = std::fs::remove_file(&tmp);
+    let _ = std::fs::remove_file(&out);
+}
+
+#[test]
+fn endura_print_finish_builds_and_renders_valid_output() {
+    let stock_toml = include_str!("../../../films/portrait-400.toml").replace("finish = \"frontier\"", "finish = \"endura\"");
+    let finish_toml = include_str!("../../../films/finishes/endura.toml");
+    let stock: crate::emulsion::StockSpec = toml::from_str(&stock_toml).unwrap();
+    let finish: crate::emulsion::FinishSpec = toml::from_str(finish_toml).unwrap();
+    let model = crate::emulsion::FilmModel::build(&stock, &finish).expect("endura print finish must build");
+    let rgb = model.render_scene([MID_GREY, MID_GREY, MID_GREY]);
+    assert!(rgb.iter().all(|v| v.is_finite() && (0.0..=1.0).contains(v)));
+}
+
+#[test]
+fn crop_center_aspect_ignores_non_finite_and_negative_ratios() {
+    let img = LinearImage::from_srgb8(100, 80, vec![90u8; 100 * 80 * 3]);
+    for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.0, -1.5] {
+        let out = crop_center_aspect(img.clone(), Some(bad));
+        assert_eq!((out.width, out.height), (100, 80));
+    }
 }

@@ -11,14 +11,19 @@ $modelsDir = Join-Path $repoRoot "android\app\src\main\assets\models"
 $destFile = Join-Path $modelsDir "midas_small_256_fp16.tflite"
 $url = "https://huggingface.co/litert-community/MiDaS-small/resolve/main/midas_small_256_fp16.tflite"
 $expectedMinBytes = 30000000
+$expectedSha256 = "bec9bce704789e504ec306196fcb0aabe90fd25c2b9d7db382339741950890ca"
 
 New-Item -ItemType Directory -Force -Path $modelsDir | Out-Null
 
 if ((Test-Path $destFile) -and (-not $Force)) {
     $len = (Get-Item $destFile).Length
     if ($len -ge $expectedMinBytes) {
-        Write-Host "MiDaS depth model already present ($len bytes): $destFile"
-        exit 0
+        $existingHash = (Get-FileHash -Algorithm SHA256 $destFile).Hash.ToLower()
+        if ($existingHash -eq $expectedSha256) {
+            Write-Host "MiDaS depth model already present and verified ($len bytes): $destFile"
+            exit 0
+        }
+        Write-Warning "Existing MiDaS model checksum mismatch ($existingHash); re-downloading..."
     }
 }
 
@@ -30,8 +35,11 @@ try {
     if ($len -lt $expectedMinBytes) {
         throw "Downloaded model is unexpectedly small ($len bytes)"
     }
+    $hash = (Get-FileHash -Algorithm SHA256 $tmpFile).Hash.ToLower()
+    if ($hash -ne $expectedSha256) {
+        throw "Downloaded MiDaS model SHA-256 mismatch: expected $expectedSha256, got $hash"
+    }
     Move-Item -Force $tmpFile $destFile
-    $hash = (Get-FileHash -Algorithm SHA256 $destFile).Hash.ToLower()
     Write-Host "Saved $destFile ($len bytes, sha256=$hash)"
 } catch {
     if (Test-Path $tmpFile) { Remove-Item -Force $tmpFile }

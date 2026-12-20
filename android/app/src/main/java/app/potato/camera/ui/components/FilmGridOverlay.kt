@@ -188,6 +188,7 @@ fun FilmGridOverlay(
                                 filmId = film.id,
                                 compact = false,
                                 cornerRadius = 6.5.dp,
+                                contentDescription = null,
                                 modifier = Modifier.fillMaxSize(),
                             )
                         }

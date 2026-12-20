@@ -139,7 +139,15 @@ class FilmPreviewRenderer(
             lut1Tex = 0
             lut2Tex = 0
         }
-        program = buildProgram(VERTEX, FRAGMENT)
+        program = runCatching { buildProgram(VERTEX, FRAGMENT) }
+            .onFailure { Log.e("PotatoGL", "Shader build failed; preview disabled", it) }
+            .getOrDefault(0)
+        if (program == 0) {
+            surfaceTexture?.release()
+            val st = SurfaceTexture(0)
+            surfaceTexture = st
+            return
+        }
         aPos = GLES30.glGetAttribLocation(program, "aPos")
         uTexMatrix = GLES30.glGetUniformLocation(program, "uTexMatrix")
         uCropScale = GLES30.glGetUniformLocation(program, "uCropScale")
@@ -205,6 +213,7 @@ class FilmPreviewRenderer(
     }
 
     override fun onDrawFrame(gl: GL10?) {
+        if (program == 0) return
         val st = surfaceTexture ?: return
         try {
             st.updateTexImage()
@@ -306,6 +315,24 @@ class FilmPreviewRenderer(
             GLES30.GL_HALF_FLOAT,
             buf,
         )
+    }
+
+    /** Releases EGL textures, shader program, SurfaceTexture, and LUT staging buffer on GL thread. */
+    fun release() {
+        runCatching { surfaceTexture?.release() }
+        surfaceTexture = null
+        if (program != 0) {
+            runCatching { GLES30.glDeleteProgram(program) }
+            program = 0
+        }
+        if (oesTex != 0 || lut1Tex != 0 || lut2Tex != 0) {
+            runCatching { GLES30.glDeleteTextures(3, intArrayOf(oesTex, lut1Tex, lut2Tex), 0) }
+            oesTex = 0
+            lut1Tex = 0
+            lut2Tex = 0
+        }
+        lutUploadBuffer = null
+        hasUploadedLut = false
     }
 
     private fun buildProgram(vs: String, fs: String): Int {
@@ -511,20 +538,27 @@ void main() {
         scene *= falloff;
     }
 
-    // 3. 9-tap physical halation re-exposing the emulsion before development
+    // 3. 9-tap physical halation using screen-space aspect-corrected offsets transformed into camera UV space
     if (uHalationAmount > 0.0001) {
-        vec2 r1 = vec2(uHalationRadius * 0.75);
-        vec2 r2 = vec2(uHalationRadius * 1.65);
+        vec2 pxScale = vec2(longEdge / max(uResolution.x, 1.0), longEdge / max(uResolution.y, 1.0));
+        vec2 dx1 = (uTexMatrix * vec4(uHalationRadius * 0.75 * uCropScale.x * pxScale.x, 0.0, 0.0, 0.0)).xy;
+        vec2 dy1 = (uTexMatrix * vec4(0.0, uHalationRadius * 0.75 * uCropScale.y * pxScale.y, 0.0, 0.0)).xy;
+        vec2 dx2 = dx1 * 2.2;
+        vec2 dy2 = dy1 * 2.2;
         float glow = highlightEnergy(vCamUv, uHalationThreshold) * 0.20;
-        glow += highlightEnergy(vCamUv + vec2( r1.x,  0.0), uHalationThreshold) * 0.12;
-        glow += highlightEnergy(vCamUv + vec2(-r1.x,  0.0), uHalationThreshold) * 0.12;
-        glow += highlightEnergy(vCamUv + vec2( 0.0,  r1.y), uHalationThreshold) * 0.12;
-        glow += highlightEnergy(vCamUv + vec2( 0.0, -r1.y), uHalationThreshold) * 0.12;
-        glow += highlightEnergy(vCamUv + vec2( r2.x,  r2.y), uHalationThreshold) * 0.08;
-        glow += highlightEnergy(vCamUv + vec2(-r2.x,  r2.y), uHalationThreshold) * 0.08;
-        glow += highlightEnergy(vCamUv + vec2( r2.x, -r2.y), uHalationThreshold) * 0.08;
-        glow += highlightEnergy(vCamUv + vec2(-r2.x, -r2.y), uHalationThreshold) * 0.08;
-        scene += uHalationTint * (glow * uHalationAmount);
+        glow += highlightEnergy(vCamUv + dx1, uHalationThreshold) * 0.12;
+        glow += highlightEnergy(vCamUv - dx1, uHalationThreshold) * 0.12;
+        glow += highlightEnergy(vCamUv + dy1, uHalationThreshold) * 0.12;
+        glow += highlightEnergy(vCamUv - dy1, uHalationThreshold) * 0.12;
+        glow += highlightEnergy(vCamUv + dx2 + dy2, uHalationThreshold) * 0.08;
+        glow += highlightEnergy(vCamUv - dx2 + dy2, uHalationThreshold) * 0.08;
+        glow += highlightEnergy(vCamUv + dx2 - dy2, uHalationThreshold) * 0.08;
+        glow += highlightEnergy(vCamUv - dx2 - dy2, uHalationThreshold) * 0.08;
+        // Apply current pixel's vignette weighting to match post-vignette CPU halation falloff
+        vec2 vAspect = uResolution / longEdge;
+        vec2 vd = (vScreenUv - 0.5) * 2.0 * vAspect;
+        float vFalloff = (uVignette > 0.0001) ? clamp(1.0 - uVignette * dot(vd, vd) * 0.85, 0.25, 1.0) : 1.0;
+        scene += uHalationTint * (glow * vFalloff * uHalationAmount);
     }
 
     // 4. Log2 exposure encode -> Stage-1 LUT (normalised dye-layer densities)

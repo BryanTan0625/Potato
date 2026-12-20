@@ -130,4 +130,18 @@ class PhotoRatioTest {
         assertEquals(4, clampedRatioIndex(9.5f, 5))
         assertEquals(0, clampedRatioIndex(1f, 0))
     }
+
+    @Test
+    fun `ratio helpers handle zero negative and non-finite inputs safely`() {
+        val (fw, fh) = fitAspectRect(0f, 100f, Float.NaN)
+        assertTrue(fw.isFinite() && fh.isFinite())
+
+        val (sx, sy) = computeCenterCropScale(0f, -1f)
+        assertTrue(sx.isFinite() && sy.isFinite())
+
+        assertEquals(listOf(0, 0, 0, 0), computeUprightCropRect(0, 0, Float.NaN).toList())
+        assertEquals(listOf(0, 0, 300, 400), computeUprightCropRect(300, 400, Float.NaN).toList())
+        assertEquals(listOf(0, 0, 300, 400), computeUprightCropRect(300, 400, Float.POSITIVE_INFINITY).toList())
+        assertEquals(listOf(0, 0, 300, 400), computeUprightCropRect(300, 400, -1f).toList())
+    }
 }

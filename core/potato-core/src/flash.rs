@@ -61,9 +61,11 @@ impl RawDepthMap {
 
     pub fn to_pdep_bytes(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(8 + self.data.len());
+        let w = self.width.min(u16::MAX as usize) as u16;
+        let h = self.height.min(u16::MAX as usize) as u16;
         out.extend_from_slice(PDEP_MAGIC);
-        out.extend_from_slice(&(self.width as u16).to_le_bytes());
-        out.extend_from_slice(&(self.height as u16).to_le_bytes());
+        out.extend_from_slice(&w.to_le_bytes());
+        out.extend_from_slice(&h.to_le_bytes());
         out.extend_from_slice(&self.data);
         out
     }
@@ -362,11 +364,11 @@ fn box_blur_2d(src: &[f32], w: usize, h: usize, radius: usize) -> Vec<f32> {
             sum += row[dx.clamp(0, w as isize - 1) as usize];
         }
         dst[0] = sum * inv_win;
-        for x in 1..w {
+        for (x, slot) in dst.iter_mut().enumerate().skip(1) {
             let add_x = (x as isize + r).min(w as isize - 1) as usize;
             let rem_x = (x as isize - r - 1).max(0) as usize;
             sum += row[add_x] - row[rem_x];
-            dst[x] = sum * inv_win;
+            *slot = sum * inv_win;
         }
     });
 

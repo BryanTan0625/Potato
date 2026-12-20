@@ -18,6 +18,7 @@ import app.potato.camera.camera.Quality
 import app.potato.camera.ml.DepthEstimator
 import app.potato.camera.util.PhotoMetadataFormatter
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
@@ -73,6 +74,8 @@ class PhotoRepository(context: Context) {
         flashEffectStrength: Float = DEFAULT_FLASH_STRENGTH,
         location: Location? = null,
         secondNegativeBytes: ByteArray? = null,
+        firstFlashFired: Boolean = flashFired,
+        secondFlashFired: Boolean = false,
     ): PhotoEntity {
         val id = UUID.randomUUID().toString()
         val createdAt = System.currentTimeMillis()
@@ -95,9 +98,15 @@ class PhotoRepository(context: Context) {
                 neg2File.writeBytes(secondNegativeBytes)
             }
 
+            // For double exposure where only Shot 2 fired flash, estimate depth from Shot 2.
+            val depthSourceFile = if (neg2File != null && !firstFlashFired && secondFlashFired) {
+                neg2File
+            } else {
+                negFile
+            }
             val savedDepthPath: String? = if (
                 initialFlashStrength > 0f &&
-                depthEstimator.estimateToFile(negFile, depthFile, aspectRatio.longOverShort)
+                depthEstimator.estimateToFile(depthSourceFile, depthFile, aspectRatio.longOverShort)
             ) {
                 depthFile.absolutePath
             } else {
@@ -208,7 +217,9 @@ class PhotoRepository(context: Context) {
         File(tempDir, "pending_double_exp_${System.currentTimeMillis()}.jpg")
 
     suspend fun persistNewPhoto(entity: PhotoEntity) {
-        dao.upsert(entity)
+        withContext(NonCancellable) {
+            dao.upsert(entity)
+        }
     }
 
     /**
@@ -222,11 +233,12 @@ class PhotoRepository(context: Context) {
         if (!negFile.exists()) return null
 
         val thumbFile = File(existing.thumbPath)
+        val tempThumb = File(tempDir, "thumb_reedit_${existing.id}.jpg")
         val tempOut = File(tempDir, "reedit_${existing.id}.jpg")
 
         val clampedEv = newEditEv.coerceIn(-2f, 2f)
         val snappedEv = if (abs(clampedEv) < 0.01f) 0f else uniffi.potato_core.snapEv(clampedEv, 0.01f)
-        val persistedDepthPath = existing.depthMapPath?.takeIf { File(it).exists() }
+        val persistedDepthPath = existing.depthMapPath?.takeIf { isValidPdepFile(File(it)) }
         val persistedSecondNegPath = existing.secondNegativePath?.takeIf { File(it).exists() }
         val photoAspect = PhotoRatio.fromRaw(existing.aspectRatio).longOverShort
 
@@ -240,12 +252,19 @@ class PhotoRepository(context: Context) {
                     flashStrength = existing.flashStrength,
                     depthMapPath = persistedDepthPath,
                     outputPath = tempOut.absolutePath,
-                    thumbPath = thumbFile.absolutePath,
+                    thumbPath = tempThumb.absolutePath,
                     jpegQuality = 95u.toUByte(),
                     maxLongEdge = existing.maxLongEdge?.toUInt(),
                     aspectRatio = photoAspect,
                 )
             )
+            // Atomically replace thumbnail so concurrent Gallery/ViewModel decodes never see torn JPEGs.
+            if (tempThumb.exists()) {
+                if (!tempThumb.renameTo(thumbFile)) {
+                    tempThumb.copyTo(thumbFile, overwrite = true)
+                    tempThumb.delete()
+                }
+            }
 
             val currentUri = Uri.parse(existing.exportUri)
             writeExif(
@@ -271,12 +290,29 @@ class PhotoRepository(context: Context) {
                 exportUri = finalUri.toString(),
                 editRevision = existing.editRevision + 1,
             )
-            dao.upsert(updated)
+            withContext(NonCancellable) {
+                dao.upsert(updated)
+            }
             return updated
         } finally {
+            tempThumb.delete()
             tempOut.delete()
         }
     }
+
+    private fun isValidPdepFile(file: File): Boolean = runCatching {
+        if (!file.exists() || file.length() < 12L) return false
+        val header = ByteArray(8)
+        file.inputStream().use { if (it.read(header) != 8) return false }
+        if (header[0] != 'P'.code.toByte() || header[1] != 'D'.code.toByte() ||
+            header[2] != 'E'.code.toByte() || header[3] != 'P'.code.toByte()
+        ) {
+            return false
+        }
+        val w = (header[4].toInt() and 0xFF) or ((header[5].toInt() and 0xFF) shl 8)
+        val h = (header[6].toInt() and 0xFF) or ((header[7].toInt() and 0xFF) shl 8)
+        w >= 2 && h >= 2 && file.length() == 8L + w.toLong() * h.toLong()
+    }.getOrDefault(false)
 
     /** Deletes negative, depth map, thumbnail, Room entry, and exported `DCIM/Potato` MediaStore entry. */
     suspend fun delete(photo: PhotoEntity) {
@@ -319,7 +355,9 @@ class PhotoRepository(context: Context) {
             resolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, bounds) }
             if (bounds.outWidth > 0 && bounds.outHeight > 0) {
                 var sample = 1
-                while (maxOf(bounds.outWidth, bounds.outHeight) / (sample * 2) >= maxDimPx) {
+                val maxSide = maxOf(bounds.outWidth, bounds.outHeight)
+                // Avoid decoding 12-50MP frames at ~50MB when just above maxDimPx.
+                while (maxSide / sample > (maxDimPx * 1.4f).toInt()) {
                     sample *= 2
                 }
                 val opts = BitmapFactory.Options().apply { inSampleSize = sample }

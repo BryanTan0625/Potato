@@ -29,6 +29,7 @@ object PhotoMetadataFormatter {
 
     /** Fallback GPS coordinate formatting when offline or reverse geocoding is unavailable. */
     fun formatCoordinates(latitude: Double, longitude: Double): String {
+        if (!latitude.isFinite() || !longitude.isFinite()) return "Unknown location"
         val latDir = if (latitude >= 0.0) "N" else "S"
         val lonDir = if (longitude >= 0.0) "E" else "W"
         return String.format(

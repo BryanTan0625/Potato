@@ -29,6 +29,7 @@ import app.potato.camera.util.OrientationTracker
 import app.potato.camera.util.ShutterHaptics
 import app.potato.camera.util.ShutterSoundPreset
 import app.potato.camera.util.StorageGuard
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -36,6 +37,8 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
@@ -65,24 +68,27 @@ class CameraViewModel(app: Application) : AndroidViewModel(app) {
     val settings: StateFlow<UserSettings> = settingsRepo.settings
         .stateIn(viewModelScope, SharingStarted.Eagerly, UserSettings())
 
-    val profile: CameraProfile? = runCatching { DeviceCapabilityProbe.probe(app) }
-        .onFailure { Log.e(TAG, "Probe failed", it) }.getOrNull()
-    val controller: CameraController? = profile?.let { CameraController(app, it) }
-    val coreVersion: String = runCatching { uniffi.potato_core.coreVersion() }
-        .getOrElse { "unavailable (${it.message})" }
-
-    val films: List<FilmInfo> = runCatching { uniffi.potato_core.listFilms() }
-        .onFailure { Log.e(TAG, "listFilms failed", it) }
-        .getOrDefault(emptyList())
+    var profile by mutableStateOf<CameraProfile?>(null)
+        private set
+    var controller by mutableStateOf<CameraController?>(null)
+        private set
+    var coreVersion by mutableStateOf("loading…")
+        private set
+    var films by mutableStateOf<List<FilmInfo>>(emptyList())
+        private set
+    var isInitialized by mutableStateOf(false)
+        private set
+    private var cameraScreenActive = false
+    private var pendingSurfaceTexture: SurfaceTexture? = null
 
     private val lutCache = ConcurrentHashMap<String, PreviewLut>()
 
     var screen by mutableStateOf<AppScreen>(AppScreen.Camera)
         private set
 
-    var selectedFilm by mutableStateOf(films.firstOrNull())
+    var selectedFilm by mutableStateOf<FilmInfo?>(null)
         private set
-    var currentPreviewLut by mutableStateOf(films.firstOrNull()?.let { loadLut(it.id) })
+    var currentPreviewLut by mutableStateOf<PreviewLut?>(null)
         private set
 
     var ev by mutableFloatStateOf(0f)
@@ -149,6 +155,44 @@ class CameraViewModel(app: Application) : AndroidViewModel(app) {
     private var lastPreparedShutterPreset: ShutterSoundPreset? = null
 
     init {
+        // Run binder probe, native JNA load, film catalog parse, and initial 48^3 LUT bake off the Main thread.
+        viewModelScope.launch {
+            val (probed, version, catalog) = withContext(Dispatchers.Default) {
+                val p = runCatching { DeviceCapabilityProbe.probe(app) }
+                    .onFailure { Log.e(TAG, "Probe failed", it) }.getOrNull()
+                val v = runCatching { uniffi.potato_core.coreVersion() }
+                    .getOrElse { "unavailable (${it.message})" }
+                val f = runCatching { uniffi.potato_core.listFilms() }
+                    .onFailure { Log.e(TAG, "listFilms failed", it) }
+                    .getOrDefault(emptyList())
+                Triple(p, v, f)
+            }
+            profile = probed
+            coreVersion = version
+            films = catalog
+            val ctrl = probed?.let { CameraController(app, it) }
+            controller = ctrl
+            val curSettings = settings.value
+            ctrl?.setQuality(curSettings.quality)
+            ctrl?.setFlashMode(flashMode)
+            ctrl?.setEv(ev)
+            ctrl?.setZoom(zoom)
+            ctrl?.deviceOrientation = snappedSensorOrientation
+
+            val initialFilm = catalog.firstOrNull { it.id == curSettings.selectedFilmId } ?: catalog.firstOrNull()
+            if (initialFilm != null) {
+                applySelectedFilm(initialFilm)
+            }
+            aspectRatio = curSettings.aspectRatio
+            isInitialized = true
+
+            pendingSurfaceTexture?.let { st ->
+                if (cameraScreenActive && screen == AppScreen.Camera) {
+                    ctrl?.start(st)
+                }
+            }
+        }
+
         viewModelScope.launch {
             photos.collectLatest { list ->
                 val newest = list.firstOrNull()
@@ -160,25 +204,41 @@ class CameraViewModel(app: Application) : AndroidViewModel(app) {
             }
         }
 
-        // Sync persisted DataStore preferences with CameraController, loaded film roll, and GPS helper
+        // Observe individual DataStore preference keys so unrelated updates never snap back active scrubs.
         viewModelScope.launch {
-            settings.collectLatest { s ->
-                controller?.setQuality(s.quality)
-                val match = films.firstOrNull { it.id == s.selectedFilmId }
+            settings.map { it.quality }.distinctUntilChanged().collectLatest { q ->
+                controller?.setQuality(q)
+            }
+        }
+        viewModelScope.launch {
+            settings.map { it.selectedFilmId }.distinctUntilChanged().collectLatest { filmId ->
+                val match = films.firstOrNull { it.id == filmId }
                 if (match != null && selectedFilm?.id != match.id) {
                     applySelectedFilm(match)
                 }
-                if (aspectRatio != s.aspectRatio) {
-                    aspectRatio = s.aspectRatio
+            }
+        }
+        viewModelScope.launch {
+            settings.map { it.aspectRatio }.distinctUntilChanged().collectLatest { ratio ->
+                if (aspectRatio != ratio) {
+                    aspectRatio = ratio
                 }
-                if (s.shutterSound && lastPreparedShutterPreset != s.shutterSoundPreset) {
-                    lastPreparedShutterPreset = s.shutterSoundPreset
-                    val presetToPrepare = s.shutterSoundPreset
-                    viewModelScope.launch(Dispatchers.Default) {
-                        shutterAudio.prepare(presetToPrepare)
+            }
+        }
+        viewModelScope.launch {
+            settings.map { it.shutterSound to it.shutterSoundPreset }.distinctUntilChanged()
+                .collectLatest { (soundOn, preset) ->
+                    if (soundOn && lastPreparedShutterPreset != preset) {
+                        lastPreparedShutterPreset = preset
+                        withContext(Dispatchers.Default) {
+                            shutterAudio.prepare(preset)
+                        }
                     }
                 }
-                if (s.saveLocation && locationHelper.hasPermission()) {
+        }
+        viewModelScope.launch {
+            settings.map { it.saveLocation }.distinctUntilChanged().collectLatest { saveLoc ->
+                if (saveLoc && locationHelper.hasPermission()) {
                     locationHelper.startIfPermitted()
                 } else {
                     locationHelper.stop()
@@ -189,20 +249,33 @@ class CameraViewModel(app: Application) : AndroidViewModel(app) {
 
     fun openGallery() {
         cancelCountdown()
+        cameraScreenActive = false
+        pendingSurfaceTexture = null
         screen = AppScreen.Gallery
     }
     fun openCamera() { screen = AppScreen.Camera }
     fun openViewer(photoId: String) {
         cancelCountdown()
+        cameraScreenActive = false
+        pendingSurfaceTexture = null
         screen = AppScreen.Viewer(photoId)
     }
 
+    fun onResumeCamera() {
+        cameraScreenActive = true
+        if (settings.value.saveLocation) locationHelper.startIfPermitted()
+    }
+
     fun onSurfaceTexture(st: SurfaceTexture) {
+        if (screen != AppScreen.Camera || !cameraScreenActive) return
+        pendingSurfaceTexture = st
         controller?.start(st)
         if (settings.value.saveLocation) locationHelper.startIfPermitted()
     }
 
     fun onStop() {
+        cameraScreenActive = false
+        pendingSurfaceTexture = null
         cancelCountdown()
         auditionJob?.cancel()
         shutterAudio.stop()
@@ -315,7 +388,7 @@ class CameraViewModel(app: Application) : AndroidViewModel(app) {
         }
         if (controller == null || selectedFilm == null || shutterBusy) return
         if (!StorageGuard.hasEnoughSpace(getApplication())) {
-            message = "Low storage space — free at least 80 MB to shoot"
+            message = "Low storage space — free at least 120 MB to shoot"
             return
         }
         countdownJob = viewModelScope.launch {
@@ -451,7 +524,7 @@ class CameraViewModel(app: Application) : AndroidViewModel(app) {
         if (shutterBusy) return
 
         if (!StorageGuard.hasEnoughSpace(getApplication())) {
-            message = "Low storage space — free at least 80 MB to shoot"
+            message = "Low storage space — free at least 120 MB to shoot"
             return
         }
 
@@ -520,6 +593,8 @@ class CameraViewModel(app: Application) : AndroidViewModel(app) {
                                 flashFired = stagedFlashFired || image.flashFired,
                                 flashEffectStrength = shotFlashStrength,
                                 location = shotLocation,
+                                firstFlashFired = stagedFlashFired,
+                                secondFlashFired = image.flashFired,
                             )
                         } else {
                             repository.captureAndDevelop(
@@ -531,6 +606,8 @@ class CameraViewModel(app: Application) : AndroidViewModel(app) {
                                 flashFired = image.flashFired,
                                 flashEffectStrength = shotFlashStrength,
                                 location = shotLocation,
+                                firstFlashFired = image.flashFired,
+                                secondFlashFired = false,
                             )
                         }
                     }
@@ -555,9 +632,17 @@ class CameraViewModel(app: Application) : AndroidViewModel(app) {
                             "GPS=${shotLocation != null}) with ${film.name} -> ${entity.exportUri}"
                     )
                 }
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
-                Log.e(TAG, "Capture/develop failed", e)
-                message = "Capture failed: ${e.message}"
+                val abortedByPause = !cameraScreenActive &&
+                    (e.message == "Camera closed" || e.message == "Camera closed during flash metering")
+                if (abortedByPause) {
+                    Log.i(TAG, "Capture aborted by lifecycle pause")
+                } else {
+                    Log.e(TAG, "Capture/develop failed", e)
+                    message = "Capture failed: ${e.message}"
+                }
             } finally {
                 val minInterval = if (isStagingFirst) MIN_DOUBLE_EXP_STAGE_MS else MIN_SHOT_INTERVAL_MS
                 val elapsed = System.currentTimeMillis() - started
@@ -618,6 +703,10 @@ class CameraViewModel(app: Application) : AndroidViewModel(app) {
     fun deletePhoto(photo: PhotoEntity) {
         pendingEvByPhoto.remove(photo.id)
         resolvingLocationIds.remove(photo.id)
+        if ((activeSaveCountByPhoto[photo.id]?.get() ?: 0) <= 0) {
+            saveMutexByPhoto.remove(photo.id)
+            activeSaveCountByPhoto.remove(photo.id)
+        }
         viewModelScope.launch(Dispatchers.IO) {
             repository.delete(photo)
         }
@@ -628,6 +717,10 @@ class CameraViewModel(app: Application) : AndroidViewModel(app) {
         photos.forEach {
             pendingEvByPhoto.remove(it.id)
             resolvingLocationIds.remove(it.id)
+            if ((activeSaveCountByPhoto[it.id]?.get() ?: 0) <= 0) {
+                saveMutexByPhoto.remove(it.id)
+                activeSaveCountByPhoto.remove(it.id)
+            }
         }
         viewModelScope.launch(Dispatchers.IO) {
             repository.deleteAll(photos)

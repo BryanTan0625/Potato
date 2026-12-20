@@ -1,9 +1,11 @@
 package app.potato.camera.ui.gallery
 
+import android.content.ClipData
 import android.content.Intent
 import android.graphics.Bitmap
 import android.net.Uri
 import android.view.HapticFeedbackConstants
+import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.Crossfade
 import androidx.compose.animation.core.Animatable
@@ -76,6 +78,10 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -238,10 +244,8 @@ fun PhotoViewerScreen(
             val h = session.height().toInt()
             if (w <= 0 || h <= 0) return@LaunchedEffect
 
-            val buffers = arrayOf(
-                Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888),
-                Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888),
-            )
+            // Defer allocating the two 1440px ARGB_8888 preview buffers until exposure scrubbing starts.
+            var buffers: Array<Bitmap>? = null
             var slot = 0
 
             // Conflated live preview render loop: renders while actively dragging AND ensures the exact
@@ -255,7 +259,11 @@ fun PhotoViewerScreen(
                 }
             }.collectLatest { (needRender, ev) ->
                 if (!needRender) return@collectLatest
-                val target = buffers[slot]
+                val allocated = buffers ?: arrayOf(
+                    Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888),
+                    Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888),
+                ).also { buffers = it }
+                val target = allocated[slot]
                 val flashStrength = currentPhoto.flashStrength
                 withContext(Dispatchers.Default) {
                     val frame = session.renderPreview(ev, flashStrength)
@@ -321,10 +329,13 @@ fun PhotoViewerScreen(
         val share = Intent(Intent.ACTION_SEND).apply {
             type = "image/jpeg"
             putExtra(Intent.EXTRA_STREAM, uri)
+            clipData = ClipData.newRawUri(null, uri)
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }
         runCatching {
             context.startActivity(Intent.createChooser(share, "Share film photo"))
+        }.onFailure {
+            Toast.makeText(context, "Unable to open share sheet", Toast.LENGTH_SHORT).show()
         }
     }
 
@@ -823,9 +834,9 @@ fun PhotoViewerScreen(
                             val t = (abs(uiRotation) / 90f).coerceIn(0f, 1f)
                             val targetW = boxMaxWidth + (boxMaxHeight - boxMaxWidth) * t
                             val targetH = boxMaxHeight + (boxMaxWidth - boxMaxHeight) * t
-                            shownBitmap?.let {
+                            if (shownBitmap != null) {
                                 Image(
-                                    bitmap = it.asImageBitmap(),
+                                    bitmap = shownBitmap.asImageBitmap(),
                                     contentDescription = item.filmName,
                                     contentScale = ContentScale.Fit,
                                     modifier = Modifier
@@ -837,6 +848,13 @@ fun PhotoViewerScreen(
                                             translationX = zoomState.offsetX
                                             translationY = zoomState.offsetY
                                         },
+                                )
+                            } else {
+                                Text(
+                                    text = "Photo unavailable",
+                                    color = colors.muted,
+                                    fontSize = 13.sp,
+                                    modifier = Modifier.rotateInPlaceWithBounds(uiRotation),
                                 )
                             }
                         }
@@ -865,8 +883,12 @@ fun PhotoViewerScreen(
                         .clip(badgeShape)
                         .background(colors.overlayScrim)
                         .border(0.75.dp, colors.overlayBorder, badgeShape)
+                        .semantics {
+                            contentDescription = "Reset zoom"
+                            role = Role.Button
+                        }
                         .clickable { resetZoomRequestTick++ }
-                        .padding(horizontal = 10.dp, vertical = 4.dp),
+                        .padding(horizontal = 14.dp, vertical = 8.dp),
                 )
             }
 
@@ -1087,6 +1109,16 @@ fun PhotoViewerScreen(
                                 color = colors.muted,
                                 fontSize = 10.sp,
                                 fontFamily = FontFamily.Monospace,
+                                textAlign = TextAlign.Center,
+                            )
+                        }
+                        if (currentPhoto.secondNegativePath != null) {
+                            Text(
+                                text = "2× EXP",
+                                color = colors.accent,
+                                fontSize = 10.sp,
+                                fontFamily = FontFamily.Monospace,
+                                fontWeight = FontWeight.Medium,
                                 textAlign = TextAlign.Center,
                             )
                         }

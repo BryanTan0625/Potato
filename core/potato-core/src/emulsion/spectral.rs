@@ -126,6 +126,9 @@ pub fn mat_inv(m: &Mat3) -> Mat3 {
     let det = a[0][0] * (a[1][1] * a[2][2] - a[1][2] * a[2][1])
         - a[0][1] * (a[1][0] * a[2][2] - a[1][2] * a[2][0])
         + a[0][2] * (a[1][0] * a[2][1] - a[1][1] * a[2][0]);
+    if det.abs() < 1e-12 || !det.is_finite() {
+        return [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+    }
     let inv_det = 1.0 / det;
     [
         [
@@ -148,7 +151,7 @@ pub fn mat_inv(m: &Mat3) -> Mat3 {
 
 pub const XYZ_TO_SRGB: Mat3 = [
     [3.2404542, -1.5371385, -0.4985314],
-    [-0.9692660, 1.8760108, 0.0415560],
+    [-0.969_266, 1.8760108, 0.0415560],
     [0.0556434, -0.2040259, 1.0572252],
 ];
 
@@ -242,8 +245,8 @@ pub fn rgb_to_spectrum(rgb: [f32; 3]) -> Spectrum {
     let b = camera_basis();
     let c = mat_vec(&b.a_inv, rgb);
     let mut s = [0.0f32; N_L];
-    for i in 0..N_L {
-        s[i] = c[0] * b.bands[0][i] + c[1] * b.bands[1][i] + c[2] * b.bands[2][i];
+    for (i, slot) in s.iter_mut().enumerate() {
+        *slot = c[0] * b.bands[0][i] + c[1] * b.bands[1][i] + c[2] * b.bands[2][i];
     }
     s
 }

@@ -80,6 +80,7 @@ fun SettingsAndCapabilitySheet(
     onShutterSoundPresetSelect: (ShutterSoundPreset) -> Unit,
     onShowGridChange: (Boolean) -> Unit,
     onSaveLocationChange: (Boolean) -> Unit,
+    locationStatusMessage: String? = null,
     profile: CameraProfile?,
     cameraState: CameraController.State,
     coreVersion: String,
@@ -179,7 +180,11 @@ fun SettingsAndCapabilitySheet(
             AnimatedVisibility(visible = settings.flashEffectEnabled) {
                 val view = LocalView.current
                 val persistedPct = ((settings.flashEffectStrength * 20f).roundToInt() * 5).coerceIn(10, 100)
-                var sliderPct by remember(persistedPct) { mutableIntStateOf(persistedPct) }
+                var sliderPct by remember { mutableIntStateOf(persistedPct) }
+                var isDragging by remember { mutableStateOf(false) }
+                LaunchedEffect(persistedPct, isDragging) {
+                    if (!isDragging) sliderPct = persistedPct
+                }
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -207,12 +212,16 @@ fun SettingsAndCapabilitySheet(
                     Slider(
                         value = sliderPct.toFloat(),
                         onValueChange = { raw ->
+                            isDragging = true
                             val snapped = ((raw / 5f).roundToInt() * 5).coerceIn(10, 100)
                             if (snapped != sliderPct) {
                                 sliderPct = snapped
                                 view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
-                                onFlashEffectStrengthChange(snapped / 100f)
                             }
+                        },
+                        onValueChangeFinished = {
+                            isDragging = false
+                            onFlashEffectStrengthChange(sliderPct / 100f)
                         },
                         valueRange = 10f..100f,
                         steps = 17,
@@ -279,6 +288,14 @@ fun SettingsAndCapabilitySheet(
                 checked = settings.saveLocation,
                 onCheckedChange = onSaveLocationChange,
             )
+            if (!locationStatusMessage.isNullOrBlank()) {
+                Text(
+                    text = locationStatusMessage,
+                    color = colors.danger,
+                    fontSize = 12.sp,
+                    modifier = Modifier.padding(bottom = 8.dp),
+                )
+            }
             HorizontalDivider(color = colors.muted.copy(alpha = 0.16f))
 
             Spacer(Modifier.height(12.dp))

@@ -17,10 +17,14 @@ fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
     if args.is_empty() {
         print_usage();
-        return;
+        std::process::exit(1);
     }
 
-    match args[0].as_str() {
+    let result = match args[0].as_str() {
+        "-h" | "--help" => {
+            print_usage();
+            Ok(())
+        }
         "list" => {
             for f in list_films() {
                 println!(
@@ -28,14 +32,24 @@ fn main() {
                     f.id, f.name, f.iso, f.kind, f.description
                 );
             }
+            Ok(())
         }
         "render" => cmd_render(&args[1..]),
         "contact-sheet" => cmd_contact_sheet(&args[1..]),
         "exposure-ladder" => cmd_exposure_ladder(&args[1..]),
         "flash-ladder" => cmd_flash_ladder(&args[1..]),
         "curves" => cmd_curves(&args[1..]),
-        "bench" => cmd_bench(),
-        _ => print_usage(),
+        "bench" => {
+            cmd_bench();
+            Ok(())
+        }
+        other => Err(format!("Unknown subcommand: {other}")),
+    };
+
+    if let Err(err) = result {
+        eprintln!("Error: {err}");
+        print_usage();
+        std::process::exit(1);
     }
 }
 
@@ -52,10 +66,40 @@ fn print_usage() {
     );
 }
 
-fn cmd_render(args: &[String]) {
-    if args.is_empty() {
-        print_usage();
-        std::process::exit(1);
+fn parse_finite_arg(flag: &str, raw: &str) -> Result<f32, String> {
+    let v: f32 = raw.parse().map_err(|_| format!("Invalid {flag} value: '{raw}'"))?;
+    if !v.is_finite() {
+        return Err(format!("Non-finite {flag} value: '{raw}'"));
+    }
+    Ok(v)
+}
+
+fn parse_ratio_arg(raw: &str) -> Result<f32, String> {
+    if let Some((a, b)) = raw.split_once(':') {
+        let fa: f32 = a.parse().map_err(|_| format!("Invalid --ratio value: '{raw}'"))?;
+        let fb: f32 = b.parse().map_err(|_| format!("Invalid --ratio value: '{raw}'"))?;
+        if !fa.is_finite() || !fb.is_finite() || fa <= 0.0 || fb <= 0.0 {
+            return Err(format!("Invalid --ratio value: '{raw}' (both sides must be finite and > 0)"));
+        }
+        Ok(fa.max(fb) / fa.min(fb))
+    } else {
+        let v: f32 = raw.parse().map_err(|_| format!("Invalid --ratio value: '{raw}'"))?;
+        if !v.is_finite() || v <= 0.0 {
+            return Err(format!("Invalid --ratio value: '{raw}' (must be finite and > 0)"));
+        }
+        Ok(v.max(1.0 / v))
+    }
+}
+
+fn next_value<'a>(args: &'a [String], i: usize, flag: &str) -> Result<&'a str, String> {
+    args.get(i + 1)
+        .map(String::as_str)
+        .ok_or_else(|| format!("Missing value for {flag}"))
+}
+
+fn cmd_render(args: &[String]) -> Result<(), String> {
+    if args.is_empty() || args[0] == "-h" || args[0] == "--help" {
+        return Err("Missing input JPEG path for render".to_string());
     }
     let input = args[0].clone();
     let mut film_id = "portrait400".to_string();
@@ -68,40 +112,31 @@ fn cmd_render(args: &[String]) {
     let mut i = 1;
     while i < args.len() {
         match args[i].as_str() {
-            "--film" if i + 1 < args.len() => {
-                film_id = args[i + 1].clone();
+            "--film" => {
+                film_id = next_value(args, i, "--film")?.to_string();
                 i += 2;
             }
-            "--ev" if i + 1 < args.len() => {
-                ev = args[i + 1].parse().expect("Invalid --ev");
+            "--ev" => {
+                ev = parse_finite_arg("--ev", next_value(args, i, "--ev")?)?;
                 i += 2;
             }
-            "--flash" if i + 1 < args.len() => {
-                flash = args[i + 1].parse().expect("Invalid --flash");
+            "--flash" => {
+                flash = parse_finite_arg("--flash", next_value(args, i, "--flash")?)?;
                 i += 2;
             }
-            "--depth" if i + 1 < args.len() => {
-                depth = Some(args[i + 1].clone());
+            "--depth" => {
+                depth = Some(next_value(args, i, "--depth")?.to_string());
                 i += 2;
             }
-            "--ratio" if i + 1 < args.len() => {
-                let raw = &args[i + 1];
-                aspect_ratio = raw.split_once(':').and_then(|(a, b)| {
-                    let fa: f32 = a.parse().ok()?;
-                    let fb: f32 = b.parse().ok()?;
-                    if fa > 0.0 && fb > 0.0 {
-                        Some(fa.max(fb) / fa.min(fb))
-                    } else {
-                        None
-                    }
-                });
+            "--ratio" => {
+                aspect_ratio = Some(parse_ratio_arg(next_value(args, i, "--ratio")?)?);
                 i += 2;
             }
-            "-o" | "--out" if i + 1 < args.len() => {
-                output = args[i + 1].clone();
+            "-o" | "--out" => {
+                output = next_value(args, i, &args[i])?.to_string();
                 i += 2;
             }
-            _ => i += 1,
+            other => return Err(format!("Unknown flag or unexpected argument: '{other}'")),
         }
     }
 
@@ -118,7 +153,7 @@ fn cmd_render(args: &[String]) {
         max_long_edge: None,
         aspect_ratio,
     })
-    .expect("Render failed");
+    .map_err(|e| format!("Render failed: {e}"))?;
 
     println!(
         "Rendered {}x{} ({}) with {} (EV {:+.2}, Flash {:.0}%) -> {} in {} ms",
@@ -131,9 +166,10 @@ fn cmd_render(args: &[String]) {
         output,
         res.elapsed_ms
     );
+    Ok(())
 }
 
-fn cmd_contact_sheet(args: &[String]) {
+fn cmd_contact_sheet(args: &[String]) -> Result<(), String> {
     let mut input: Option<String> = None;
     let mut output = "contact_sheet.jpg".to_string();
     let mut chart_only = false;
@@ -141,25 +177,29 @@ fn cmd_contact_sheet(args: &[String]) {
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
-            "-o" | "--out" if i + 1 < args.len() => {
-                output = args[i + 1].clone();
+            "-h" | "--help" => {
+                print_usage();
+                return Ok(());
+            }
+            "-o" | "--out" => {
+                output = next_value(args, i, &args[i])?.to_string();
                 i += 2;
             }
             "--chart" => {
                 chart_only = true;
                 i += 1;
             }
-            s if !s.starts_with('-') => {
+            s if !s.starts_with('-') && input.is_none() => {
                 input = Some(s.to_string());
                 i += 1;
             }
-            _ => i += 1,
+            other => return Err(format!("Unknown flag or unexpected argument: '{other}'")),
         }
     }
 
     let tile_neg = if let Some(path) = input {
-        let bytes = std::fs::read(&path).expect("Failed to read input JPEG");
-        decode_negative_bytes(&bytes, Some(640)).expect("Failed to decode input JPEG")
+        let bytes = std::fs::read(&path).map_err(|e| format!("Failed to read {path}: {e}"))?;
+        decode_negative_bytes(&bytes, Some(640)).map_err(|e| format!("Failed to decode {path}: {e}"))?
     } else if chart_only {
         synthesize_colorchecker(560, 420)
     } else {
@@ -202,14 +242,19 @@ fn cmd_contact_sheet(args: &[String]) {
         draw_text(&mut sheet, sheet_w, ox + 22, oy + th + 9, &info.name.to_uppercase(), [237, 230, 218]);
     }
 
-    encode_jpeg_file(&output, sheet_w, sheet_h, &sheet, 94).expect("Failed to write contact sheet");
+    encode_jpeg_file(&output, sheet_w, sheet_h, &sheet, 94)
+        .map_err(|e| format!("Failed to write contact sheet {output}: {e}"))?;
     println!("Wrote 12-film contact sheet ({}x{}) -> {}", sheet_w, sheet_h, output);
+    Ok(())
 }
 
-fn cmd_exposure_ladder(args: &[String]) {
+fn cmd_exposure_ladder(args: &[String]) -> Result<(), String> {
     if args.is_empty() {
+        return Err("Missing <film_id> for exposure-ladder".to_string());
+    }
+    if args[0] == "-h" || args[0] == "--help" {
         print_usage();
-        std::process::exit(1);
+        return Ok(());
     }
     let film_id = args[0].clone();
     let mut input: Option<String> = None;
@@ -218,22 +263,26 @@ fn cmd_exposure_ladder(args: &[String]) {
     let mut i = 1;
     while i < args.len() {
         match args[i].as_str() {
-            "-o" | "--out" if i + 1 < args.len() => {
-                output = args[i + 1].clone();
+            "-h" | "--help" => {
+                print_usage();
+                return Ok(());
+            }
+            "-o" | "--out" => {
+                output = next_value(args, i, &args[i])?.to_string();
                 i += 2;
             }
-            s if !s.starts_with('-') => {
+            s if !s.starts_with('-') && input.is_none() => {
                 input = Some(s.to_string());
                 i += 1;
             }
-            _ => i += 1,
+            other => return Err(format!("Unknown flag or unexpected argument: '{other}'")),
         }
     }
 
-    let (spec, luts) = get_film(&film_id).unwrap_or_else(|| panic!("Unknown film: {film_id}"));
+    let (spec, luts) = get_film(&film_id).ok_or_else(|| format!("Unknown film: {film_id}"))?;
     let tile_neg = if let Some(path) = input {
-        let bytes = std::fs::read(&path).expect("Failed to read input JPEG");
-        decode_negative_bytes(&bytes, Some(360)).expect("Failed to decode input JPEG")
+        let bytes = std::fs::read(&path).map_err(|e| format!("Failed to read {path}: {e}"))?;
+        decode_negative_bytes(&bytes, Some(360)).map_err(|e| format!("Failed to decode {path}: {e}"))?
     } else {
         synthesize_reference_scene(320, 240)
     };
@@ -260,14 +309,19 @@ fn cmd_exposure_ladder(args: &[String]) {
         draw_text(&mut sheet, sheet_w, ox, oy + th + 8, &label, [237, 230, 218]);
     }
 
-    encode_jpeg_file(&output, sheet_w, sheet_h, &sheet, 94).expect("Failed to write ladder");
+    encode_jpeg_file(&output, sheet_w, sheet_h, &sheet, 94)
+        .map_err(|e| format!("Failed to write ladder {output}: {e}"))?;
     println!("Wrote 7-stop exposure ladder ({}x{}) -> {}", sheet_w, sheet_h, output);
+    Ok(())
 }
 
-fn cmd_flash_ladder(args: &[String]) {
+fn cmd_flash_ladder(args: &[String]) -> Result<(), String> {
     if args.is_empty() {
+        return Err("Missing <film_id> for flash-ladder".to_string());
+    }
+    if args[0] == "-h" || args[0] == "--help" {
         print_usage();
-        std::process::exit(1);
+        return Ok(());
     }
     let film_id = args[0].clone();
     let mut input: Option<String> = None;
@@ -277,31 +331,38 @@ fn cmd_flash_ladder(args: &[String]) {
     let mut i = 1;
     while i < args.len() {
         match args[i].as_str() {
-            "-o" | "--out" if i + 1 < args.len() => {
-                output = args[i + 1].clone();
+            "-h" | "--help" => {
+                print_usage();
+                return Ok(());
+            }
+            "-o" | "--out" => {
+                output = next_value(args, i, &args[i])?.to_string();
                 i += 2;
             }
-            "--depth" if i + 1 < args.len() => {
-                depth_path = Some(args[i + 1].clone());
+            "--depth" => {
+                depth_path = Some(next_value(args, i, "--depth")?.to_string());
                 i += 2;
             }
-            s if !s.starts_with('-') => {
+            s if !s.starts_with('-') && input.is_none() => {
                 input = Some(s.to_string());
                 i += 1;
             }
-            _ => i += 1,
+            other => return Err(format!("Unknown flag or unexpected argument: '{other}'")),
         }
     }
 
-    let (spec, luts) = get_film(&film_id).unwrap_or_else(|| panic!("Unknown film: {film_id}"));
+    let (spec, luts) = get_film(&film_id).ok_or_else(|| format!("Unknown film: {film_id}"))?;
     let tile_neg = if let Some(path) = input {
-        let bytes = std::fs::read(&path).expect("Failed to read input JPEG");
-        decode_negative_bytes(&bytes, Some(400)).expect("Failed to decode input JPEG")
+        let bytes = std::fs::read(&path).map_err(|e| format!("Failed to read {path}: {e}"))?;
+        decode_negative_bytes(&bytes, Some(400)).map_err(|e| format!("Failed to decode {path}: {e}"))?
     } else {
         synthesize_reference_scene(360, 270)
     };
 
-    let raw_depth = depth_path.as_deref().map(|p| RawDepthMap::load_file(p).expect("Failed to load depth map"));
+    let raw_depth = match depth_path.as_deref() {
+        Some(p) => Some(RawDepthMap::load_file(p).map_err(|e| format!("Failed to load depth map {p}: {e}"))?),
+        None => None,
+    };
     let small = resize_linear(&tile_neg, tile_neg.width, tile_neg.height);
     let geom = FlashGeometry::build(&small, tile_neg.is_ultra_hdr, raw_depth.as_ref());
 
@@ -327,17 +388,18 @@ fn cmd_flash_ladder(args: &[String]) {
         draw_text(&mut sheet, sheet_w, ox, oy + th + 8, &label, [237, 230, 218]);
     }
 
-    encode_jpeg_file(&output, sheet_w, sheet_h, &sheet, 94).expect("Failed to write flash ladder");
+    encode_jpeg_file(&output, sheet_w, sheet_h, &sheet, 94)
+        .map_err(|e| format!("Failed to write flash ladder {output}: {e}"))?;
     println!("Wrote 5-step Xenon flash ladder ({}x{}) -> {}", sheet_w, sheet_h, output);
+    Ok(())
 }
 
-fn cmd_curves(args: &[String]) {
+fn cmd_curves(args: &[String]) -> Result<(), String> {
     if args.is_empty() {
-        print_usage();
-        std::process::exit(1);
+        return Err("Missing <film_id> for curves".to_string());
     }
     let film_id = &args[0];
-    let (spec, luts) = get_film(film_id).unwrap_or_else(|| panic!("Unknown film: {film_id}"));
+    let (spec, luts) = get_film(film_id).ok_or_else(|| format!("Unknown film: {film_id}"))?;
     println!("# {} ({})", spec.name, spec.reference);
     println!("ev,log10_h,d_cyan,d_magenta,d_yellow,srgb_r,srgb_g,srgb_b");
     for step in -10..=10 {
@@ -358,6 +420,7 @@ fn cmd_curves(args: &[String]) {
             linear_to_srgb(rgb[2]),
         );
     }
+    Ok(())
 }
 
 fn cmd_bench() {
@@ -581,17 +644,25 @@ fn glyph_5x7(c: char) -> [u8; 7] {
         'G' => [0b01110, 0b10001, 0b10000, 0b10111, 0b10001, 0b10001, 0b01110],
         'H' => [0b10001, 0b10001, 0b10001, 0b11111, 0b10001, 0b10001, 0b10001],
         'I' => [0b01110, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110],
+        'J' => [0b00111, 0b00010, 0b00010, 0b00010, 0b10010, 0b10010, 0b01100],
         'K' => [0b10001, 0b10010, 0b10100, 0b11000, 0b10100, 0b10010, 0b10001],
         'L' => [0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b11111],
         'M' => [0b10001, 0b11011, 0b10101, 0b10101, 0b10001, 0b10001, 0b10001],
         'N' => [0b10001, 0b11001, 0b10101, 0b10011, 0b10001, 0b10001, 0b10001],
         'O' => [0b01110, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01110],
         'P' => [0b11110, 0b10001, 0b10001, 0b11110, 0b10000, 0b10000, 0b10000],
+        'Q' => [0b01110, 0b10001, 0b10001, 0b10001, 0b10101, 0b10010, 0b01101],
         'R' => [0b11110, 0b10001, 0b10001, 0b11110, 0b10100, 0b10010, 0b10001],
         'S' => [0b01111, 0b10000, 0b10000, 0b01110, 0b00001, 0b00001, 0b11110],
         'T' => [0b11111, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100],
         'U' => [0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01110],
         'V' => [0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01010, 0b00100],
+        'W' => [0b10001, 0b10001, 0b10001, 0b10101, 0b10101, 0b11011, 0b10001],
+        'X' => [0b10001, 0b10001, 0b01010, 0b00100, 0b01010, 0b10001, 0b10001],
+        'Y' => [0b10001, 0b10001, 0b01010, 0b00100, 0b00100, 0b00100, 0b00100],
+        'Z' => [0b11111, 0b00001, 0b00010, 0b00100, 0b01000, 0b10000, 0b11111],
+        '.' => [0b00000, 0b00000, 0b00000, 0b00000, 0b00000, 0b01100, 0b01100],
+        ':' => [0b00000, 0b01100, 0b01100, 0b00000, 0b01100, 0b01100, 0b00000],
         '0' => [0b01110, 0b10011, 0b10101, 0b10101, 0b11001, 0b10001, 0b01110],
         '1' => [0b00100, 0b01100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110],
         '2' => [0b01110, 0b10001, 0b00001, 0b00110, 0b01000, 0b10000, 0b11111],

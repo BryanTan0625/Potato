@@ -49,7 +49,8 @@ internal data class RulerScale(
     val isValid: Boolean = max > min
 
     fun toNorm(v: Float): Float {
-        val clamped = v.coerceIn(safeMin, safeMax)
+        val safe = if (v.isFinite()) v else (defaultValue ?: safeMin)
+        val clamped = safe.coerceIn(safeMin, safeMax)
         return if (logarithmic && safeMin > 0f) {
             (ln(clamped / safeMin) / ln(safeMax / safeMin)).coerceIn(0f, 1f)
         } else {
@@ -58,7 +59,7 @@ internal data class RulerScale(
     }
 
     fun fromNorm(n: Float): Float {
-        val c = n.coerceIn(0f, 1f)
+        val c = if (n.isFinite()) n.coerceIn(0f, 1f) else 0f
         return if (logarithmic && safeMin > 0f) {
             safeMin * exp(c * ln(safeMax / safeMin))
         } else {
@@ -66,12 +67,14 @@ internal data class RulerScale(
         }
     }
 
-    fun snap(raw: Float): Float =
-        if (step != null && step > 0f) {
-            ((raw / step).roundToInt() * step).coerceIn(safeMin, safeMax)
+    fun snap(raw: Float): Float {
+        val safe = if (raw.isFinite()) raw else (defaultValue ?: safeMin)
+        return if (step != null && step > 0f) {
+            ((safe / step).roundToInt() * step).coerceIn(safeMin, safeMax)
         } else {
-            raw.coerceIn(safeMin, safeMax)
+            safe.coerceIn(safeMin, safeMax)
         }
+    }
 
     fun hapticBucket(v: Float): Int =
         if (step != null && step > 0f) {

@@ -6,7 +6,9 @@ import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.net.Uri
+import android.util.LruCache
 import android.view.HapticFeedbackConstants
+import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
@@ -490,7 +492,13 @@ private fun sharePhotos(context: Context, photos: List<PhotoEntity>) {
     val chooserTitle = if (uris.size == 1) "Share film photo" else "Share ${uris.size} film photos"
     runCatching {
         context.startActivity(Intent.createChooser(intent, chooserTitle))
+    }.onFailure {
+        Toast.makeText(context, "Unable to open share sheet", Toast.LENGTH_SHORT).show()
     }
+}
+
+private val galleryThumbCache: LruCache<String, Bitmap> = object : LruCache<String, Bitmap>(24 * 1024 * 1024) {
+    override fun sizeOf(key: String, value: Bitmap): Int = value.byteCount
 }
 
 @Composable
@@ -653,10 +661,21 @@ private fun GalleryTile(
     onClick: () -> Unit,
 ) {
     val colors = PotatoTheme.colors
-    var thumb by remember(photo.thumbPath, photo.editRevision) { mutableStateOf<Bitmap?>(null) }
-    LaunchedEffect(photo.thumbPath, photo.editRevision) {
-        thumb = withContext(Dispatchers.IO) {
-            BitmapFactory.decodeFile(photo.thumbPath)
+    val cacheKey = "${photo.thumbPath}:${photo.editRevision}"
+    var thumb by remember(cacheKey) { mutableStateOf(galleryThumbCache.get(cacheKey)) }
+    var loadFailed by remember(cacheKey) { mutableStateOf(false) }
+    LaunchedEffect(cacheKey) {
+        if (thumb == null) {
+            val decoded = withContext(Dispatchers.IO) {
+                BitmapFactory.decodeFile(photo.thumbPath)
+            }
+            if (decoded != null) {
+                galleryThumbCache.put(cacheKey, decoded)
+                thumb = decoded
+                loadFailed = false
+            } else {
+                loadFailed = true
+            }
         }
     }
 
@@ -701,13 +720,25 @@ private fun GalleryTile(
                     }
                 ),
         ) {
-            thumb?.let { bmp ->
+            val loadedThumb = thumb
+            if (loadedThumb != null) {
                 Image(
-                    bitmap = bmp.asImageBitmap(),
+                    bitmap = loadedThumb.asImageBitmap(),
                     contentDescription = photo.filmName,
                     contentScale = ContentScale.Crop,
                     modifier = Modifier.fillMaxSize(),
                 )
+            } else if (loadFailed) {
+                Box(
+                    modifier = Modifier.fillMaxSize(),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        text = "Unavailable",
+                        color = colors.muted,
+                        fontSize = 10.sp,
+                    )
+                }
             }
 
             // Bottom caption badge showing film name and post-shot EV if adjusted

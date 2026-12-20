@@ -4,6 +4,7 @@
 //! The model is evaluated only at LUT-bake time:
 //! - **Stage 1** (`negative_densities`): log2 scene-linear camera RGB -> three dye-layer densities.
 //! - **Stage 2** (`finish_rgb`): dye-layer densities -> display linear sRGB.
+//!
 //! Grain is applied *between* the two stages, in density space, exactly where it lives on real film.
 
 use super::spectral::{
@@ -51,8 +52,8 @@ impl DyeSpectra {
             },
             [0.1, 0.1, 0.1],
         );
-        for k in 0..3 {
-            let s = log_s[k].exp();
+        for (k, &ls) in log_s.iter().enumerate() {
+            let s = ls.exp();
             for i in 0..N_L {
                 self.main[k][i] *= s;
                 self.unwanted[k][i] *= s;
@@ -83,11 +84,11 @@ enum Finish {
     Scan { q: [Spectrum; 3], s_mid: [f32; 3], gamma: [f32; 3], curve: Curve },
     /// Optical print on colour paper.
     Print {
-        q: [Spectrum; 3],
+        q: Box<[Spectrum; 3]>,
         lp_mid: [f32; 3],
         offsets: [f32; 3],
         curve: Curve,
-        dyes: DyeSpectra,
+        dyes: Box<DyeSpectra>,
         observer: Observer,
         white: [f32; 3],
     },
@@ -137,14 +138,14 @@ impl FilmModel {
             }
         };
         let mut kn = [[0.0f32; 3]; 3];
-        for i in 0..3 {
+        for (i, row) in kn.iter_mut().enumerate() {
             let norm = dot(&balance, &sens[i]).max(1e-9);
-            for k in 0..3 {
+            for (k, slot) in row.iter_mut().enumerate() {
                 let mut lit = basis.bands[k];
                 for (w, e) in lit.iter_mut().zip(scene.iter()) {
                     *w *= e;
                 }
-                kn[i][k] = dot(&lit, &sens[i]) / norm;
+                *slot = dot(&lit, &sens[i]) / norm;
             }
         }
         let cam_to_layer = mul3(&kn, &basis.a_inv);
@@ -248,11 +249,11 @@ impl FilmModel {
                         log10c(dot(&t_mid, &q[2])),
                     ];
                     model.finish = Finish::Print {
-                        q,
+                        q: Box::new(q),
                         lp_mid,
                         offsets: [0.0; 3],
                         curve,
-                        dyes: paper_dyes,
+                        dyes: Box::new(paper_dyes),
                         observer,
                         white,
                     };
@@ -343,18 +344,18 @@ impl FilmModel {
         // DIR-coupler interimage effect: layers that developed more than the neutral average
         // inhibit their neighbours, increasing colour separation without touching neutrals.
         let c = [
-            (d0[0] - self.curves[0].d_mid) / (s * self.curves[0].gamma),
-            (d0[1] - self.curves[1].d_mid) / (s * self.curves[1].gamma),
-            (d0[2] - self.curves[2].d_mid) / (s * self.curves[2].gamma),
+            (d0[0] - self.curves[0].d_mid) / (s * self.curves[0].gamma.max(1e-4)),
+            (d0[1] - self.curves[1].d_mid) / (s * self.curves[1].gamma.max(1e-4)),
+            (d0[2] - self.curves[2].d_mid) / (s * self.curves[2].gamma.max(1e-4)),
         ];
         let mean = (c[0] + c[1] + c[2]) / 3.0;
         let dev = [c[0] - mean, c[1] - mean, c[2] - mean];
         let mut d = [0.0f32; 3];
         for i in 0..3 {
             let mut xi = x[i];
-            for j in 0..3 {
+            for (j, &dj) in dev.iter().enumerate() {
                 if i != j {
-                    xi -= self.dir[i][j] * dev[j];
+                    xi -= self.dir[i][j] * dj;
                 }
             }
             d[i] = self.curves[i].eval(xi, s);
@@ -537,8 +538,8 @@ fn solve3<F: Fn([f32; 3]) -> [f32; 3]>(f: F, target: [f32; 3]) -> [f32; 3] {
             }
         }
         let step = mat_vec(&mat_inv(&j), r);
-        for k in 0..3 {
-            o[k] -= step[k].clamp(-0.3, 0.3);
+        for (ok, &sk) in o.iter_mut().zip(step.iter()) {
+            *ok -= if sk.is_finite() { sk.clamp(-0.3, 0.3) } else { 0.0 };
         }
     }
     o
