@@ -8,10 +8,14 @@ import androidx.activity.compose.BackHandler
 import androidx.compose.animation.Crossfade
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.animate
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
@@ -46,11 +50,13 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.Stable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
@@ -58,8 +64,11 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.AwaitPointerEventScope
+import androidx.compose.ui.input.pointer.PointerEvent
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.changedToUpIgnoreConsumed
 import androidx.compose.ui.input.pointer.pointerInput
@@ -83,8 +92,10 @@ import app.potato.camera.ui.theme.PotatoTheme
 import app.potato.camera.util.PhotoMetadataFormatter
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import uniffi.potato_core.EditSession
 import java.nio.ByteBuffer
@@ -103,6 +114,27 @@ private data class PinnedOverride(
     val ev: Float,
     val bitmap: Bitmap?,
 )
+
+@Stable
+private class PageZoomState {
+    var scale by mutableFloatStateOf(PhotoZoomMath.MIN_SCALE)
+    var offsetX by mutableFloatStateOf(0f)
+    var offsetY by mutableFloatStateOf(0f)
+
+    fun set(transform: ZoomTransform) {
+        scale = transform.scale
+        offsetX = transform.offsetX
+        offsetY = transform.offsetY
+    }
+
+    fun reset() {
+        scale = PhotoZoomMath.MIN_SCALE
+        offsetX = 0f
+        offsetY = 0f
+    }
+
+    fun currentTransform(): ZoomTransform = ZoomTransform(scale, offsetX, offsetY)
+}
 
 @Composable
 fun PhotoViewerScreen(
@@ -157,8 +189,11 @@ fun PhotoViewerScreen(
     val currentPhoto = photos.getOrNull(pagerState.currentPage.coerceIn(0, photos.lastIndex)) ?: return
     var confirmDelete by remember { mutableStateOf(false) }
 
-    // --- Inline press-and-hold exposure roulette state ---
+    // --- Inline press-and-hold exposure roulette & zoom state ---
     var isAdjustingExposure by remember { mutableStateOf(false) }
+    var currentZoomScale by remember { mutableFloatStateOf(PhotoZoomMath.MIN_SCALE) }
+    var isPinchingZoom by remember { mutableStateOf(false) }
+    var resetZoomRequestTick by remember { mutableIntStateOf(0) }
     var draftEv by remember(currentPhoto.id) { mutableFloatStateOf(currentPhoto.editEv) }
     var livePreviewBitmap by remember { mutableStateOf<Bitmap?>(null) }
     var liveRenderedEv by remember { mutableFloatStateOf(Float.NaN) }
@@ -176,6 +211,8 @@ fun PhotoViewerScreen(
     LaunchedEffect(currentPhoto.id) {
         val sessionPhotoId = currentPhoto.id
         isAdjustingExposure = false
+        currentZoomScale = PhotoZoomMath.MIN_SCALE
+        isPinchingZoom = false
         livePreviewBitmap = null
         liveRenderedEv = Float.NaN
         val pinned = pinnedOverride
@@ -358,7 +395,7 @@ fun PhotoViewerScreen(
             }
         }
 
-        // Swipeable full-screen photo pager + translucent bottom-right quarter-arc exposure roulette
+        // Swipeable full-screen photo pager + pinch/double-tap zoom + translucent exposure roulette
         Box(
             modifier = Modifier
                 .weight(1f)
@@ -366,7 +403,7 @@ fun PhotoViewerScreen(
         ) {
             HorizontalPager(
                 state = pagerState,
-                userScrollEnabled = !isAdjustingExposure,
+                userScrollEnabled = !isAdjustingExposure && !isPinchingZoom && currentZoomScale <= PhotoZoomMath.ZOOMED_EPSILON,
                 modifier = Modifier.fillMaxSize(),
                 key = { idx -> photos[idx].id },
             ) { page ->
@@ -398,104 +435,47 @@ fun PhotoViewerScreen(
                     else -> bmp
                 }
 
+                val zoomState = remember(item.id) { PageZoomState() }
+                val zoomScope = rememberCoroutineScope()
+                var zoomAnimJob by remember(item.id) { mutableStateOf<Job?>(null) }
+
+                fun animateZoomTo(target: ZoomTransform) {
+                    zoomAnimJob?.cancel()
+                    val startScale = zoomState.scale
+                    val startX = zoomState.offsetX
+                    val startY = zoomState.offsetY
+                    zoomAnimJob = zoomScope.launch {
+                        animate(
+                            initialValue = 0f,
+                            targetValue = 1f,
+                            animationSpec = tween(durationMillis = 220, easing = FastOutSlowInEasing),
+                        ) { fraction, _ ->
+                            zoomState.scale = startScale + (target.scale - startScale) * fraction
+                            zoomState.offsetX = startX + (target.offsetX - startX) * fraction
+                            zoomState.offsetY = startY + (target.offsetY - startY) * fraction
+                        }
+                    }
+                }
+
+                LaunchedEffect(isCurrentPage) {
+                    if (isCurrentPage) {
+                        snapshotFlow { zoomState.scale }.collect { currentZoomScale = it }
+                    } else {
+                        zoomAnimJob?.cancel()
+                        zoomState.reset()
+                    }
+                }
+
+                LaunchedEffect(resetZoomRequestTick) {
+                    if (resetZoomRequestTick > 0 && isCurrentPage && zoomState.scale > PhotoZoomMath.ZOOMED_EPSILON) {
+                        animateZoomTo(ZoomTransform(PhotoZoomMath.MIN_SCALE, 0f, 0f))
+                    }
+                }
+
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
-                        .padding(horizontal = 8.dp)
-                        .pointerInput(item.id) {
-                            awaitEachGesture {
-                                val down = awaitFirstDown(requireUnconsumed = false)
-                                val downPos = down.position
-                                val slop = viewConfiguration.touchSlop
-                                var movedTooFar = false
-                                var liftedEarly = false
-
-                                // Wait 220 ms without consuming so quick horizontal swipes pass straight to HorizontalPager
-                                withTimeoutOrNull(HOLD_ENGAGE_MS) {
-                                    while (true) {
-                                        val ev = awaitPointerEvent(PointerEventPass.Main)
-                                        val ch = ev.changes.firstOrNull { it.id == down.id }
-                                        if (ch == null || ch.changedToUpIgnoreConsumed()) {
-                                            liftedEarly = true
-                                            break
-                                        }
-                                        if ((ch.position - downPos).getDistance() > slop) {
-                                            movedTooFar = true
-                                            break
-                                        }
-                                    }
-                                }
-                                if (liftedEarly || movedTooFar) return@awaitEachGesture
-
-                                // Hold engaged: lock pager, show translucent bottom-right roulette, track continuous drag
-                                val targetPhoto = latestPhoto
-                                if (targetPhoto.id != item.id) return@awaitEachGesture
-                                val activePin = latestPinned?.takeIf { it.photoId == targetPhoto.id }
-                                val startEv = activePin?.ev ?: targetPhoto.editEv
-                                var continuousEv = startEv
-                                var snappedEv = startEv
-
-                                draftEv = startEv
-                                isAdjustingExposure = true
-                                view.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
-
-                                try {
-                                    while (true) {
-                                        val ev = awaitPointerEvent(PointerEventPass.Main)
-                                        val ch = ev.changes.firstOrNull { it.id == down.id }
-                                        if (ch == null || !ch.pressed) break
-
-                                        val delta = ch.position - ch.previousPosition
-                                        ch.consume()
-
-                                        if (delta.x != 0f || delta.y != 0f) {
-                                            // Clockwise tangent of bottom-right quarter-arc: up & right = +EV, down & left = -EV
-                                            val tangentPx = (delta.x - delta.y) * INV_SQRT_2
-                                            continuousEv = (continuousEv + tangentPx * evPerPixel).coerceIn(-2.0f, 2.0f)
-
-                                            // Magnetic 0.0 EV detent + 1/3-stop increments
-                                            val nextSnapped = if (abs(continuousEv) < ZERO_MAGNETIC_HALF_EV) {
-                                                0f
-                                            } else {
-                                                ((continuousEv * 3f).roundToInt() / 3f).coerceIn(-2.0f, 2.0f)
-                                            }
-
-                                            if (abs(nextSnapped - snappedEv) > 0.01f) {
-                                                val haptic = if (abs(nextSnapped) < 0.01f) {
-                                                    HapticFeedbackConstants.KEYBOARD_TAP
-                                                } else {
-                                                    HapticFeedbackConstants.CLOCK_TICK
-                                                }
-                                                view.performHapticFeedback(haptic)
-                                                snappedEv = nextSnapped
-                                                draftEv = snappedEv
-                                            }
-                                        }
-                                    }
-                                } finally {
-                                    isAdjustingExposure = false
-                                }
-
-                                // Auto-save on release when EV actually changed (keep live proxy pinned until save finishes)
-                                if (abs(snappedEv - startEv) >= 0.04f) {
-                                    val exactMatch = abs(latestLiveEv - snappedEv) < 0.01f
-                                    val frozen = if (exactMatch) {
-                                        latestLiveBmp?.let { src ->
-                                            runCatching { src.copy(Bitmap.Config.ARGB_8888, false) }.getOrNull()
-                                        }
-                                    } else {
-                                        null
-                                    }
-                                    pinnedOverride = PinnedOverride(
-                                        photoId = targetPhoto.id,
-                                        baselineRevision = targetPhoto.editRevision,
-                                        ev = snappedEv,
-                                        bitmap = frozen,
-                                    )
-                                    latestAutoSave(targetPhoto, snappedEv)
-                                }
-                            }
-                        },
+                        .padding(horizontal = 8.dp),
                     contentAlignment = Alignment.Center,
                 ) {
                     BoxWithConstraints(
@@ -504,21 +484,389 @@ fun PhotoViewerScreen(
                             .clipToBounds(),
                         contentAlignment = Alignment.Center,
                     ) {
-                        val t = (abs(uiRotation) / 90f).coerceIn(0f, 1f)
-                        val targetW = maxWidth + (maxHeight - maxWidth) * t
-                        val targetH = maxHeight + (maxWidth - maxHeight) * t
-                        shownBitmap?.let {
-                            Image(
-                                bitmap = it.asImageBitmap(),
-                                contentDescription = item.filmName,
-                                contentScale = ContentScale.Fit,
-                                modifier = Modifier
-                                    .requiredSize(width = targetW, height = targetH)
-                                    .graphicsLayer { rotationZ = uiRotation },
-                            )
+                        val viewportWidthPx = with(density) { maxWidth.toPx() }
+                        val viewportHeightPx = with(density) { maxHeight.toPx() }
+                        val latestViewportW by rememberUpdatedState(viewportWidthPx)
+                        val latestViewportH by rememberUpdatedState(viewportHeightPx)
+                        val latestBitmapW by rememberUpdatedState(
+                            shownBitmap?.width?.toFloat() ?: item.width.toFloat().coerceAtLeast(1f)
+                        )
+                        val latestBitmapH by rememberUpdatedState(
+                            shownBitmap?.height?.toFloat() ?: item.height.toFloat().coerceAtLeast(1f)
+                        )
+                        val latestUiRotation by rememberUpdatedState(uiRotation)
+
+                        // Re-clamp pan offset whenever orientation or viewport dimensions change while zoomed
+                        LaunchedEffect(isCurrentPage, targetRotation, viewportWidthPx, viewportHeightPx) {
+                            if (isCurrentPage && zoomState.scale > PhotoZoomMath.ZOOMED_EPSILON) {
+                                val bounds = PhotoZoomMath.computeBounds(
+                                    viewportWidth = viewportWidthPx,
+                                    viewportHeight = viewportHeightPx,
+                                    bitmapWidth = latestBitmapW,
+                                    bitmapHeight = latestBitmapH,
+                                    uiRotationDegrees = targetRotation,
+                                    scale = zoomState.scale,
+                                )
+                                val (clampedX, clampedY) = PhotoZoomMath.clampOffset(
+                                    zoomState.offsetX,
+                                    zoomState.offsetY,
+                                    bounds,
+                                )
+                                zoomState.offsetX = clampedX
+                                zoomState.offsetY = clampedY
+                            }
+                        }
+
+                        val doubleTapSlopPx = remember(density) { with(density) { 48.dp.toPx() } }
+                        val boxMaxWidth = maxWidth
+                        val boxMaxHeight = maxHeight
+
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .pointerInput(item.id) {
+                                    var lastTapUpTimeMs = 0L
+                                    var lastTapPosition = Offset.Zero
+
+                                    fun settleZoomAfterGesture() {
+                                        val s = zoomState.scale
+                                        when {
+                                            s < PhotoZoomMath.SNAP_TO_FIT_THRESHOLD -> {
+                                                animateZoomTo(ZoomTransform(PhotoZoomMath.MIN_SCALE, 0f, 0f))
+                                            }
+                                            s > PhotoZoomMath.MAX_SCALE -> {
+                                                val bounds = PhotoZoomMath.computeBounds(
+                                                    viewportWidth = latestViewportW,
+                                                    viewportHeight = latestViewportH,
+                                                    bitmapWidth = latestBitmapW,
+                                                    bitmapHeight = latestBitmapH,
+                                                    uiRotationDegrees = latestUiRotation,
+                                                    scale = PhotoZoomMath.MAX_SCALE,
+                                                )
+                                                val (cx, cy) = PhotoZoomMath.clampOffset(
+                                                    zoomState.offsetX,
+                                                    zoomState.offsetY,
+                                                    bounds,
+                                                )
+                                                animateZoomTo(ZoomTransform(PhotoZoomMath.MAX_SCALE, cx, cy))
+                                            }
+                                        }
+                                    }
+
+                                    suspend fun AwaitPointerEventScope.runPinchAndPanLoop() {
+                                        zoomAnimJob?.cancel()
+                                        isPinchingZoom = true
+                                        lastTapUpTimeMs = 0L
+                                        try {
+                                            while (true) {
+                                                val ev = awaitPointerEvent(PointerEventPass.Main)
+                                                val pressed = ev.changes.filter { it.pressed }
+                                                if (pressed.isEmpty()) break
+
+                                                val step = computePointerTransformStep(ev)
+                                                if (step.zoomFactor != 1f || step.pan != Offset.Zero) {
+                                                    val next = PhotoZoomMath.applyPinchAndPan(
+                                                        current = zoomState.currentTransform(),
+                                                        zoomFactor = step.zoomFactor,
+                                                        panX = step.pan.x,
+                                                        panY = step.pan.y,
+                                                        centroidX = step.centroid.x,
+                                                        centroidY = step.centroid.y,
+                                                        viewportWidth = latestViewportW,
+                                                        viewportHeight = latestViewportH,
+                                                        bitmapWidth = latestBitmapW,
+                                                        bitmapHeight = latestBitmapH,
+                                                        uiRotationDegrees = latestUiRotation,
+                                                    )
+                                                    zoomState.set(next)
+                                                }
+                                                ev.changes.forEach { it.consume() }
+                                            }
+                                        } finally {
+                                            isPinchingZoom = false
+                                        }
+                                        settleZoomAfterGesture()
+                                    }
+
+                                    awaitEachGesture {
+                                        val down = awaitFirstDown(requireUnconsumed = false)
+                                        val downPos = down.position
+                                        val downTimeMs = down.uptimeMillis
+                                        val slop = viewConfiguration.touchSlop
+                                        val doubleTapTimeoutMs = viewConfiguration.doubleTapTimeoutMillis
+                                        val isDoubleTapCandidate = lastTapUpTimeMs > 0L &&
+                                            (downTimeMs - lastTapUpTimeMs) <= doubleTapTimeoutMs &&
+                                            (downPos - lastTapPosition).getDistance() <= doubleTapSlopPx
+
+                                        if (zoomState.scale > PhotoZoomMath.ZOOMED_EPSILON) {
+                                            // Already zoomed in: 1-finger pan, 2-finger pinch, or double-tap to reset to 1x
+                                            zoomAnimJob?.cancel()
+                                            var movedPastSlop = false
+                                            var wasMultiTouch = false
+                                            var upTimeMs = downTimeMs
+
+                                            try {
+                                                while (true) {
+                                                    val ev = awaitPointerEvent(PointerEventPass.Main)
+                                                    val pressed = ev.changes.filter { it.pressed }
+                                                    if (pressed.isEmpty()) {
+                                                        upTimeMs = ev.changes.firstOrNull { it.id == down.id }?.uptimeMillis
+                                                            ?: downTimeMs
+                                                        break
+                                                    }
+
+                                                    if (pressed.size >= 2) {
+                                                        wasMultiTouch = true
+                                                        isPinchingZoom = true
+                                                    }
+
+                                                    val step = computePointerTransformStep(ev)
+                                                    if (!movedPastSlop && !wasMultiTouch) {
+                                                        val primary = pressed.firstOrNull { it.id == down.id } ?: pressed.first()
+                                                        if ((primary.position - downPos).getDistance() > slop) {
+                                                            movedPastSlop = true
+                                                        }
+                                                    }
+
+                                                    if (wasMultiTouch || movedPastSlop) {
+                                                        if (step.zoomFactor != 1f || step.pan != Offset.Zero) {
+                                                            val next = PhotoZoomMath.applyPinchAndPan(
+                                                                current = zoomState.currentTransform(),
+                                                                zoomFactor = step.zoomFactor,
+                                                                panX = step.pan.x,
+                                                                panY = step.pan.y,
+                                                                centroidX = step.centroid.x,
+                                                                centroidY = step.centroid.y,
+                                                                viewportWidth = latestViewportW,
+                                                                viewportHeight = latestViewportH,
+                                                                bitmapWidth = latestBitmapW,
+                                                                bitmapHeight = latestBitmapH,
+                                                                uiRotationDegrees = latestUiRotation,
+                                                            )
+                                                            zoomState.set(next)
+                                                        }
+                                                        ev.changes.forEach { it.consume() }
+                                                    }
+                                                }
+                                            } finally {
+                                                isPinchingZoom = false
+                                            }
+
+                                            if (!movedPastSlop && !wasMultiTouch) {
+                                                if (isDoubleTapCandidate) {
+                                                    lastTapUpTimeMs = 0L
+                                                    val target = PhotoZoomMath.computeDoubleTapTarget(
+                                                        currentScale = zoomState.scale,
+                                                        tapX = downPos.x,
+                                                        tapY = downPos.y,
+                                                        viewportWidth = latestViewportW,
+                                                        viewportHeight = latestViewportH,
+                                                        bitmapWidth = latestBitmapW,
+                                                        bitmapHeight = latestBitmapH,
+                                                        uiRotationDegrees = latestUiRotation,
+                                                    )
+                                                    animateZoomTo(target)
+                                                } else {
+                                                    lastTapUpTimeMs = upTimeMs
+                                                    lastTapPosition = downPos
+                                                }
+                                            } else {
+                                                lastTapUpTimeMs = 0L
+                                                settleZoomAfterGesture()
+                                            }
+                                            return@awaitEachGesture
+                                        }
+
+                                        // At 1x: arbitrate between quick swipe (pager), double-tap zoom, pinch zoom, and 220ms exposure hold
+                                        var movedTooFar = false
+                                        var liftedEarly = false
+                                        var enteredPinch = false
+                                        var upTimeMs = downTimeMs
+
+                                        withTimeoutOrNull(HOLD_ENGAGE_MS) {
+                                            while (true) {
+                                                val ev = awaitPointerEvent(PointerEventPass.Main)
+                                                val pressed = ev.changes.filter { it.pressed }
+                                                if (pressed.size >= 2) {
+                                                    enteredPinch = true
+                                                    ev.changes.forEach { it.consume() }
+                                                    break
+                                                }
+                                                val ch = ev.changes.firstOrNull { it.id == down.id }
+                                                if (ch == null || ch.changedToUpIgnoreConsumed()) {
+                                                    liftedEarly = true
+                                                    upTimeMs = ch?.uptimeMillis ?: downTimeMs
+                                                    break
+                                                }
+                                                if ((ch.position - downPos).getDistance() > slop) {
+                                                    movedTooFar = true
+                                                    break
+                                                }
+                                            }
+                                        }
+
+                                        if (enteredPinch) {
+                                            runPinchAndPanLoop()
+                                            return@awaitEachGesture
+                                        }
+
+                                        if (liftedEarly) {
+                                            if (isDoubleTapCandidate) {
+                                                lastTapUpTimeMs = 0L
+                                                val target = PhotoZoomMath.computeDoubleTapTarget(
+                                                    currentScale = zoomState.scale,
+                                                    tapX = downPos.x,
+                                                    tapY = downPos.y,
+                                                    viewportWidth = latestViewportW,
+                                                    viewportHeight = latestViewportH,
+                                                    bitmapWidth = latestBitmapW,
+                                                    bitmapHeight = latestBitmapH,
+                                                    uiRotationDegrees = latestUiRotation,
+                                                )
+                                                animateZoomTo(target)
+                                            } else {
+                                                lastTapUpTimeMs = upTimeMs
+                                                lastTapPosition = downPos
+                                            }
+                                            return@awaitEachGesture
+                                        }
+
+                                        if (movedTooFar) {
+                                            lastTapUpTimeMs = 0L
+                                            // Still catch a staggered 2nd finger for pinch if HorizontalPager hasn't claimed the drag
+                                            while (!pagerState.isScrollInProgress) {
+                                                val ev = awaitPointerEvent(PointerEventPass.Main)
+                                                val pressed = ev.changes.filter { it.pressed }
+                                                if (pressed.isEmpty() || ev.changes.any { it.isConsumed }) break
+                                                if (pressed.size >= 2) {
+                                                    ev.changes.forEach { it.consume() }
+                                                    runPinchAndPanLoop()
+                                                    return@awaitEachGesture
+                                                }
+                                            }
+                                            return@awaitEachGesture
+                                        }
+
+                                        // Hold engaged: lock pager, show translucent bottom-right roulette, track continuous drag
+                                        lastTapUpTimeMs = 0L
+                                        val targetPhoto = latestPhoto
+                                        if (targetPhoto.id != item.id) return@awaitEachGesture
+                                        val activePin = latestPinned?.takeIf { it.photoId == targetPhoto.id }
+                                        val startEv = activePin?.ev ?: targetPhoto.editEv
+                                        var continuousEv = startEv
+                                        var snappedEv = startEv
+
+                                        draftEv = startEv
+                                        isAdjustingExposure = true
+                                        view.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+
+                                        try {
+                                            while (true) {
+                                                val ev = awaitPointerEvent(PointerEventPass.Main)
+                                                val ch = ev.changes.firstOrNull { it.id == down.id }
+                                                if (ch == null || !ch.pressed) break
+
+                                                val delta = ch.position - ch.previousPosition
+                                                ch.consume()
+
+                                                if (delta.x != 0f || delta.y != 0f) {
+                                                    // Clockwise tangent of bottom-right quarter-arc: up & right = +EV, down & left = -EV
+                                                    val tangentPx = (delta.x - delta.y) * INV_SQRT_2
+                                                    continuousEv = (continuousEv + tangentPx * evPerPixel).coerceIn(-2.0f, 2.0f)
+
+                                                    // Magnetic 0.0 EV detent + 1/3-stop increments
+                                                    val nextSnapped = if (abs(continuousEv) < ZERO_MAGNETIC_HALF_EV) {
+                                                        0f
+                                                    } else {
+                                                        ((continuousEv * 3f).roundToInt() / 3f).coerceIn(-2.0f, 2.0f)
+                                                    }
+
+                                                    if (abs(nextSnapped - snappedEv) > 0.01f) {
+                                                        val haptic = if (abs(nextSnapped) < 0.01f) {
+                                                            HapticFeedbackConstants.KEYBOARD_TAP
+                                                        } else {
+                                                            HapticFeedbackConstants.CLOCK_TICK
+                                                        }
+                                                        view.performHapticFeedback(haptic)
+                                                        snappedEv = nextSnapped
+                                                        draftEv = snappedEv
+                                                    }
+                                                }
+                                            }
+                                        } finally {
+                                            isAdjustingExposure = false
+                                        }
+
+                                        // Auto-save on release when EV actually changed (keep live proxy pinned until save finishes)
+                                        if (abs(snappedEv - startEv) >= 0.04f) {
+                                            val exactMatch = abs(latestLiveEv - snappedEv) < 0.01f
+                                            val frozen = if (exactMatch) {
+                                                latestLiveBmp?.let { src ->
+                                                    runCatching { src.copy(Bitmap.Config.ARGB_8888, false) }.getOrNull()
+                                                }
+                                            } else {
+                                                null
+                                            }
+                                            pinnedOverride = PinnedOverride(
+                                                photoId = targetPhoto.id,
+                                                baselineRevision = targetPhoto.editRevision,
+                                                ev = snappedEv,
+                                                bitmap = frozen,
+                                            )
+                                            latestAutoSave(targetPhoto, snappedEv)
+                                        }
+                                    }
+                                },
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            val t = (abs(uiRotation) / 90f).coerceIn(0f, 1f)
+                            val targetW = boxMaxWidth + (boxMaxHeight - boxMaxWidth) * t
+                            val targetH = boxMaxHeight + (boxMaxWidth - boxMaxHeight) * t
+                            shownBitmap?.let {
+                                Image(
+                                    bitmap = it.asImageBitmap(),
+                                    contentDescription = item.filmName,
+                                    contentScale = ContentScale.Fit,
+                                    modifier = Modifier
+                                        .requiredSize(width = targetW, height = targetH)
+                                        .graphicsLayer {
+                                            scaleX = zoomState.scale
+                                            scaleY = zoomState.scale
+                                            rotationZ = uiRotation
+                                            translationX = zoomState.offsetX
+                                            translationY = zoomState.offsetY
+                                        },
+                                )
+                            }
                         }
                     }
                 }
+            }
+
+            // Subtle tappable zoom badge while zoomed in; tap to smoothly reset back to 1x
+            androidx.compose.animation.AnimatedVisibility(
+                visible = currentZoomScale > PhotoZoomMath.SNAP_TO_FIT_THRESHOLD && !isAdjustingExposure,
+                enter = fadeIn(animationSpec = tween(150)),
+                exit = fadeOut(animationSpec = tween(150)),
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .padding(bottom = 12.dp),
+            ) {
+                val badgeShape = RoundedCornerShape(12.dp)
+                Text(
+                    text = "%.1f×".format(Locale.US, currentZoomScale.coerceIn(1f, PhotoZoomMath.MAX_SCALE)),
+                    color = colors.onBackground,
+                    fontSize = 11.sp,
+                    fontFamily = FontFamily.Monospace,
+                    fontWeight = FontWeight.Medium,
+                    modifier = Modifier
+                        .rotateInPlaceWithBounds(uiRotation)
+                        .clip(badgeShape)
+                        .background(colors.overlayScrim)
+                        .border(0.75.dp, colors.overlayBorder, badgeShape)
+                        .clickable { resetZoomRequestTick++ }
+                        .padding(horizontal = 10.dp, vertical = 4.dp),
+                )
             }
 
             // Unified frosted-glass bottom-right quarter-disc exposure roulette overlaid on top of the photo
@@ -822,6 +1170,53 @@ fun PhotoViewerScreen(
             },
         )
     }
+}
+
+private data class PointerTransformStep(
+    val zoomFactor: Float,
+    val pan: Offset,
+    val centroid: Offset,
+)
+
+/**
+ * Computes incremental zoom, pan, and centroid strictly across pointers that remained pressed
+ * between the previous and current event, avoiding jumps when a finger lands or lifts.
+ */
+private fun computePointerTransformStep(event: PointerEvent): PointerTransformStep {
+    val continuing = event.changes.filter { it.pressed && it.previousPressed }
+    if (continuing.isEmpty()) {
+        return PointerTransformStep(zoomFactor = 1f, pan = Offset.Zero, centroid = Offset.Zero)
+    }
+    if (continuing.size == 1) {
+        val ch = continuing[0]
+        return PointerTransformStep(
+            zoomFactor = 1f,
+            pan = ch.position - ch.previousPosition,
+            centroid = ch.position,
+        )
+    }
+    var prevSum = Offset.Zero
+    var currSum = Offset.Zero
+    for (ch in continuing) {
+        prevSum += ch.previousPosition
+        currSum += ch.position
+    }
+    val invCount = 1f / continuing.size
+    val prevCentroid = prevSum * invCount
+    val currCentroid = currSum * invCount
+
+    var prevDist = 0f
+    var currDist = 0f
+    for (ch in continuing) {
+        prevDist += (ch.previousPosition - prevCentroid).getDistance()
+        currDist += (ch.position - currCentroid).getDistance()
+    }
+    val zoomFactor = if (prevDist > 1f) currDist / prevDist else 1f
+    return PointerTransformStep(
+        zoomFactor = zoomFactor,
+        pan = currCentroid - prevCentroid,
+        centroid = currCentroid,
+    )
 }
 
 private fun openLocationInMaps(
