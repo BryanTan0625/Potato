@@ -1,5 +1,6 @@
 package app.potato.camera.ui.components
 
+import app.potato.camera.ui.camera.isDoubleTap
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -148,5 +149,19 @@ class RulerScaleTest {
         assertEquals(6, initialGridScrollIndex(12))
         // Missing selection falls back cleanly to 0
         assertEquals(0, initialGridScrollIndex(-1))
+    }
+
+    @Test
+    fun `isDoubleTap enforces min debounce and max timeout window`() {
+        // No prior tap
+        assertFalse(isDoubleTap(lastTapUpMs = 0L, currentDownMs = 150L))
+        // Too fast (bounce < 40 ms)
+        assertFalse(isDoubleTap(lastTapUpMs = 1000L, currentDownMs = 1020L))
+        // Inside valid double-tap window [40..300 ms]
+        assertTrue(isDoubleTap(lastTapUpMs = 1000L, currentDownMs = 1040L))
+        assertTrue(isDoubleTap(lastTapUpMs = 1000L, currentDownMs = 1180L))
+        assertTrue(isDoubleTap(lastTapUpMs = 1000L, currentDownMs = 1300L))
+        // Past timeout (> 300 ms)
+        assertFalse(isDoubleTap(lastTapUpMs = 1000L, currentDownMs = 1301L))
     }
 }

@@ -45,6 +45,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Settings
@@ -81,6 +82,7 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.onClick
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
@@ -122,6 +124,21 @@ import kotlin.math.abs
 private enum class ActiveControl { FILTER_GRID, FILTER_STRIP, EV, ZOOM, RATIO }
 
 private const val PILL_HOLD_ENGAGE_MS = 200L
+
+/**
+ * Returns true when a second pointer-down occurs within Android's double-tap window
+ * after the previous tap lifted cleanly.
+ */
+internal fun isDoubleTap(
+    lastTapUpMs: Long,
+    currentDownMs: Long,
+    minTimeMs: Long = 40L,
+    timeoutMs: Long = 300L,
+): Boolean {
+    if (lastTapUpMs <= 0L) return false
+    val elapsed = currentDownMs - lastTapUpMs
+    return elapsed in minTimeMs..timeoutMs
+}
 
 private data class FocusPoint(val normX: Float, val normY: Float, val stamp: Long)
 
@@ -590,12 +607,13 @@ fun CameraScreen(vm: CameraViewModel) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 16.dp, vertical = 8.dp),
-            horizontalArrangement = Arrangement.spacedBy(14.dp, Alignment.CenterHorizontally),
+                .padding(horizontal = 20.dp, vertical = 6.dp),
+            horizontalArrangement = Arrangement.spacedBy(24.dp, Alignment.CenterHorizontally),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             ControlPill(
-                title = "EV",
+                contentDescription = "Exposure compensation ${formatEv(vm.ev)}",
+                icon = { tint -> ExposureIcon(tint = tint) },
                 value = formatEv(vm.ev),
                 selected = activeControl == ActiveControl.EV,
                 highlighted = abs(vm.ev) > 0.05f,
@@ -605,13 +623,27 @@ fun CameraScreen(vm: CameraViewModel) {
                 onScrubStart = { activeControl = ActiveControl.EV },
                 onScrubValueChange = { vm.updateEv(it) },
                 onScrubEnd = { activeControl = null },
+                onDoubleClick = {
+                    if (evScale.isValid) {
+                        val changed = abs(vm.ev) > 0.05f
+                        view.performHapticFeedback(
+                            if (changed) HapticFeedbackConstants.LONG_PRESS
+                            else HapticFeedbackConstants.KEYBOARD_TAP
+                        )
+                        vm.updateEv(0f)
+                    } else {
+                        view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                    }
+                    activeControl = null
+                },
                 onClick = {
                     view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
                     activeControl = if (activeControl == ActiveControl.EV) null else ActiveControl.EV
                 },
             )
             ControlPill(
-                title = "ZOOM",
+                contentDescription = "Zoom ${"%.1f".format(vm.zoom)}x",
+                icon = { tint -> ZoomIcon(tint = tint) },
                 value = "%.1f×".format(vm.zoom),
                 selected = activeControl == ActiveControl.ZOOM,
                 highlighted = abs(vm.zoom - 1f) > 0.05f,
@@ -621,13 +653,34 @@ fun CameraScreen(vm: CameraViewModel) {
                 onScrubStart = { activeControl = ActiveControl.ZOOM },
                 onScrubValueChange = { vm.updateZoom(it) },
                 onScrubEnd = { activeControl = null },
+                onDoubleClick = {
+                    if (zoomScale.isValid) {
+                        val targetZoom = 1f.coerceIn(zoomScale.safeMin, zoomScale.safeMax)
+                        val changed = abs(vm.zoom - targetZoom) > 0.05f
+                        view.performHapticFeedback(
+                            if (changed) HapticFeedbackConstants.LONG_PRESS
+                            else HapticFeedbackConstants.KEYBOARD_TAP
+                        )
+                        vm.updateZoom(targetZoom)
+                    } else {
+                        view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                    }
+                    activeControl = null
+                },
                 onClick = {
                     view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
                     activeControl = if (activeControl == ActiveControl.ZOOM) null else ActiveControl.ZOOM
                 },
             )
             ControlPill(
-                title = "RATIO",
+                contentDescription = "Aspect ratio ${vm.aspectRatio.label}",
+                icon = { tint ->
+                    AspectRatioIcon(
+                        ratio = vm.aspectRatio,
+                        tint = tint,
+                        filled = activeControl == ActiveControl.RATIO || !vm.aspectRatio.isDefault,
+                    )
+                },
                 value = vm.aspectRatio.label,
                 selected = activeControl == ActiveControl.RATIO,
                 highlighted = !vm.aspectRatio.isDefault,
@@ -736,11 +789,11 @@ fun CameraScreen(vm: CameraViewModel) {
 
 @Composable
 private fun ControlPill(
-    title: String,
+    contentDescription: String,
+    icon: @Composable (tint: Color) -> Unit,
     value: String,
     selected: Boolean,
     highlighted: Boolean = false,
-    accentDot: Color? = null,
     uiRotationDegrees: Float = 0f,
     scrubScale: RulerScale? = null,
     scrubValue: Float = 0f,
@@ -749,24 +802,23 @@ private fun ControlPill(
     onScrubStart: (() -> Unit)? = null,
     onScrubValueChange: ((Float) -> Unit)? = null,
     onScrubEnd: (() -> Unit)? = null,
+    onDoubleClick: (() -> Unit)? = null,
     modifier: Modifier = Modifier,
     onClick: () -> Unit,
 ) {
     val colors = PotatoTheme.colors
     val view = LocalView.current
-    val shape = RoundedCornerShape(18.dp)
+    val shape = RoundedCornerShape(14.dp)
     val interactionSource = remember { MutableInteractionSource() }
-    val borderColor = when {
-        selected -> colors.accent
-        highlighted -> colors.accent.copy(alpha = 0.45f)
-        else -> colors.muted.copy(alpha = 0.25f)
-    }
+    val iconTint = if (selected || highlighted) colors.accent else colors.onBackground
+    val valueTint = if (selected || highlighted) colors.accent else colors.muted
 
     val latestScale by rememberUpdatedState(scrubScale)
     val latestValue by rememberUpdatedState(scrubValue)
     val latestFullRangeDp by rememberUpdatedState(scrubFullRangeDp)
     val latestInvertScrub by rememberUpdatedState(invertScrubDirection)
     val latestOnClick by rememberUpdatedState(onClick)
+    val latestOnDoubleClick by rememberUpdatedState(onDoubleClick)
     val latestOnScrubStart by rememberUpdatedState(onScrubStart)
     val latestOnScrubValueChange by rememberUpdatedState(onScrubValueChange)
     val latestOnScrubEnd by rememberUpdatedState(onScrubEnd)
@@ -777,6 +829,7 @@ private fun ControlPill(
     Box(
         modifier = modifier
             .semantics(mergeDescendants = true) {
+                this.contentDescription = contentDescription
                 role = Role.Button
                 onClick {
                     latestOnClick()
@@ -784,10 +837,12 @@ private fun ControlPill(
                 }
             }
             .pointerInput(Unit) {
+                var lastTapUpMs = 0L
                 awaitEachGesture {
                     val fullRangePx = latestFullRangeDp.dp.toPx().coerceAtLeast(1f)
                     val down = awaitFirstDown(requireUnconsumed = false)
                     val downPos = down.position
+                    val downUptimeMs = down.uptimeMillis
                     val slop = viewConfiguration.touchSlop
                     val pressOffset = if (abs(latestRotation) < 0.5f) {
                         downPos
@@ -802,6 +857,7 @@ private fun ControlPill(
                     try {
                         var liftedEarly = false
                         var tapValid = true
+                        var tapUpMs = 0L
                         var canceled = false
 
                         val timedOut = withTimeoutOrNull(PILL_HOLD_ENGAGE_MS) {
@@ -816,6 +872,7 @@ private fun ControlPill(
                                 if (ch.changedToUpIgnoreConsumed()) {
                                     ch.consume()
                                     tapValid = offset.getDistance() <= slop
+                                    tapUpMs = ch.uptimeMillis
                                     liftedEarly = true
                                     break
                                 }
@@ -832,16 +889,37 @@ private fun ControlPill(
                             Unit
                         } == null
 
-                        if (canceled) return@awaitEachGesture
+                        if (canceled) {
+                            lastTapUpMs = 0L
+                            return@awaitEachGesture
+                        }
                         if (liftedEarly) {
                             releasedCleanly = true
-                            if (tapValid) latestOnClick()
+                            if (tapValid) {
+                                val doubleClick = latestOnDoubleClick
+                                if (doubleClick != null && isDoubleTap(
+                                        lastTapUpMs = lastTapUpMs,
+                                        currentDownMs = downUptimeMs,
+                                        minTimeMs = viewConfiguration.doubleTapMinTimeMillis,
+                                        timeoutMs = viewConfiguration.doubleTapTimeoutMillis,
+                                    )
+                                ) {
+                                    lastTapUpMs = 0L
+                                    doubleClick()
+                                } else {
+                                    lastTapUpMs = tapUpMs
+                                    latestOnClick()
+                                }
+                            } else {
+                                lastTapUpMs = 0L
+                            }
                             return@awaitEachGesture
                         }
                         if (timedOut && latestScale != null) {
                             scrubEngaged = true
                         }
                         if (!scrubEngaged) {
+                            lastTapUpMs = 0L
                             while (true) {
                                 val ev = awaitPointerEvent(PointerEventPass.Main)
                                 val ch = ev.changes.firstOrNull { it.id == down.id }
@@ -857,6 +935,7 @@ private fun ControlPill(
                             return@awaitEachGesture
                         }
 
+                        lastTapUpMs = 0L
                         val scale = latestScale ?: return@awaitEachGesture
                         var continuousNorm = scale.toNorm(latestValue)
                         var lastVal = latestValue
@@ -910,41 +989,30 @@ private fun ControlPill(
     ) {
         Column(
             modifier = Modifier
+                .widthIn(min = 56.dp)
                 .clip(shape)
                 .background(if (selected) colors.surface else Color.Transparent)
-                .border(1.dp, borderColor, shape)
+                .then(
+                    if (selected) {
+                        Modifier.border(1.dp, colors.accent.copy(alpha = 0.75f), shape)
+                    } else {
+                        Modifier
+                    }
+                )
                 .indication(interactionSource, LocalIndication.current)
-                .padding(horizontal = 14.dp, vertical = 7.dp),
+                .padding(horizontal = 12.dp, vertical = 6.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {
+            icon(iconTint)
+            Spacer(Modifier.height(3.dp))
             Text(
-                text = title,
-                color = colors.muted,
+                text = value,
+                color = valueTint,
                 fontSize = 10.sp,
-                fontWeight = FontWeight.SemiBold,
-                letterSpacing = 1.sp,
+                fontWeight = if (selected || highlighted) FontWeight.SemiBold else FontWeight.Medium,
+                fontFamily = FontFamily.Monospace,
+                maxLines = 1,
             )
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(5.dp),
-            ) {
-                if (accentDot != null) {
-                    Box(
-                        modifier = Modifier
-                            .size(7.dp)
-                            .clip(RoundedCornerShape(50))
-                            .background(accentDot),
-                    )
-                }
-                Text(
-                    text = value,
-                    color = if (selected || highlighted) colors.accent else colors.onBackground,
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.Medium,
-                    fontFamily = FontFamily.Monospace,
-                    maxLines = 1,
-                )
-            }
         }
     }
 }
@@ -1227,6 +1295,150 @@ private fun FilterBoxButton(
                 modifier = Modifier.fillMaxSize(),
             )
         }
+    }
+}
+
+/**
+ * Classic camera `+/-` diagonal-split exposure compensation icon (20 dp).
+ */
+@Composable
+private fun ExposureIcon(
+    tint: Color,
+    modifier: Modifier = Modifier,
+) {
+    Canvas(modifier = modifier.size(20.dp)) {
+        val w = size.width
+        val h = size.height
+        val inset = 1.8.dp.toPx()
+        val boxW = w - inset * 2f
+        val boxH = h - inset * 2f
+        val stroke = 1.55.dp.toPx()
+
+        drawRoundRect(
+            color = tint,
+            topLeft = Offset(inset, inset),
+            size = Size(boxW, boxH),
+            cornerRadius = CornerRadius(3.5.dp.toPx()),
+            style = Stroke(width = stroke),
+        )
+
+        // Diagonal divider from bottom-left to top-right
+        val diagPad = inset + 1.4.dp.toPx()
+        drawLine(
+            color = tint,
+            start = Offset(diagPad, h - diagPad),
+            end = Offset(w - diagPad, diagPad),
+            strokeWidth = 1.35.dp.toPx(),
+            cap = StrokeCap.Round,
+        )
+
+        // Upper-left "+"
+        val plusCx = w * 0.34f
+        val plusCy = h * 0.34f
+        val arm = 2.0.dp.toPx()
+        val signStroke = 1.4.dp.toPx()
+        drawLine(tint, Offset(plusCx - arm, plusCy), Offset(plusCx + arm, plusCy), signStroke, StrokeCap.Round)
+        drawLine(tint, Offset(plusCx, plusCy - arm), Offset(plusCx, plusCy + arm), signStroke, StrokeCap.Round)
+
+        // Lower-right "−"
+        val minusCx = w * 0.66f
+        val minusCy = h * 0.67f
+        drawLine(tint, Offset(minusCx - arm, minusCy), Offset(minusCx + arm, minusCy), signStroke, StrokeCap.Round)
+    }
+}
+
+/**
+ * Minimal geometric magnifying lens icon for Zoom (20 dp).
+ */
+@Composable
+private fun ZoomIcon(
+    tint: Color,
+    modifier: Modifier = Modifier,
+) {
+    Canvas(modifier = modifier.size(20.dp)) {
+        val w = size.width
+        val h = size.height
+        val cx = w * 0.43f
+        val cy = h * 0.43f
+        val r = w * 0.29f
+        val diag = r * 0.7071f
+
+        drawCircle(
+            color = tint,
+            radius = r,
+            center = Offset(cx, cy),
+            style = Stroke(width = 1.6.dp.toPx()),
+        )
+        drawLine(
+            color = tint,
+            start = Offset(cx + diag, cy + diag),
+            end = Offset(w * 0.85f, h * 0.85f),
+            strokeWidth = 1.85.dp.toPx(),
+            cap = StrokeCap.Round,
+        )
+    }
+}
+
+/**
+ * Dynamic aspect-ratio frame icon whose proportions morph smoothly with [ratio] (20 dp).
+ */
+@Composable
+private fun AspectRatioIcon(
+    ratio: PhotoRatio,
+    tint: Color,
+    filled: Boolean,
+    modifier: Modifier = Modifier,
+) {
+    val animatedAspect by animateFloatAsState(
+        targetValue = ratio.longOverShort,
+        animationSpec = tween(durationMillis = 180),
+        label = "ratioIconAspect",
+    )
+    Canvas(modifier = modifier.size(20.dp)) {
+        val maxW = size.width * 0.88f
+        val maxH = size.height * 0.72f
+        val frameW: Float
+        val frameH: Float
+        if (maxW / maxH > animatedAspect) {
+            frameH = maxH
+            frameW = frameH * animatedAspect
+        } else {
+            frameW = maxW
+            frameH = frameW / animatedAspect
+        }
+        val left = (size.width - frameW) * 0.5f
+        val top = (size.height - frameH) * 0.5f
+        val corner = CornerRadius(2.5.dp.toPx())
+
+        if (filled) {
+            drawRoundRect(
+                color = tint.copy(alpha = 0.14f),
+                topLeft = Offset(left, top),
+                size = Size(frameW, frameH),
+                cornerRadius = corner,
+            )
+        }
+        drawRoundRect(
+            color = tint,
+            topLeft = Offset(left, top),
+            size = Size(frameW, frameH),
+            cornerRadius = corner,
+            style = Stroke(width = 1.6.dp.toPx()),
+        )
+
+        // Subtle inner opposite corner brackets so the frame reads unmistakably as aspect ratio
+        val pad = 2.6.dp.toPx()
+        val tick = 2.2.dp.toPx()
+        val bracketColor = tint.copy(alpha = 0.65f)
+        val bracketStroke = 1.15.dp.toPx()
+        val il = left + pad
+        val it = top + pad
+        val ir = left + frameW - pad
+        val ib = top + frameH - pad
+        drawLine(bracketColor, Offset(il, it), Offset(il + tick, it), bracketStroke, StrokeCap.Round)
+        drawLine(bracketColor, Offset(il, it), Offset(il, it + tick), bracketStroke, StrokeCap.Round)
+        drawLine(bracketColor, Offset(ir, ib), Offset(ir - tick, ib), bracketStroke, StrokeCap.Round)
+        drawLine(bracketColor, Offset(ir, ib), Offset(ir, ib - tick), bracketStroke, StrokeCap.Round)
     }
 }
 
