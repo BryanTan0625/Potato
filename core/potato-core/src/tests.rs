@@ -57,9 +57,9 @@ fn srgb_to_lab(srgb: [f32; 3]) -> [f32; 3] {
 }
 
 #[test]
-fn all_twelve_films_load_and_generate_valid_luts() {
+fn all_eighteen_films_load_and_generate_valid_luts() {
     let films = list_films();
-    assert_eq!(films.len(), 12);
+    assert_eq!(films.len(), 18);
     let expected_bytes = LUT_DIM * LUT_DIM * LUT_DIM * 8;
     for f in &films {
         let (_, luts) = film::get_film(&f.id).expect("film");
@@ -996,4 +996,307 @@ fn crop_center_aspect_ignores_non_finite_and_negative_ratios() {
         let out = crop_center_aspect(img.clone(), Some(bad));
         assert_eq!((out.width, out.height), (100, 80));
     }
+}
+
+// ------------------------------------------------------------------ Milestone 3: 6 New Stocks Color Science Cross-Checks
+
+fn eval_neutral_lab(film_id: &str, ev: f32) -> [f32; 3] {
+    let (_, luts) = film::get_film(film_id).unwrap();
+    let e = MID_GREY * 2f32.powf(ev);
+    let lin = luts.model.render_scene([e, e, e]);
+    srgb_to_lab([linear_to_srgb(lin[0]), linear_to_srgb(lin[1]), linear_to_srgb(lin[2])])
+}
+
+fn eval_patch_lab(film_id: &str, srgb8: [u8; 3]) -> [f32; 3] {
+    let (_, luts) = film::get_film(film_id).unwrap();
+    let cam = [
+        srgb_to_linear(srgb8[0] as f32 / 255.0),
+        srgb_to_linear(srgb8[1] as f32 / 255.0),
+        srgb_to_linear(srgb8[2] as f32 / 255.0),
+    ];
+    let lin = luts.model.render_scene(cam);
+    srgb_to_lab([linear_to_srgb(lin[0]), linear_to_srgb(lin[1]), linear_to_srgb(lin[2])])
+}
+
+fn midtone_contrast_l(film_id: &str) -> f32 {
+    eval_neutral_lab(film_id, 1.0)[0] - eval_neutral_lab(film_id, -1.0)[0]
+}
+
+fn lab_chroma(lab: [f32; 3]) -> f32 {
+    (lab[1] * lab[1] + lab[2] * lab[2]).sqrt()
+}
+
+/// Measures mean RGB delta (`halo_ring - far_dark_corner`) around a >+2.5 EV specular disk on a dark field.
+fn measure_spatial_halation_spill(film_id: &str) -> [f32; 3] {
+    let (spec, luts) = film::get_film(film_id).unwrap();
+    let (w, h) = (160usize, 160usize);
+    let bg_fp = (0.04 * LINEAR_FP_ONE).round() as u16;
+    // +4.5 EV specular (0.18 * 2^4.5 = 4.07) well above +2.5 EV halation threshold
+    let spec_fp = (4.0 * LINEAR_FP_ONE).round() as u16;
+    let mut fp = vec![bg_fp; w * h * 3];
+    let cx = (w / 2) as f32;
+    let cy = (h / 2) as f32;
+    for y in 0..h {
+        for x in 0..w {
+            let r2 = (x as f32 - cx).powi(2) + (y as f32 - cy).powi(2);
+            if r2 <= 8.0 * 8.0 {
+                let i = (y * w + x) * 3;
+                fp[i..i + 3].copy_from_slice(&[spec_fp, spec_fp, spec_fp]);
+            }
+        }
+    }
+    let img = LinearImage::from_fp16(w, h, fp, true);
+    let out = render_linear_image(&img, spec, luts, 0.0, 2026);
+
+    let mut ring_sum = [0.0f64; 3];
+    let mut ring_n = 0usize;
+    let mut bg_sum = [0.0f64; 3];
+    let mut bg_n = 0usize;
+    for y in 8..(h - 8) {
+        for x in 8..(w - 8) {
+            let r = ((x as f32 - cx).powi(2) + (y as f32 - cy).powi(2)).sqrt();
+            let i = (y * w + x) * 3;
+            if (9.5..=14.0).contains(&r) {
+                for c in 0..3 {
+                    ring_sum[c] += out[i + c] as f64;
+                }
+                ring_n += 1;
+            } else if r >= 48.0 {
+                for c in 0..3 {
+                    bg_sum[c] += out[i + c] as f64;
+                }
+                bg_n += 1;
+            }
+        }
+    }
+    [
+        (ring_sum[0] / ring_n as f64 - bg_sum[0] / bg_n as f64) as f32,
+        (ring_sum[1] / ring_n as f64 - bg_sum[1] / bg_n as f64) as f32,
+        (ring_sum[2] / ring_n as f64 - bg_sum[2] / bg_n as f64) as f32,
+    ]
+}
+
+#[test]
+fn cinema250d_uses_2383_print_with_warm_highlights_cool_shadows_and_cinema_contrast() {
+    let (spec, luts) = film::get_film("cinema250d").unwrap();
+    assert_eq!(spec.finish, "print_2383");
+    assert_eq!(luts.model.kind, StockKind::ColorNegative);
+
+    let mid = eval_neutral_lab("cinema250d", 0.0);
+    assert!(
+        lab_chroma(mid) < 8.5,
+        "cinema250d mid-grey must stay calibrated neutral, got Lab={mid:?}"
+    );
+
+    let c250_contrast = midtone_contrast_l("cinema250d");
+    let p400_contrast = midtone_contrast_l("portrait400");
+    assert!(
+        c250_contrast > p400_contrast + 5.0,
+        "2383 print contrast ({c250_contrast:.1}) should exceed Portra 400 ({p400_contrast:.1})"
+    );
+
+    let hi = eval_neutral_lab("cinema250d", 2.0);
+    let sh = eval_neutral_lab("cinema250d", -2.0);
+    assert!(hi[2] > 0.5, "cinema250d +2 EV highlights should shift warm/golden (b* > 0), got Lab={hi:?}");
+    assert!(
+        sh[2] < -0.5 || sh[1] < -0.5,
+        "cinema250d -2 EV shadows should shift cool/teal (b* < 0 or a* < 0), got Lab={sh:?}"
+    );
+}
+
+#[test]
+fn pastel400_models_fourth_layer_soft_contrast_clean_skin_and_cool_mint_greens() {
+    let (spec, _) = film::get_film("pastel400").unwrap();
+    let red_lobes = &spec.sensitivity.as_ref().unwrap().red;
+    assert!(
+        red_lobes.iter().any(|l| (500.0..=520.0).contains(&l[0]) && l[2] < 0.0),
+        "pastel400 should model 4th-layer negative inhibition lobe on red around 500-520 nm: {red_lobes:?}"
+    );
+
+    let pastel_c = midtone_contrast_l("pastel400");
+    let sup_c = midtone_contrast_l("superior400");
+    assert!(
+        pastel_c < sup_c,
+        "pastel400 midtone contrast ({pastel_c:.1}) should be softer than superior400 ({sup_c:.1})"
+    );
+
+    // ColorChecker Light Skin [194, 150, 130] & Dark Skin [115, 82, 68]: cleaner/less-amber than gold200
+    for (label, patch) in [("Light Skin", [194, 150, 130]), ("Dark Skin", [115, 82, 68])] {
+        let p_skin = eval_patch_lab("pastel400", patch);
+        let g_skin = eval_patch_lab("gold200", patch);
+        let portra_skin = eval_patch_lab("portrait400", patch);
+        assert!(
+            p_skin[2] < g_skin[2],
+            "{label}: pastel400 (b*={:.1}) should be less amber/yellow than gold200 (b*={:.1})",
+            p_skin[2],
+            g_skin[2]
+        );
+        let dist_portra = ((p_skin[0] - portra_skin[0]).powi(2)
+            + (p_skin[1] - portra_skin[1]).powi(2)
+            + (p_skin[2] - portra_skin[2]).powi(2))
+        .sqrt();
+        assert!(
+            dist_portra > 0.5,
+            "{label}: pastel400 skin rendering should be distinct from portrait400 (ΔE={dist_portra:.2})"
+        );
+    }
+
+    // ColorChecker Foliage [87, 108, 67] & Bluish Green [103, 189, 170]: cooler/minter vs portrait400
+    let p_fol = eval_patch_lab("pastel400", [87, 108, 67]);
+    let portra_fol = eval_patch_lab("portrait400", [87, 108, 67]);
+    let p_mint = eval_patch_lab("pastel400", [103, 189, 170]);
+    let portra_mint = eval_patch_lab("portrait400", [103, 189, 170]);
+    assert!(
+        p_fol[2] < portra_fol[2] && p_mint[2] < portra_mint[2],
+        "pastel400 greens should shift cooler/minter (lower b*) than portrait400: fol {:?} vs {:?}, mint {:?} vs {:?}",
+        p_fol,
+        portra_fol,
+        p_mint,
+        portra_mint
+    );
+}
+
+#[test]
+fn chrome64_slide_delivers_deep_blacks_crimson_reds_and_restrained_greens() {
+    let (_, luts) = film::get_film("chrome64").unwrap();
+    assert_eq!(luts.model.kind, StockKind::Slide);
+
+    let c64_contrast = midtone_contrast_l("chrome64");
+    let c100_contrast = midtone_contrast_l("chrome100");
+    let p400_contrast = midtone_contrast_l("portrait400");
+    assert!(
+        c64_contrast > c100_contrast && c64_contrast > p400_contrast,
+        "chrome64 contrast ({c64_contrast:.1}) should exceed chrome100 ({c100_contrast:.1}) and portrait400 ({p400_contrast:.1})"
+    );
+
+    let c64_hi_sep = eval_neutral_lab("chrome64", 3.5)[0] - eval_neutral_lab("chrome64", 2.0)[0];
+    let p400_hi_sep = eval_neutral_lab("portrait400", 3.5)[0] - eval_neutral_lab("portrait400", 2.0)[0];
+    assert!(
+        c64_hi_sep < p400_hi_sep,
+        "chrome64 slide highlight latitude (+2..+3.5 EV ΔL*={c64_hi_sep:.2}) should be tighter than portrait400 ({p400_hi_sep:.2})"
+    );
+
+    let c64_blk = eval_neutral_lab("chrome64", -3.0)[0];
+    let c100_blk = eval_neutral_lab("chrome100", -3.0)[0];
+    assert!(
+        c64_blk < c100_blk,
+        "chrome64 -3 EV blacks (L*={c64_blk:.2}) should be deeper than chrome100 (L*={c100_blk:.2})"
+    );
+
+    // Richer, deeper crimson ColorChecker Red [175, 54, 60] than chrome100
+    let c64_red = eval_patch_lab("chrome64", [175, 54, 60]);
+    let c100_red = eval_patch_lab("chrome100", [175, 54, 60]);
+    assert!(
+        c64_red[1] > c100_red[1] && c64_red[0] <= c100_red[0] + 1.0,
+        "chrome64 Red should be deeper/more crimson than chrome100: c64={c64_red:?} vs c100={c100_red:?}"
+    );
+
+    // Restrained greens vs vista50 (Velvia 50)
+    let c64_grn = eval_patch_lab("chrome64", [70, 148, 73]);
+    let v50_grn = eval_patch_lab("vista50", [70, 148, 73]);
+    assert!(
+        lab_chroma(c64_grn) < lab_chroma(v50_grn),
+        "chrome64 Green chroma ({:.1}) should be more restrained than vista50 ({:.1})",
+        lab_chroma(c64_grn),
+        lab_chroma(v50_grn)
+    );
+}
+
+#[test]
+fn cine400d_daylight_latitude_and_spatial_crimson_halation() {
+    let mid_400d = eval_neutral_lab("cine400d", 0.0);
+    let mid_800t = eval_neutral_lab("cine800t", 0.0);
+    assert!(
+        mid_400d[2] > mid_800t[2] + 4.0,
+        "cine400d (daylight b*={:.1}) should be noticeably warmer at mid-grey than cine800t (tungsten b*={:.1})",
+        mid_400d[2],
+        mid_800t[2]
+    );
+
+    let hi_sep = eval_neutral_lab("cine400d", 3.5)[0] - eval_neutral_lab("cine400d", 2.0)[0];
+    assert!(
+        hi_sep > 2.0,
+        "cine400d should preserve highlight separation between +2.0 and +3.5 EV, got ΔL*={hi_sep:.2}"
+    );
+
+    let spill = measure_spatial_halation_spill("cine400d");
+    assert!(
+        spill[0] > 4.0 && spill[0] > spill[1] && spill[1] > spill[2],
+        "cine400d HDR specular must cast red-dominant halation spill (ΔR > ΔG > ΔB), got {spill:?}"
+    );
+}
+
+#[test]
+fn monocine250_silver_monochrome_contrast_and_fine_grain() {
+    let (spec250, luts250) = film::get_film("monocine250").unwrap();
+    let (spec400, _) = film::get_film("mono400").unwrap();
+    assert_eq!(luts250.model.kind, StockKind::BlackWhite);
+
+    for patch in [[175, 54, 60], [70, 148, 73], [56, 61, 150], [122, 122, 121]] {
+        let lab = eval_patch_lab("monocine250", patch);
+        assert!(
+            lab_chroma(lab) < 2.5,
+            "monocine250 output must be neutral/silver-warm monochrome (C* < 2.5), got {lab:?}"
+        );
+    }
+
+    let c250 = midtone_contrast_l("monocine250");
+    let c_pan = midtone_contrast_l("monopan400");
+    assert!(
+        c250 > c_pan,
+        "monocine250 midtone contrast ({c250:.1}) should exceed monopan400 ({c_pan:.1})"
+    );
+
+    let blk250 = eval_neutral_lab("monocine250", -2.0)[0];
+    let blk_pan = eval_neutral_lab("monopan400", -2.0)[0];
+    assert!(
+        blk250 < blk_pan,
+        "monocine250 -2 EV shadows (L*={blk250:.2}) should be deeper than monopan400 (L*={blk_pan:.2})"
+    );
+
+    assert!(
+        spec250.grain.amount < spec400.grain.amount,
+        "monocine250 grain ({:.2}) should be finer than mono400 ({:.2})",
+        spec250.grain.amount,
+        spec400.grain.amount
+    );
+}
+
+#[test]
+fn ember200_unmasked_contrast_bold_hues_and_spatial_halation() {
+    let (spec, _) = film::get_film("ember200").unwrap();
+    assert_eq!(spec.dyes.as_ref().unwrap().mask, 0.0, "ember200 must be unmasked (dyes.mask == 0.0)");
+
+    let e_contrast = midtone_contrast_l("ember200");
+    let g_contrast = midtone_contrast_l("gold200");
+    let u_contrast = midtone_contrast_l("ultra400");
+    assert!(
+        e_contrast > g_contrast && e_contrast > u_contrast,
+        "ember200 contrast ({e_contrast:.1}) should exceed gold200 ({g_contrast:.1}) and ultra400 ({u_contrast:.1})"
+    );
+
+    let e_hi_sep = eval_neutral_lab("ember200", 3.5)[0] - eval_neutral_lab("ember200", 2.0)[0];
+    let p_hi_sep = eval_neutral_lab("portrait400", 3.5)[0] - eval_neutral_lab("portrait400", 2.0)[0];
+    assert!(
+        e_hi_sep < p_hi_sep,
+        "ember200 highlight shoulder (+2..+3.5 EV ΔL*={e_hi_sep:.2}) should be tighter than portrait400 ({p_hi_sep:.2})"
+    );
+
+    // Bold orange-red and emerald-green color response
+    let orange = eval_patch_lab("ember200", [214, 126, 44]);
+    let green = eval_patch_lab("ember200", [70, 148, 73]);
+    assert!(
+        orange[1] > 18.0 && orange[2] > 35.0,
+        "ember200 ColorChecker Orange should render bold orange-red, got Lab={orange:?}"
+    );
+    assert!(
+        green[1] < -25.0 && lab_chroma(green) > 35.0,
+        "ember200 ColorChecker Green should render bold emerald-green, got Lab={green:?}"
+    );
+
+    let spill = measure_spatial_halation_spill("ember200");
+    assert!(
+        spill[0] > 3.0 && spill[0] > spill[1] && spill[1] > spill[2],
+        "ember200 HDR specular must cast red-dominant halation spill (ΔR > ΔG > ΔB), got {spill:?}"
+    );
 }

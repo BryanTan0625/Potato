@@ -1,0 +1,27 @@
+# Optical projection print on Kodak Vision 2383 Colour Print Film (tungsten printer, 5400 K Xenon projection).
+id = "print_2383"
+mode = "print"
+saturation = 1.02
+flare = 0.002
+enlarger_cct = 3200.0
+viewing_cct = 5400.0
+
+[paper_sensitivity]
+red   = [[695.0, 14.0, 1.0]]
+green = [[546.0, 15.0, 1.0]]
+blue  = [[468.0, 17.0, 1.0]]
+
+# ECP-2D projection print characteristic curve: steep contrast (~3.0 gamma), deep cinema D-max (~3.45).
+[curve]
+gamma = 3.25
+d_mid = 0.85
+d_min = 0.045
+d_max = 3.45
+toe = 0.20
+shoulder = 0.18
+
+[paper_dyes]
+mask = 0.0
+cyan    = { main = [[658.0, 46.0, 1.0]], unwanted = [[540.0, 38.0, 0.09], [450.0, 30.0, 0.05]] }
+magenta = { main = [[546.0, 31.0, 1.0]], unwanted = [[445.0, 28.0, 0.18]] }
+yellow  = { main = [[442.0, 27.0, 1.0]], unwanted = [[530.0, 25.0, 0.05]] }

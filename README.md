@@ -11,7 +11,7 @@ Unlike conventional film camera apps that cap resolution or bake irreversible fi
 
 - `core/potato-core/` — Rust film engine (`v1.0.0`, UniFFI): Ultra HDR gain-map + JPEG decoding, zero-copy 50–200MP in-place strip renderer, tetrahedral two-stage `48³` 3D LUTs, separable-Gaussian halation, vignette, scale-invariant grain, and cached `EditSession` proxy previews.
 - `core/potato-cli/` — Desktop CLI (`list`, `render`, `contact-sheet`, `exposure-ladder`, `flash-ladder`, `curves`, `bench`).
-- `films/*.toml` — 12 parametric film stock definitions (`Portrait 400`, `Portrait 160`, `Gold 200`, `Ultra 400`, `Vivid 100`, `Chrome 100`, `Vista 50`, `Classic Chrome`, `Superior 400`, `Cine 800T`, `Mono 400`, `Mono Pan 400`).
+- `films/*.toml` — 18 parametric film stock definitions (`Portrait 400`, `Portrait 160`, `Gold 200`, `Ultra 400`, `Vivid 100`, `Chrome 100`, `Vista 50`, `Classic Chrome`, `Superior 400`, `Cine 800T`, `Mono 400`, `Mono Pan 400`, `Cinema 250D`, `Pastel 400`, `Chrome 64`, `Cine 400D`, `Mono Cine 250`, `Ember 200`) and 6 finish profiles in `films/finishes/*.toml` (including `print_2383`).
 - `android/` — Android app (`minSdk = 29`, `targetSdk = 35`).
 - `scripts/` — Windows PowerShell helpers (`install-toolchain.ps1`, `build-rust.ps1`, `install-phone.ps1`).
 

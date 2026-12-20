@@ -31,6 +31,12 @@ fun filmBoxDrawableRes(filmId: String): Int = when (filmId) {
     "cine800t" -> R.drawable.film_box_cine800t
     "mono400" -> R.drawable.film_box_mono400
     "monopan400" -> R.drawable.film_box_monopan400
+    "cinema250d" -> R.drawable.film_box_cinema250d
+    "pastel400" -> R.drawable.film_box_pastel400
+    "chrome64" -> R.drawable.film_box_chrome64
+    "cine400d" -> R.drawable.film_box_cine400d
+    "monocine250" -> R.drawable.film_box_monocine250
+    "ember200" -> R.drawable.film_box_ember200
     else -> R.drawable.film_box_portrait400
 }
 

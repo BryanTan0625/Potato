@@ -34,6 +34,12 @@ const BUILTIN_TOMLS: &[&str] = &[
     include_str!("../../../films/cine-800t.toml"),
     include_str!("../../../films/mono-400.toml"),
     include_str!("../../../films/mono-pan-400.toml"),
+    include_str!("../../../films/cinema-250d.toml"),
+    include_str!("../../../films/pastel-400.toml"),
+    include_str!("../../../films/chrome-64.toml"),
+    include_str!("../../../films/cine-400d.toml"),
+    include_str!("../../../films/mono-cine-250.toml"),
+    include_str!("../../../films/ember-200.toml"),
 ];
 
 const BUILTIN_FINISHES: &[&str] = &[
@@ -42,6 +48,7 @@ const BUILTIN_FINISHES: &[&str] = &[
     include_str!("../../../films/finishes/endura.toml"),
     include_str!("../../../films/finishes/lightbox.toml"),
     include_str!("../../../films/finishes/bw_print.toml"),
+    include_str!("../../../films/finishes/print_2383.toml"),
 ];
 
 /// Public metadata returned over UniFFI for the film picker strip.

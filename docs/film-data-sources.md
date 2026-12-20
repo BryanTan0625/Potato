@@ -1,6 +1,6 @@
 # Potato Film Emulsion Data & Color Science Notes
 
-All 12 built-in film stocks in `films/*.toml` and the 5 finish profiles in `films/finishes/*.toml` are modelled physically from published manufacturer sensitometry rather than hand-painted RGB overlays.
+All 18 built-in film stocks in `films/*.toml` and the 6 finish profiles in `films/finishes/*.toml` are modelled physically from published manufacturer sensitometry rather than hand-painted RGB overlays.
 
 ## Pipeline overview
 
@@ -13,7 +13,7 @@ All 12 built-in film stocks in `films/*.toml` and the 5 finish profiles in `film
    - Per-layer smooth characteristic H&D curves (`curves` / `neutral_curve`),
    producing normalised cyan, magenta, and yellow dye densities.
 4. **Density-space film grain:** Independent per-layer stochastic fields + a shared coarse clump component, scaled by Selwyn granularity (`σ_D ∝ √D`) and per-layer crystal sizes (coarsest in the blue-sensitive / yellow-dye layer), injected *between* the two LUTs so grain is shaped by the print/scan curve and dye crosstalk.
-5. **Stage-2 LUT (`48³`, RGBA16F / f32 tetrahedral):** Converts normalised densities through spectral dye absorption (including unwanted side absorptions and orange coloured-coupler masking for C-41 negatives, or ISO Equivalent Neutral Density normalisation for E-6 slides and RA-4 paper) and the stock's finish (`frontier`, `noritsu`, `endura`, `lightbox`, `bw_print`) directly to perceptual display sRGB.
+5. **Stage-2 LUT (`48³`, RGBA16F / f32 tetrahedral):** Converts normalised densities through spectral dye absorption (including unwanted side absorptions and orange coloured-coupler masking for C-41 negatives, or ISO Equivalent Neutral Density normalisation for E-6/K-14 slides, RA-4 paper, and 2383 cinema print) and the stock's finish (`frontier`, `noritsu`, `endura`, `print_2383`, `lightbox`, `bw_print`) directly to perceptual display sRGB.
 
 ## Reference datasheets & stock mapping
 
@@ -31,6 +31,12 @@ All 12 built-in film stocks in `films/*.toml` and the 5 finish profiles in `film
 | `cine800t` | Cine 800T | CineStill 800T (Kodak Vision3 500T 5219) | Kodak H-1-5219t | `frontier` | 3200 K tungsten balance under mixed ambient light, low cinema gamma, strong base-reflection red halation (rem-jet removed) |
 | `mono400` | Mono 400 | Kodak Tri-X 400 (D-76) | Kodak F-4017 | `bw_print` | Panchromatic with extended red response, firm toe, punchy silver-print midtone contrast & gritty grain |
 | `monopan400` | Mono Pan 400 | Ilford HP5 Plus 400 (ID-11) | Ilford HP5 Plus Technical Info | `bw_print` | Smooth panchromatic curve, lower negative gamma (~0.58), wide open midtone & shadow latitude |
+| `cinema250d` | Cinema 250D | Kodak Vision3 250D (5207) printed onto Kodak 2383 | Kodak H-1-5207 & Kodak 2383 (ECP-2D) | `print_2383` | Daylight T-grain cinema negative optically printed onto steep 2383 print stock (~3.25 gamma, 3.45 D-max) for warm highlights & cool teal shadows |
+| `pastel400` | Pastel 400 | Fujicolor Pro 400H | Fujifilm AF3-0181E | `frontier` | Fuji 4th cyan-sensitive colour layer inhibiting red, soft C-41 gammas (~0.56–0.60), airy pastel highlights & cool mint greens |
+| `chrome64` | Chrome 64 | Kodak Kodachrome 64 (KR 64) | Kodak K-14 / KR 64 Technical Data | `lightbox` | K-14 reversal contrast (~1.48 gamma, 3.60 D-max), extended long-red peak for deep crimson reds, restrained greens & inky blacks |
+| `cine400d` | Cine 400D | CineStill 400D (Kodak Vision3 250D 5207, rem-jet removed) | Kodak H-1-5207 / CineStill 400D | `frontier` | 5500 K daylight cinema negative with rem-jet removed, wide highlight latitude & crimson base-reflection halation |
+| `monocine250` | Mono Cine 250 | Kodak Eastman Double-X 5222 (D-96) | Kodak H-1-5222 | `bw_print` | Panchromatic cinema B&W (~0.68 D-96 control gamma, firm toe), dramatic silver-screen contrast & fine motion-picture grain |
+| `ember200` | Ember 200 | Harman Phoenix 200 | Harman Phoenix 200 Technical Data | `frontier` | Unmasked clear-base C-41 (`mask = 0`), sharp 548 nm / 665 nm spectral peaks with ~570 nm gap, steep contrast & strong red-orange halation |
 
 ## Verification tools
 

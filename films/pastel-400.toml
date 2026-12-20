@@ -1,0 +1,53 @@
+id = "pastel400"
+name = "Pastel 400"
+iso = 400
+kind = "color_negative"
+reference = "Fujicolor Pro 400H (AF3-0181E, 4th colour layer)"
+accent_hex = "#73B89E"
+description = "Airy pastel highlights, clean skin separation and cool mint greens"
+finish = "frontier"
+
+[light]
+scene_cct = 5500.0
+balance_cct = 5500.0
+
+# 4th cyan-sensitive colour layer modelled as an inhibition lobe on the red record (~508 nm).
+[sensitivity]
+blue  = [[448.0, 20.0, 1.0]]
+green = [[546.0, 20.0, 1.0], [512.0, 15.0, 0.24]]
+red   = [[646.0, 18.0, 1.0], [508.0, 16.0, -0.14]]
+
+# Soft Pro 400H characteristic curves with long highlight shoulder (AF3-0181E).
+[curves]
+red   = { gamma = 0.60, d_mid = 0.96, d_min = 0.16, d_max = 2.75, toe = 0.24, shoulder = 0.42 }
+green = { gamma = 0.58, d_mid = 1.00, d_min = 0.16, d_max = 2.85, toe = 0.24, shoulder = 0.42 }
+blue  = { gamma = 0.56, d_mid = 1.04, d_min = 0.18, d_max = 2.95, toe = 0.26, shoulder = 0.42 }
+
+[interimage]
+matrix = [[0.0, 0.09, 0.04], [0.07, 0.0, 0.05], [0.03, 0.08, 0.0]]
+
+[dyes]
+mask = 0.94
+cyan    = { main = [[682.0, 48.0, 1.0]], unwanted = [[545.0, 42.0, 0.10], [440.0, 35.0, 0.06]] }
+magenta = { main = [[546.0, 32.0, 1.0]], unwanted = [[438.0, 30.0, 0.30], [645.0, 35.0, 0.04]] }
+yellow  = { main = [[445.0, 29.0, 1.0]], unwanted = [[535.0, 30.0, 0.05]] }
+
+[grain]
+amount = 0.21
+size = 0.98
+layer_size = [1.0, 0.88, 1.24]
+shared = 0.48
+
+[halation]
+amount = 0.03
+radius = 0.008
+threshold_ev = 2.5
+
+[vignette]
+amount = 0.11
+
+[trim]
+exposure = 0.08
+balance = [-0.02, 0.02, 0.02]
+saturation = 0.88
+contrast = 0.94

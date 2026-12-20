@@ -1,0 +1,53 @@
+id = "cine400d"
+name = "Cine 400D"
+iso = 400
+kind = "cine"
+reference = "CineStill 400D (Kodak Vision3 250D 5207, rem-jet removed)"
+accent_hex = "#D97543"
+description = "Daylight cinema stock with soft latitude and glowing crimson halation"
+finish = "frontier"
+
+[light]
+scene_cct = 5500.0
+balance_cct = 5500.0
+
+[sensitivity]
+blue  = [[448.0, 22.0, 1.0], [476.0, 15.0, 0.35]]
+green = [[548.0, 21.0, 1.0], [520.0, 14.0, 0.25], [578.0, 12.0, 0.15]]
+red   = [[648.0, 18.0, 1.0], [618.0, 19.0, 0.45]]
+
+[curves]
+red   = { gamma = 0.60, d_mid = 0.96, d_min = 0.17, d_max = 2.75, toe = 0.25, shoulder = 0.39 }
+green = { gamma = 0.60, d_mid = 1.00, d_min = 0.17, d_max = 2.85, toe = 0.25, shoulder = 0.39 }
+blue  = { gamma = 0.57, d_mid = 1.04, d_min = 0.19, d_max = 2.95, toe = 0.27, shoulder = 0.39 }
+
+[interimage]
+matrix = [[0.0, 0.10, 0.04], [0.08, 0.0, 0.06], [0.04, 0.08, 0.0]]
+
+[dyes]
+mask = 0.95
+cyan    = { main = [[685.0, 50.0, 1.0]], unwanted = [[550.0, 45.0, 0.10], [440.0, 35.0, 0.06]] }
+magenta = { main = [[550.0, 33.0, 1.0]], unwanted = [[440.0, 30.0, 0.32], [650.0, 35.0, 0.04]] }
+yellow  = { main = [[448.0, 30.0, 1.0]], unwanted = [[540.0, 30.0, 0.05]] }
+
+[grain]
+amount = 0.24
+size = 1.02
+layer_size = [1.0, 0.88, 1.25]
+shared = 0.45
+
+# Rem-jet backing removed: bright speculars (> +2.35 EV) bloom with crimson halation.
+[halation]
+amount = 0.95
+radius = 0.010
+threshold_ev = 2.35
+tint = [1.0, 0.16, 0.02]
+
+[vignette]
+amount = 0.14
+
+[trim]
+exposure = 0.06
+balance = [0.04, 0.01, -0.04]
+saturation = 0.98
+contrast = 1.0

@@ -1,5 +1,5 @@
 //! Desktop CLI for inspecting Potato film stocks, rendering photos,
-//! generating 12-film contact sheets (with ColorChecker 24), rendering EV exposure ladders,
+//! generating multi-film contact sheets (with ColorChecker 24), rendering EV exposure ladders,
 //! dumping characteristic H&D curves, and benchmarking 12MP/50MP/200MP render speeds.
 
 use std::env;
@@ -206,8 +206,9 @@ fn cmd_contact_sheet(args: &[String]) -> Result<(), String> {
         synthesize_reference_scene(560, 420)
     };
 
+    let films = list_films();
     let cols = 4usize;
-    let rows = 3usize;
+    let rows = films.len().div_ceil(cols).max(1);
     let pad = 16usize;
     let label_h = 28usize;
     let tw = tile_neg.width;
@@ -217,7 +218,7 @@ fn cmd_contact_sheet(args: &[String]) -> Result<(), String> {
     let sheet_h = rows * (th + label_h) + (rows + 1) * pad;
     let mut sheet = vec![14u8; sheet_w * sheet_h * 3];
 
-    for (idx, info) in list_films().iter().enumerate().take(cols * rows) {
+    for (idx, info) in films.iter().enumerate() {
         let (spec, luts) = get_film(&info.id).unwrap();
         let tile_rgb = render_linear_image(&tile_neg, spec, luts, 0.0, 2026);
 
@@ -244,7 +245,7 @@ fn cmd_contact_sheet(args: &[String]) -> Result<(), String> {
 
     encode_jpeg_file(&output, sheet_w, sheet_h, &sheet, 94)
         .map_err(|e| format!("Failed to write contact sheet {output}: {e}"))?;
-    println!("Wrote 12-film contact sheet ({}x{}) -> {}", sheet_w, sheet_h, output);
+    println!("Wrote {}-film contact sheet ({}x{}) -> {}", films.len(), sheet_w, sheet_h, output);
     Ok(())
 }
 

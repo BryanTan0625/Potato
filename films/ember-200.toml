@@ -1,0 +1,56 @@
+id = "ember200"
+name = "Ember 200"
+iso = 200
+kind = "color_negative"
+reference = "Harman Phoenix 200 (unmasked clear-base C-41)"
+accent_hex = "#E85432"
+description = "Unmasked experimental negative: bold contrast, glowing halation, emerald & orange-red hues"
+finish = "frontier"
+
+[light]
+scene_cct = 5500.0
+balance_cct = 5500.0
+
+# Sharp green (~548 nm) and red (~665 nm) peaks with a ~570 nm spectral gap.
+[sensitivity]
+blue  = [[446.0, 18.0, 1.0]]
+green = [[548.0, 14.0, 1.0]]
+red   = [[665.0, 15.0, 1.0], [635.0, 12.0, 0.22]]
+
+# Steep high-contrast curves and tighter highlight shoulder (~7-8 stop latitude).
+[curves]
+red   = { gamma = 0.88, d_mid = 1.02, d_min = 0.12, d_max = 2.18, toe = 0.14, shoulder = 0.18 }
+green = { gamma = 0.88, d_mid = 1.05, d_min = 0.12, d_max = 2.22, toe = 0.14, shoulder = 0.18 }
+blue  = { gamma = 0.84, d_mid = 1.08, d_min = 0.14, d_max = 2.26, toe = 0.16, shoulder = 0.18 }
+
+[interimage]
+matrix = [[0.0, 0.16, 0.06], [0.14, 0.0, 0.08], [0.04, 0.12, 0.0]]
+
+# Unmasked clear-base C-41: unwanted side absorptions are not cancelled by an orange coupler mask.
+[dyes]
+mask = 0.0
+cyan    = { main = [[682.0, 48.0, 1.0]], unwanted = [[548.0, 42.0, 0.14], [440.0, 35.0, 0.08]] }
+magenta = { main = [[548.0, 32.0, 1.0]], unwanted = [[440.0, 30.0, 0.34], [648.0, 35.0, 0.05]] }
+yellow  = { main = [[446.0, 29.0, 1.0]], unwanted = [[538.0, 30.0, 0.06]] }
+
+[grain]
+amount = 0.34
+size = 1.15
+layer_size = [1.0, 0.92, 1.28]
+shared = 0.42
+
+# Strong red-orange halation on clear base.
+[halation]
+amount = 0.65
+radius = 0.010
+threshold_ev = 2.1
+tint = [1.0, 0.20, 0.03]
+
+[vignette]
+amount = 0.16
+
+[trim]
+exposure = 0.0
+balance = [0.02, 0.01, -0.04]
+saturation = 1.05
+contrast = 1.18

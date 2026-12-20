@@ -1,0 +1,54 @@
+id = "cinema250d"
+name = "Cinema 250D"
+iso = 250
+kind = "cine"
+reference = "Kodak Vision3 250D (5207) printed onto Kodak 2383"
+accent_hex = "#D99B3C"
+description = "Theatrical 2383 cinema print look: warm highlights, teal shadows and rich D-max"
+finish = "print_2383"
+
+[light]
+scene_cct = 5500.0
+balance_cct = 5500.0
+
+# Kodak Vision3 5207 daylight-balanced T-grain spectral sensitivities (H-1-5207).
+[sensitivity]
+blue  = [[448.0, 22.0, 1.0], [476.0, 15.0, 0.35]]
+green = [[548.0, 21.0, 1.0], [520.0, 14.0, 0.28], [578.0, 12.0, 0.16]]
+red   = [[648.0, 18.0, 1.0], [618.0, 19.0, 0.45]]
+
+# ECN-2 curves with subtle red > blue gamma divergence -> warm golden highlights & cool teal shadows on 2383 print.
+[curves]
+red   = { gamma = 0.61, d_mid = 0.96, d_min = 0.18, d_max = 2.85, toe = 0.26, shoulder = 0.38 }
+green = { gamma = 0.59, d_mid = 1.00, d_min = 0.18, d_max = 2.95, toe = 0.26, shoulder = 0.38 }
+blue  = { gamma = 0.565, d_mid = 1.05, d_min = 0.20, d_max = 3.05, toe = 0.28, shoulder = 0.40 }
+
+[interimage]
+matrix = [[0.0, 0.11, 0.04], [0.09, 0.0, 0.06], [0.04, 0.09, 0.0]]
+
+[dyes]
+mask = 0.95
+cyan    = { main = [[685.0, 50.0, 1.0]], unwanted = [[550.0, 45.0, 0.10], [440.0, 35.0, 0.06]] }
+magenta = { main = [[550.0, 33.0, 1.0]], unwanted = [[440.0, 30.0, 0.31], [650.0, 35.0, 0.04]] }
+yellow  = { main = [[448.0, 30.0, 1.0]], unwanted = [[540.0, 30.0, 0.05]] }
+
+[grain]
+amount = 0.18
+size = 0.92
+layer_size = [1.0, 0.85, 1.2]
+shared = 0.5
+
+# Rem-jet anti-halation backing intact -> minimal halation.
+[halation]
+amount = 0.025
+radius = 0.007
+threshold_ev = 2.6
+
+[vignette]
+amount = 0.15
+
+[trim]
+exposure = 0.0
+balance = [0.0, 0.0, 0.0]
+saturation = 0.98
+contrast = 1.0

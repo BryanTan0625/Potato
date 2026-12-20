@@ -1,0 +1,36 @@
+id = "monocine250"
+name = "Mono Cine 250"
+iso = 250
+kind = "bw"
+reference = "Kodak Eastman Double-X 5222 (H-1-5222), D-96"
+accent_hex = "#A6A8AB"
+description = "Classic silver-screen monochrome with dramatic contrast and fine cinema grain"
+finish = "bw_print"
+
+panchromatic = [[430.0, 40.0, 0.85], [545.0, 44.0, 0.92], [630.0, 26.0, 0.82]]
+
+# D-96 control gamma ~0.68 with firm toe and deep cinema shadow separation.
+neutral_curve = { gamma = 0.68, d_mid = 0.86, d_min = 0.24, d_max = 2.65, toe = 0.17, shoulder = 0.42 }
+
+[light]
+scene_cct = 5500.0
+balance_cct = 5500.0
+
+[grain]
+amount = 0.30
+size = 1.02
+layer_size = [1.0, 1.0, 1.0]
+shared = 1.0
+
+[halation]
+amount = 0.03
+radius = 0.007
+threshold_ev = 2.4
+tint = [1.0, 1.0, 1.0]
+
+[vignette]
+amount = 0.15
+
+[trim]
+exposure = 0.0
+contrast = 1.18
