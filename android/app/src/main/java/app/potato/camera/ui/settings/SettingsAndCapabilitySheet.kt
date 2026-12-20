@@ -2,11 +2,11 @@ package app.potato.camera.ui.settings
 
 import android.view.HapticFeedbackConstants
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -14,13 +14,18 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
@@ -29,6 +34,7 @@ import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -37,6 +43,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.semantics.Role
@@ -54,6 +61,12 @@ import app.potato.camera.ui.theme.PotatoTheme
 import app.potato.camera.ui.theme.ThemeMode
 import app.potato.camera.util.ShutterSoundPreset
 import kotlin.math.roundToInt
+
+private enum class ExpandableSetting {
+    THEME,
+    QUALITY,
+    SHUTTER_SOUND,
+}
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -74,7 +87,14 @@ fun SettingsAndCapabilitySheet(
 ) {
     val colors = PotatoTheme.colors
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    var expandedSetting by remember { mutableStateOf<ExpandableSetting?>(null) }
     var showHardwareSpecs by remember { mutableStateOf(false) }
+
+    LaunchedEffect(settings.shutterSound) {
+        if (!settings.shutterSound && expandedSetting == ExpandableSetting.SHUTTER_SOUND) {
+            expandedSetting = null
+        }
+    }
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -95,57 +115,58 @@ fun SettingsAndCapabilitySheet(
                 fontWeight = FontWeight.Bold,
                 letterSpacing = 1.5.sp,
             )
-            Spacer(Modifier.height(14.dp))
+            Spacer(Modifier.height(6.dp))
 
-            // 1. Theme (Dark / Light / System)
-            Text(
-                text = "Theme",
-                color = colors.onBackground,
-                fontSize = 15.sp,
-                fontWeight = FontWeight.Medium,
-            )
-            Spacer(Modifier.height(3.dp))
-            Text(
-                text = "Switch between darkroom, clean daylight, or system appearance",
-                color = colors.muted,
-                fontSize = 12.sp,
-            )
-            Spacer(Modifier.height(10.dp))
-
-            SegmentedOptionRow(
+            // 1. Theme (Dark / Light / System) — collapsible dropdown list
+            SettingDropdownRow(
+                title = "Theme",
+                subtitle = "Darkroom, daylight, or system appearance",
+                selectedValueLabel = settings.themeMode.label,
                 options = ThemeMode.entries,
                 selectedOption = settings.themeMode,
-                label = { it.label },
-                onSelect = onThemeModeChange,
+                optionLabel = { it.label },
+                optionSubtitle = { mode ->
+                    when (mode) {
+                        ThemeMode.DARK -> "Low-glare darkroom palette"
+                        ThemeMode.LIGHT -> "Clean daylight palette"
+                        ThemeMode.SYSTEM -> "Follow system dark mode"
+                    }
+                },
+                expanded = expandedSetting == ExpandableSetting.THEME,
+                onToggleExpanded = {
+                    expandedSetting = if (expandedSetting == ExpandableSetting.THEME) null else ExpandableSetting.THEME
+                },
+                onSelect = { mode ->
+                    onThemeModeChange(mode)
+                    expandedSetting = null
+                },
             )
-
-            Spacer(Modifier.height(18.dp))
             HorizontalDivider(color = colors.muted.copy(alpha = 0.16f))
-            Spacer(Modifier.height(14.dp))
 
-            // 2. Quality (Max / High / Standard)
-            Text(
-                text = "Image Quality",
-                color = colors.onBackground,
-                fontSize = 15.sp,
-                fontWeight = FontWeight.Medium,
-            )
-            Spacer(Modifier.height(3.dp))
-            Text(
-                text = "Relative to the active physical lens (Max shoots full sensor MP)",
-                color = colors.muted,
-                fontSize = 12.sp,
-            )
-            Spacer(Modifier.height(10.dp))
-
-            SegmentedOptionRow(
+            // 2. Image Quality (Max / High / Standard) — collapsible dropdown list
+            SettingDropdownRow(
+                title = "Image Quality",
+                subtitle = "Relative to the active physical lens",
+                selectedValueLabel = settings.quality.label,
                 options = Quality.entries,
                 selectedOption = settings.quality,
-                label = { it.label },
-                onSelect = onQualityChange,
+                optionLabel = { it.label },
+                optionSubtitle = { quality ->
+                    when (quality) {
+                        Quality.MAX -> "Full sensor MP when available"
+                        Quality.HIGH -> "Balanced ~12 MP capture"
+                        Quality.STANDARD -> "Fast compact ~5 MP capture"
+                    }
+                },
+                expanded = expandedSetting == ExpandableSetting.QUALITY,
+                onToggleExpanded = {
+                    expandedSetting = if (expandedSetting == ExpandableSetting.QUALITY) null else ExpandableSetting.QUALITY
+                },
+                onSelect = { quality ->
+                    onQualityChange(quality)
+                    expandedSetting = null
+                },
             )
-
-            Spacer(Modifier.height(18.dp))
             HorizontalDivider(color = colors.muted.copy(alpha = 0.16f))
 
             // 3. 3D Xenon Film Flash Effect on/off + pre-shot strength slider (10%–100%, 5% steps)
@@ -207,11 +228,11 @@ fun SettingsAndCapabilitySheet(
             }
             HorizontalDivider(color = colors.muted.copy(alpha = 0.16f))
 
-            // 4. Shutter sound on/off + inline camera shutter picker & live audition
+            // 4. Shutter sound on/off + collapsible camera shutter dropdown list
             SettingToggleRow(
                 title = "Shutter Sound",
                 subtitle = if (settings.shutterSound) {
-                    "${settings.shutterSoundPreset.displayName} · ${settings.shutterSoundPreset.subtitle}"
+                    "Mechanical shutter audio & matched haptics"
                 } else {
                     "Mechanical shutter audio off"
                 },
@@ -219,9 +240,25 @@ fun SettingsAndCapabilitySheet(
                 onCheckedChange = onShutterSoundChange,
             )
             AnimatedVisibility(visible = settings.shutterSound) {
-                ShutterPresetPicker(
-                    selectedPreset = settings.shutterSoundPreset,
-                    onSelect = onShutterSoundPresetSelect,
+                SettingDropdownRow(
+                    title = "Camera Shutter",
+                    subtitle = settings.shutterSoundPreset.subtitle,
+                    selectedValueLabel = settings.shutterSoundPreset.displayName,
+                    options = ShutterSoundPreset.entries,
+                    selectedOption = settings.shutterSoundPreset,
+                    optionLabel = { it.displayName },
+                    optionTag = { it.formatTag },
+                    optionSubtitle = { it.subtitle },
+                    expanded = expandedSetting == ExpandableSetting.SHUTTER_SOUND,
+                    onToggleExpanded = {
+                        expandedSetting =
+                            if (expandedSetting == ExpandableSetting.SHUTTER_SOUND) null else ExpandableSetting.SHUTTER_SOUND
+                    },
+                    onSelect = { preset ->
+                        onShutterSoundPresetSelect(preset)
+                        expandedSetting = null
+                    },
+                    compactTop = true,
                 )
             }
             HorizontalDivider(color = colors.muted.copy(alpha = 0.16f))
@@ -320,211 +357,183 @@ fun SettingsAndCapabilitySheet(
 }
 
 @Composable
-private fun ShutterPresetPicker(
-    selectedPreset: ShutterSoundPreset,
-    onSelect: (ShutterSoundPreset) -> Unit,
+private fun <T> SettingDropdownRow(
+    title: String,
+    subtitle: String,
+    selectedValueLabel: String,
+    options: List<T>,
+    selectedOption: T,
+    optionLabel: (T) -> String,
+    optionTag: ((T) -> String)? = null,
+    optionSubtitle: ((T) -> String)? = null,
+    expanded: Boolean,
+    onToggleExpanded: () -> Unit,
+    onSelect: (T) -> Unit,
+    compactTop: Boolean = false,
 ) {
     val colors = PotatoTheme.colors
-    Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(bottom = 14.dp),
-        verticalArrangement = Arrangement.spacedBy(8.dp),
-    ) {
+    val chevronRotation by animateFloatAsState(
+        targetValue = if (expanded) 180f else 0f,
+        label = "dropdownChevron",
+    )
+    val pillShape = RoundedCornerShape(8.dp)
+    val listShape = RoundedCornerShape(10.dp)
+
+    Column(modifier = Modifier.fillMaxWidth()) {
         Row(
-            modifier = Modifier.fillMaxWidth(),
+            modifier = Modifier
+                .fillMaxWidth()
+                .clickable(onClick = onToggleExpanded)
+                .padding(
+                    top = if (compactTop) 2.dp else 12.dp,
+                    bottom = 12.dp,
+                ),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Text(
-                text = "Camera Shutter",
-                color = colors.muted,
-                fontSize = 12.sp,
-                fontWeight = FontWeight.Medium,
-            )
-            Text(
-                text = "TAP TO PREVIEW",
-                color = colors.accent,
-                fontSize = 10.sp,
-                fontWeight = FontWeight.SemiBold,
-                fontFamily = FontFamily.Monospace,
-                letterSpacing = 0.8.sp,
-            )
-        }
-
-        // Full-width card for Potato's original default sound
-        ShutterPresetCard(
-            preset = ShutterSoundPreset.DEFAULT,
-            selected = selectedPreset == ShutterSoundPreset.DEFAULT,
-            compact = false,
-            onClick = { onSelect(ShutterSoundPreset.DEFAULT) },
-            modifier = Modifier.fillMaxWidth(),
-        )
-
-        // Symmetrical 2×3 grid for the 6 iconic film camera brands
-        ShutterSoundPreset.CAMERA_BRANDS.chunked(2).forEach { pair ->
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                pair.forEach { preset ->
-                    ShutterPresetCard(
-                        preset = preset,
-                        selected = selectedPreset == preset,
-                        compact = true,
-                        onClick = { onSelect(preset) },
-                        modifier = Modifier.weight(1f),
-                    )
-                }
-                if (pair.size == 1) {
-                    Spacer(Modifier.weight(1f))
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun ShutterPresetCard(
-    preset: ShutterSoundPreset,
-    selected: Boolean,
-    compact: Boolean,
-    onClick: () -> Unit,
-    modifier: Modifier = Modifier,
-) {
-    val colors = PotatoTheme.colors
-    val shape = RoundedCornerShape(10.dp)
-    val backgroundColor = if (selected) {
-        colors.accentFill.copy(alpha = if (colors.isDark) 0.16f else 0.14f)
-    } else {
-        colors.sheetControlSurface
-    }
-    val borderColor = if (selected) {
-        colors.accent
-    } else {
-        colors.muted.copy(alpha = 0.28f)
-    }
-
-    Column(
-        modifier = modifier
-            .clip(shape)
-            .background(backgroundColor)
-            .border(
-                width = if (selected) 1.5.dp else 1.dp,
-                color = borderColor,
-                shape = shape,
-            )
-            .selectable(
-                selected = selected,
-                role = Role.RadioButton,
-                onClick = onClick,
-            )
-            .padding(horizontal = 11.dp, vertical = 9.dp),
-    ) {
-        if (compact) {
-            // Stack format tag above camera name so longer names ("Hasselblad 500C/M") never clip on 360dp screens
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text(
-                    text = preset.formatTag,
-                    color = if (selected) colors.accent else colors.muted,
-                    fontSize = 10.sp,
-                    fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
-                    fontFamily = FontFamily.Monospace,
-                    maxLines = 1,
-                )
-                if (selected) {
-                    Box(
-                        modifier = Modifier
-                            .size(6.dp)
-                            .clip(CircleShape)
-                            .background(colors.accent),
-                    )
-                }
-            }
-            Spacer(Modifier.height(3.dp))
-            Text(
-                text = preset.displayName,
-                color = colors.onBackground,
-                fontSize = 13.sp,
-                fontWeight = FontWeight.SemiBold,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-        } else {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text(
-                    text = preset.displayName,
-                    color = colors.onBackground,
-                    fontSize = 13.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f).padding(end = 6.dp),
-                )
-                Text(
-                    text = preset.formatTag,
-                    color = if (selected) colors.accent else colors.muted,
-                    fontSize = 10.sp,
-                    fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
-                    fontFamily = FontFamily.Monospace,
-                    maxLines = 1,
-                )
-            }
-        }
-        Spacer(Modifier.height(2.dp))
-        Text(
-            text = preset.subtitle,
-            color = colors.muted,
-            fontSize = 11.sp,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-        )
-    }
-}
-
-@Composable
-private fun <T> SegmentedOptionRow(
-    options: List<T>,
-    selectedOption: T,
-    label: (T) -> String,
-    onSelect: (T) -> Unit,
-) {
-    val colors = PotatoTheme.colors
-    Row(
-        modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
-    ) {
-        options.forEach { option ->
-            val selected = option == selectedOption
-            val shape = RoundedCornerShape(8.dp)
             Column(
                 modifier = Modifier
                     .weight(1f)
-                    .clip(shape)
-                    .background(if (selected) colors.accentFill else colors.sheetControlSurface)
-                    .border(
-                        width = 1.dp,
-                        color = if (selected) colors.accentFill else colors.muted.copy(alpha = 0.35f),
-                        shape = shape,
-                    )
-                    .clickable { onSelect(option) }
-                    .padding(vertical = 10.dp),
-                horizontalAlignment = Alignment.CenterHorizontally,
+                    .padding(end = 12.dp),
             ) {
                 Text(
-                    text = label(option),
-                    color = if (selected) colors.onAccentFill else colors.onBackground,
-                    fontSize = 14.sp,
-                    fontWeight = FontWeight.SemiBold,
+                    text = title,
+                    color = colors.onBackground,
+                    fontSize = if (compactTop) 13.sp else 15.sp,
+                    fontWeight = FontWeight.Medium,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                 )
+                Spacer(Modifier.height(2.dp))
+                Text(
+                    text = subtitle,
+                    color = colors.muted,
+                    fontSize = 12.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+
+            Row(
+                modifier = Modifier
+                    .widthIn(max = 180.dp)
+                    .clip(pillShape)
+                    .background(colors.sheetControlSurface)
+                    .border(
+                        width = 1.dp,
+                        color = if (expanded) colors.accent else colors.muted.copy(alpha = 0.30f),
+                        shape = pillShape,
+                    )
+                    .padding(start = 10.dp, end = 6.dp, top = 6.dp, bottom = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = selectedValueLabel,
+                    color = if (expanded) colors.accent else colors.onBackground,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false),
+                )
+                Spacer(Modifier.width(4.dp))
+                Icon(
+                    imageVector = Icons.Rounded.KeyboardArrowDown,
+                    contentDescription = if (expanded) "Collapse $title options" else "Expand $title options",
+                    tint = if (expanded) colors.accent else colors.muted,
+                    modifier = Modifier
+                        .size(16.dp)
+                        .rotate(chevronRotation),
+                )
+            }
+        }
+
+        AnimatedVisibility(visible = expanded) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(bottom = 12.dp)
+                    .clip(listShape)
+                    .background(colors.sheetControlSurface)
+                    .border(
+                        width = 1.dp,
+                        color = colors.muted.copy(alpha = 0.24f),
+                        shape = listShape,
+                    ),
+            ) {
+                options.forEachIndexed { index, option ->
+                    val selected = option == selectedOption
+                    val rowBg = if (selected) {
+                        colors.accentFill.copy(alpha = if (colors.isDark) 0.16f else 0.13f)
+                    } else {
+                        Color.Transparent
+                    }
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(rowBg)
+                            .selectable(
+                                selected = selected,
+                                role = Role.RadioButton,
+                                onClick = { onSelect(option) },
+                            )
+                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .weight(1f)
+                                .padding(end = 10.dp),
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Text(
+                                    text = optionLabel(option),
+                                    color = if (selected) colors.accent else colors.onBackground,
+                                    fontSize = 14.sp,
+                                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                optionTag?.invoke(option)?.let { tag ->
+                                    Text(
+                                        text = tag,
+                                        color = if (selected) colors.accent else colors.muted,
+                                        fontSize = 10.sp,
+                                        fontWeight = FontWeight.Medium,
+                                        fontFamily = FontFamily.Monospace,
+                                        maxLines = 1,
+                                    )
+                                }
+                            }
+                            optionSubtitle?.invoke(option)?.let { desc ->
+                                Spacer(Modifier.height(2.dp))
+                                Text(
+                                    text = desc,
+                                    color = colors.muted,
+                                    fontSize = 11.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        }
+
+                        if (selected) {
+                            Icon(
+                                imageVector = Icons.Rounded.Check,
+                                contentDescription = "Selected",
+                                tint = colors.accent,
+                                modifier = Modifier.size(16.dp),
+                            )
+                        }
+                    }
+                    if (index < options.lastIndex) {
+                        HorizontalDivider(color = colors.muted.copy(alpha = 0.14f))
+                    }
+                }
             }
         }
     }

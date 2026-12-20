@@ -3,6 +3,7 @@ package app.potato.camera.util
 import android.media.AudioAttributes
 import android.media.AudioFormat
 import android.media.AudioTrack
+import android.util.Log
 import java.util.concurrent.ConcurrentHashMap
 
 /**
@@ -52,8 +53,13 @@ class AnalogShutterAudio(
                 if (t.playState != AudioTrack.PLAYSTATE_STOPPED) {
                     t.stop()
                 }
-                t.reloadStaticData()
+                val reloadStatus = t.reloadStaticData()
+                if (reloadStatus != AudioTrack.SUCCESS) {
+                    Log.w(TAG, "reloadStaticData($preset) returned $reloadStatus")
+                }
                 t.play()
+            }.onFailure { err ->
+                Log.w(TAG, "AudioTrack.play($preset) failed", err)
             }
         }
     }
@@ -87,7 +93,9 @@ class AnalogShutterAudio(
 
     private fun swapTrackLocked(preset: ShutterSoundPreset, samples: ShortArray) {
         releaseTrackLocked()
-        track = runCatching { createStaticTrack(samples) }.getOrNull()
+        track = runCatching { createStaticTrack(samples) }
+            .onFailure { err -> Log.w(TAG, "createStaticTrack($preset) failed", err) }
+            .getOrNull()
         activePreset = if (track != null) preset else null
     }
 
@@ -122,16 +130,24 @@ class AnalogShutterAudio(
             .setBufferSizeInBytes(samples.size * 2)
             .build()
 
-        if (built.state != AudioTrack.STATE_INITIALIZED) {
+        // In MODE_STATIC, a freshly built track starts in STATE_NO_STATIC_DATA and only
+        // transitions to STATE_INITIALIZED after write() loads the PCM buffer.
+        if (built.state == AudioTrack.STATE_UNINITIALIZED) {
+            Log.w(TAG, "AudioTrack failed to initialize (STATE_UNINITIALIZED)")
             runCatching { built.release() }
             return null
         }
 
         val written = built.write(samples, 0, samples.size)
-        if (written <= 0) {
+        if (written <= 0 || built.state != AudioTrack.STATE_INITIALIZED) {
+            Log.w(TAG, "AudioTrack static write failed (written=$written, state=${built.state})")
             runCatching { built.release() }
             return null
         }
         return built
+    }
+
+    companion object {
+        private const val TAG = "AnalogShutterAudio"
     }
 }

@@ -5,12 +5,8 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
-import kotlin.math.PI
 import kotlin.math.abs
-import kotlin.math.exp
-import kotlin.math.sin
 import kotlin.math.sqrt
-import kotlin.random.Random
 
 class ShutterSoundTest {
 
@@ -18,7 +14,7 @@ class ShutterSoundTest {
     private val sampleRate = ShutterSoundSource.DEFAULT_SAMPLE_RATE
 
     @Test
-    fun `preset catalog exposes default classic plus six iconic camera brands`() {
+    fun `preset catalog exposes default classic plus six iconic camera brands without film-loading tails`() {
         assertEquals(7, ShutterSoundPreset.entries.size)
         assertEquals(ShutterSoundPreset.POTATO_CLASSIC, ShutterSoundPreset.DEFAULT)
         assertTrue(ShutterSoundPreset.POTATO_CLASSIC.isDefault)
@@ -44,20 +40,13 @@ class ShutterSoundTest {
             assertTrue(preset.displayName.isNotBlank())
             assertTrue(preset.formatTag.isNotBlank())
             assertTrue(preset.subtitle.isNotBlank())
-            assertTrue("Preset ${preset.name} must fit within 1500 ms shot cadence", preset.durationMs < 1500)
+            // Pure shutter sounds only (no long film-winding / motor-loading / eject tails)
+            assertTrue("Preset ${preset.name} should be a crisp pure shutter (<= 220 ms)", preset.durationMs <= 220)
         }
     }
 
     @Test
-    fun `potato classic preserves original leaf shutter and ratchet waveform bit for bit`() {
-        val actual = synthesizer.loadPcm16(ShutterSoundPreset.POTATO_CLASSIC, sampleRate)
-        val expected = originalPotatoShutterPcm(sampleRate)
-        assertEquals(expected.size, actual.size)
-        assertArrayEquals(expected, actual)
-    }
-
-    @Test
-    fun `all presets synthesize deterministic non-clipping pcm within expected duration`() {
+    fun `all presets synthesize deterministic, dc-balanced, non-clipping pcm within expected duration`() {
         ShutterSoundPreset.entries.forEach { preset ->
             val first = synthesizer.loadPcm16(preset, sampleRate)
             val second = synthesizer.loadPcm16(preset, sampleRate)
@@ -79,14 +68,11 @@ class ShutterSoundTest {
                 abs(first.last().toInt()) < 400,
             )
 
-            // Newly synthesized presets should be DC-balanced (mean near zero)
-            if (preset != ShutterSoundPreset.POTATO_CLASSIC) {
-                val dcOffset = first.sumOf { it.toLong() }.toDouble() / (first.size * Short.MAX_VALUE)
-                assertTrue(
-                    "${preset.name} DC offset should be negligible (dc=$dcOffset)",
-                    abs(dcOffset) < 0.01,
-                )
-            }
+            val dcOffset = first.sumOf { it.toLong() }.toDouble() / (first.size * Short.MAX_VALUE)
+            assertTrue(
+                "${preset.name} DC offset should be negligible (dc=$dcOffset)",
+                abs(dcOffset) < 0.01,
+            )
         }
     }
 
@@ -96,7 +82,7 @@ class ShutterSoundTest {
     }
 
     @Test
-    fun `camera presets produce acoustically distinct loudness, brightness, and motor tails`() {
+    fun `camera presets produce acoustically distinct loudness, brightness, and mechanical cadence`() {
         val leica = synthesizer.loadPcm16(ShutterSoundPreset.LEICA_M6, sampleRate)
         val nikon = synthesizer.loadPcm16(ShutterSoundPreset.NIKON_FM2, sampleRate)
         val contax = synthesizer.loadPcm16(ShutterSoundPreset.CONTAX_T2, sampleRate)
@@ -107,37 +93,25 @@ class ShutterSoundTest {
         // Leica M6 is whisper-quiet compared to the thunderous Pentax 67
         assertTrue(
             "Leica M6 peak (${peakNorm(leica)}) should be quieter than Pentax 67 (${peakNorm(pentax)})",
-            peakNorm(leica) < peakNorm(pentax) * 0.75,
+            peakNorm(leica) < peakNorm(pentax) * 0.72,
         )
         assertTrue(
             "Leica M6 RMS (${rmsNorm(leica)}) should be lower than Pentax 67 (${rmsNorm(pentax)})",
-            rmsNorm(leica) < rmsNorm(pentax) * 0.60,
+            rmsNorm(leica) < rmsNorm(pentax) * 0.70,
         )
 
-        // Nikon FM2 vertical titanium shutter has brighter high-frequency content than Pentax 67's deep boom
+        // Nikon FM2 vertical titanium shutter has brighter high-frequency content than Pentax 67's deep slap
         assertTrue(
             "Nikon FM2 ZCR (${zeroCrossingRate(nikon)}) should exceed Pentax 67 (${zeroCrossingRate(pentax)})",
-            zeroCrossingRate(nikon) > zeroCrossingRate(pentax) * 1.4,
+            zeroCrossingRate(nikon) > zeroCrossingRate(pentax) * 1.25,
         )
 
-        // Manual medium-format bodies have longer mechanical sequences than 35mm rangefinder Leica M6
-        assertTrue(hasselblad.size > leica.size * 2)
-        assertTrue(pentax.size > leica.size * 2)
-
-        // Motorized cameras carry active energy during their motor/eject window
-        val contaxMotorRms = rmsSlice(contax, startMs = 150, endMs = 400)
-        assertTrue("Contax T2 motor advance should be audible (rms=$contaxMotorRms)", contaxMotorRms > 0.04)
-
-        val polaroidEjectRms = rmsSlice(polaroid, startMs = 200, endMs = 850)
-        assertTrue("Polaroid SX-70 roller eject should be audible (rms=$polaroidEjectRms)", polaroidEjectRms > 0.05)
-
-        // Manual cameras do not play artificial post-shot motor tails
-        assertFalse(ShutterSoundPreset.LEICA_M6.hasMotorTail)
-        assertFalse(ShutterSoundPreset.NIKON_FM2.hasMotorTail)
-        assertFalse(ShutterSoundPreset.HASSELBLAD_500CM.hasMotorTail)
-        assertFalse(ShutterSoundPreset.PENTAX_67.hasMotorTail)
-        assertTrue(ShutterSoundPreset.CONTAX_T2.hasMotorTail)
-        assertTrue(ShutterSoundPreset.POLAROID_SX70.hasMotorTail)
+        // Contax T2 is the briefest compact leaf click; medium-format SLRs have longer mechanical cascades
+        assertTrue(contax.size < leica.size)
+        assertTrue(leica.size < nikon.size)
+        assertTrue(hasselblad.size > nikon.size)
+        assertTrue(pentax.size > nikon.size)
+        assertTrue(polaroid.size < hasselblad.size)
     }
 
     @Test
@@ -182,17 +156,6 @@ class ShutterSoundTest {
         return sqrt(sumSq / samples.size)
     }
 
-    private fun rmsSlice(samples: ShortArray, startMs: Int, endMs: Int): Double {
-        val from = (sampleRate * (startMs / 1000.0)).toInt().coerceIn(0, samples.size)
-        val to = (sampleRate * (endMs / 1000.0)).toInt().coerceIn(from + 1, samples.size)
-        var sumSq = 0.0
-        for (i in from until to) {
-            val v = samples[i].toDouble() / Short.MAX_VALUE
-            sumSq += v * v
-        }
-        return sqrt(sumSq / (to - from))
-    }
-
     private fun zeroCrossingRate(samples: ShortArray): Double {
         var crossings = 0
         for (i in 1 until samples.size) {
@@ -201,47 +164,5 @@ class ShutterSoundTest {
             }
         }
         return crossings.toDouble() / samples.size
-    }
-
-    /** Reference copy of Potato's original AnalogShutterAudio PCM generator to guard against regressions. */
-    private fun originalPotatoShutterPcm(sr: Int): ShortArray {
-        val totalSamples = (sr * 0.52).toInt()
-        val out = ShortArray(totalSamples)
-        val rng = Random(1976)
-
-        for (i in 0 until totalSamples) {
-            val t = i.toDouble() / sr
-            var v = 0.0
-
-            if (t < 0.022) {
-                val env = exp(-t * 260.0)
-                val body = sin(2.0 * PI * 1450.0 * t) * 0.45 + sin(2.0 * PI * 620.0 * t) * 0.35
-                val transient = (rng.nextDouble() * 2.0 - 1.0) * 0.65
-                v += (body + transient) * env * 0.85
-            }
-
-            if (t >= 0.028 && t < 0.068) {
-                val dt = t - 0.028
-                val env = exp(-dt * 190.0)
-                val body = sin(2.0 * PI * 420.0 * dt) * 0.55 + sin(2.0 * PI * 980.0 * dt) * 0.25
-                val transient = (rng.nextDouble() * 2.0 - 1.0) * 0.45
-                v += (body + transient) * env * 0.72
-            }
-
-            if (t >= 0.14 && t < 0.49) {
-                val dt = t - 0.14
-                val toothPhase = (dt * 28.0) % 1.0
-                val toothTime = toothPhase / 28.0
-                if (toothTime < 0.008) {
-                    val env = exp(-toothTime * 520.0) * (1.0 - (dt / 0.36).coerceIn(0.0, 1.0) * 0.35)
-                    val tick = sin(2.0 * PI * 2100.0 * toothTime) * 0.4 + (rng.nextDouble() * 2.0 - 1.0) * 0.5
-                    v += tick * env * 0.16
-                }
-            }
-
-            val clamped = v.coerceIn(-0.98, 0.98)
-            out[i] = (clamped * Short.MAX_VALUE).toInt().toShort()
-        }
-        return out
     }
 }
