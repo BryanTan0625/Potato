@@ -698,6 +698,15 @@ fun CameraScreen(vm: CameraViewModel) {
                     vm.commitAspectRatio()
                     activeControl = null
                 },
+                onDoubleClick = {
+                    val changed = !vm.aspectRatio.isDefault
+                    view.performHapticFeedback(
+                        if (changed) HapticFeedbackConstants.LONG_PRESS
+                        else HapticFeedbackConstants.KEYBOARD_TAP
+                    )
+                    vm.selectAspectRatio(PhotoRatio.DEFAULT)
+                    activeControl = null
+                },
                 onClick = {
                     view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
                     activeControl = if (activeControl == ActiveControl.RATIO) null else ActiveControl.RATIO
