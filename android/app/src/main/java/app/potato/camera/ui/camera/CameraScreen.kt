@@ -42,6 +42,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.requiredSize
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
@@ -427,6 +428,27 @@ fun CameraScreen(vm: CameraViewModel) {
                         }
                     },
             ) {
+                // Translucent Exposure 1 ghost overlay for aligning Exposure 2 live in the viewfinder
+                val ghostBmp = vm.pendingGhostBitmap
+                if (vm.hasPendingFirstExposure && ghostBmp != null) {
+                    val ghostRot = vm.pendingGhostRotationDeg
+                    val swapped = abs(ghostRot) in 45f..135f
+                    val imgW = if (swapped) frameHeightDp else frameWidthDp
+                    val imgH = if (swapped) frameWidthDp else frameHeightDp
+                    Image(
+                        bitmap = ghostBmp.asImageBitmap(),
+                        contentDescription = "First exposure alignment ghost",
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier
+                            .align(Alignment.Center)
+                            .requiredSize(width = imgW, height = imgH)
+                            .graphicsLayer {
+                                rotationZ = ghostRot
+                                alpha = 0.42f
+                            },
+                    )
+                }
+
                 // Optional 3x3 Rule-of-Thirds composition grid (always translucent white/cream over live preview)
                 if (settings.showGrid) {
                     val gridColor = colors.viewfinderGrid
@@ -520,6 +542,49 @@ fun CameraScreen(vm: CameraViewModel) {
                             fontWeight = FontWeight.Bold,
                             fontFamily = FontFamily.Monospace,
                         )
+                    }
+                }
+
+                // Frosted 1/2 Double Exposure pill + quick discard/retake button at top of viewfinder
+                if (vm.hasPendingFirstExposure && activeControl != ActiveControl.FILTER_GRID) {
+                    val pillShape = RoundedCornerShape(16.dp)
+                    Row(
+                        modifier = Modifier
+                            .align(Alignment.TopCenter)
+                            .padding(top = 10.dp)
+                            .clip(pillShape)
+                            .background(Color.Black.copy(alpha = 0.62f))
+                            .border(1.dp, colors.accent.copy(alpha = 0.72f), pillShape)
+                            .padding(start = 11.dp, end = 6.dp, top = 5.dp, bottom = 5.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Text(
+                            text = "1 / 2 · DOUBLE EXP",
+                            color = colors.accent,
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            fontFamily = FontFamily.Monospace,
+                            letterSpacing = 0.6.sp,
+                        )
+                        Box(
+                            modifier = Modifier
+                                .size(20.dp)
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(Color.White.copy(alpha = 0.14f))
+                                .clickable {
+                                    view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                                    vm.discardPendingDoubleExposure()
+                                },
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Canvas(modifier = Modifier.size(8.dp)) {
+                                val stroke = 1.6.dp.toPx()
+                                val c = Color(0xFFF3EFE8)
+                                drawLine(c, Offset(0f, 0f), Offset(size.width, size.height), stroke, StrokeCap.Round)
+                                drawLine(c, Offset(size.width, 0f), Offset(0f, size.height), stroke, StrokeCap.Round)
+                            }
+                        }
                     }
                 }
 
@@ -648,7 +713,7 @@ fun CameraScreen(vm: CameraViewModel) {
             }
         }
 
-        // 4. Controls above shutter: Timer | EV | Zoom | Ratio (Filter moved to bottom-right for single-hand thumb reach)
+        // 4. Controls above shutter: Double Exp | Timer | EV | Zoom | Ratio (Filter at bottom-right)
         val activeFilm = vm.selectedFilm
         val timerScale = remember {
             RulerScale(
@@ -690,13 +755,34 @@ fun CameraScreen(vm: CameraViewModel) {
                 defaultValue = PhotoRatio.DEFAULT.ordinal.toFloat(),
             )
         }
+        val doubleExpValue = when {
+            vm.hasPendingFirstExposure -> "1/2"
+            vm.doubleExposureEnabled -> "ON"
+            else -> "OFF"
+        }
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 16.dp, vertical = 6.dp),
-            horizontalArrangement = Arrangement.spacedBy(18.dp, Alignment.CenterHorizontally),
+                .padding(horizontal = 12.dp, vertical = 6.dp),
+            horizontalArrangement = Arrangement.spacedBy(10.dp, Alignment.CenterHorizontally),
             verticalAlignment = Alignment.CenterVertically,
         ) {
+            ControlPill(
+                contentDescription = "Double exposure $doubleExpValue",
+                icon = { tint -> DoubleExposureIcon(tint = tint, active = vm.doubleExposureEnabled) },
+                value = doubleExpValue,
+                selected = false,
+                highlighted = vm.doubleExposureEnabled,
+                uiRotationDegrees = uiRotation,
+                onClick = {
+                    val hadPending = vm.hasPendingFirstExposure
+                    view.performHapticFeedback(
+                        if (hadPending) HapticFeedbackConstants.LONG_PRESS
+                        else HapticFeedbackConstants.KEYBOARD_TAP
+                    )
+                    vm.toggleDoubleExposure()
+                },
+            )
             ControlPill(
                 contentDescription = "Self-timer ${formatTimer(vm.timerSeconds)}",
                 icon = { tint -> TimerIcon(tint = tint) },
@@ -854,6 +940,7 @@ fun CameraScreen(vm: CameraViewModel) {
             ShutterButton(
                 busy = vm.shutterBusy,
                 countingDown = vm.isCountingDown,
+                doubleExpHalf = vm.hasPendingFirstExposure,
                 enabled = camState is CameraController.State.Ready && (!vm.shutterBusy || vm.isCountingDown),
                 modifier = Modifier.align(Alignment.Center),
                 onClick = {
@@ -1120,7 +1207,7 @@ private fun ControlPill(
     ) {
         Column(
             modifier = Modifier
-                .widthIn(min = 52.dp)
+                .widthIn(min = 48.dp)
                 .clip(shape)
                 .background(if (selected) colors.surface else Color.Transparent)
                 .then(
@@ -1131,7 +1218,7 @@ private fun ControlPill(
                     }
                 )
                 .indication(interactionSource, LocalIndication.current)
-                .padding(horizontal = 10.dp, vertical = 6.dp),
+                .padding(horizontal = 8.dp, vertical = 6.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {
             icon(iconTint)
@@ -1152,6 +1239,7 @@ private fun ControlPill(
 private fun ShutterButton(
     busy: Boolean,
     countingDown: Boolean,
+    doubleExpHalf: Boolean = false,
     enabled: Boolean,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
@@ -1217,10 +1305,24 @@ private fun ShutterButton(
                     }
                 }
                 else -> {
-                    drawCircle(
-                        color = colors.onBackground,
-                        style = Stroke(width = ringStroke),
-                    )
+                    if (doubleExpHalf) {
+                        drawCircle(
+                            color = colors.muted.copy(alpha = 0.35f),
+                            style = Stroke(width = ringStroke),
+                        )
+                        drawArc(
+                            color = colors.accent,
+                            startAngle = -90f,
+                            sweepAngle = 180f,
+                            useCenter = false,
+                            style = Stroke(width = ringStroke, cap = StrokeCap.Round),
+                        )
+                    } else {
+                        drawCircle(
+                            color = colors.onBackground,
+                            style = Stroke(width = ringStroke),
+                        )
+                    }
                     val innerRadius = (size.minDimension / 2f) - 8.dp.toPx()
                     drawCircle(color = colors.shutterDisc, radius = innerRadius)
                     if (!colors.isDark) {
@@ -1448,6 +1550,57 @@ private fun FilterBoxButton(
                 modifier = Modifier.fillMaxSize(),
             )
         }
+    }
+}
+
+/**
+ * Classic overlapping twin-frame Double Exposure icon (20 dp).
+ */
+@Composable
+private fun DoubleExposureIcon(
+    tint: Color,
+    active: Boolean,
+    modifier: Modifier = Modifier,
+) {
+    Canvas(modifier = modifier.size(20.dp)) {
+        val frameSize = Size(11.dp.toPx(), 11.dp.toPx())
+        val corner = CornerRadius(2.4.dp.toPx())
+        val backTopLeft = Offset(2.0.dp.toPx(), 2.2.dp.toPx())
+        val frontTopLeft = Offset(7.0.dp.toPx(), 6.8.dp.toPx())
+
+        // Back exposure frame (upper-left)
+        drawRoundRect(
+            color = tint.copy(alpha = if (active) 0.92f else 0.72f),
+            topLeft = backTopLeft,
+            size = frameSize,
+            cornerRadius = corner,
+            style = Stroke(width = 1.5.dp.toPx()),
+        )
+
+        // Subtle overlap tint when Double Exposure is armed
+        if (active) {
+            val ovLeft = frontTopLeft.x
+            val ovTop = frontTopLeft.y
+            val ovRight = backTopLeft.x + frameSize.width
+            val ovBottom = backTopLeft.y + frameSize.height
+            if (ovRight > ovLeft && ovBottom > ovTop) {
+                drawRoundRect(
+                    color = tint.copy(alpha = 0.22f),
+                    topLeft = Offset(ovLeft, ovTop),
+                    size = Size(ovRight - ovLeft, ovBottom - ovTop),
+                    cornerRadius = CornerRadius(1.2.dp.toPx()),
+                )
+            }
+        }
+
+        // Front exposure frame (lower-right)
+        drawRoundRect(
+            color = tint,
+            topLeft = frontTopLeft,
+            size = frameSize,
+            cornerRadius = corner,
+            style = Stroke(width = 1.6.dp.toPx()),
+        )
     }
 }
 

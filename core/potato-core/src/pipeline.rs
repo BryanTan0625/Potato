@@ -20,7 +20,9 @@ use crate::emulsion::{LOG_MAX, LOG_MIN, MID_GREY};
 use crate::exposure::exposure_gain;
 use crate::film::{get_film, halation_threshold_linear, FilmLuts, FilmSpec};
 use crate::flash::{FlashGeometry, FlashUniforms, RawDepthMap};
-use crate::negative::{decode_negative_bytes_cropped, resize_linear, LinearImage, PixelBuffer};
+use crate::negative::{
+    combine_double_exposure, decode_negative_bytes_cropped, resize_linear, LinearImage, PixelBuffer,
+};
 use crate::PotatoError;
 
 const STRIP_ROWS: usize = 64;
@@ -28,6 +30,8 @@ const STRIP_ROWS: usize = 64;
 #[derive(Debug, Clone, uniffi::Record)]
 pub struct RenderRequest {
     pub negative_path: String,
+    /// Optional second exposure negative for physical additive double exposure (`files/negatives/{id}_2.jpg`).
+    pub second_negative_path: Option<String>,
     pub film_id: String,
     /// Post-shot exposure wheel offset in stops (`-2.0 ..= +2.0`).
     pub edit_ev: f32,
@@ -79,16 +83,20 @@ impl EditSession {
     #[uniffi::constructor]
     pub fn open(
         negative_path: String,
+        second_negative_path: Option<String>,
         film_id: String,
         max_preview_edge: u32,
         depth_map_path: Option<String>,
         aspect_ratio: Option<f32>,
     ) -> Result<std::sync::Arc<Self>, PotatoError> {
         let (film, luts) = get_film(&film_id).ok_or(PotatoError::InvalidFilm(film_id))?;
-        let bytes = std::fs::read(&negative_path)
-            .map_err(|e| PotatoError::Io(format!("Read {negative_path}: {e}")))?;
         let edge = max_preview_edge.clamp(320, 2560);
-        let proxy = decode_negative_bytes_cropped(&bytes, aspect_ratio, Some(edge))?;
+        let proxy = decode_and_maybe_combine(
+            &negative_path,
+            second_negative_path.as_deref(),
+            aspect_ratio,
+            Some(edge),
+        )?;
         let (pw, ph) = halation_proxy_dims(&proxy);
         let proxy_small = resize_linear(&proxy, pw, ph);
         let raw_depth = depth_map_path
@@ -186,16 +194,43 @@ impl EditSession {
     }
 }
 
+/// Decodes `primary_path` and, when `second_path` is provided, decodes the second exposure
+/// with matching crop/edge settings and sums both in physical linear scene light.
+fn decode_and_maybe_combine(
+    primary_path: &str,
+    second_path: Option<&str>,
+    aspect_ratio: Option<f32>,
+    max_long_edge: Option<u32>,
+) -> Result<LinearImage, PotatoError> {
+    let bytes1 = std::fs::read(primary_path)
+        .map_err(|e| PotatoError::Io(format!("Read {primary_path}: {e}")))?;
+    let first = decode_negative_bytes_cropped(&bytes1, aspect_ratio, max_long_edge)?;
+    drop(bytes1);
+
+    let Some(path2) = second_path.filter(|p| !p.is_empty()) else {
+        return Ok(first);
+    };
+
+    let bytes2 = std::fs::read(path2)
+        .map_err(|e| PotatoError::Io(format!("Read {path2}: {e}")))?;
+    let second = decode_negative_bytes_cropped(&bytes2, aspect_ratio, max_long_edge)?;
+    drop(bytes2);
+
+    Ok(combine_double_exposure(&first, &second))
+}
+
 /// Full pipeline entry point from file paths (used by Android via UniFFI and by `potato-cli`).
 pub fn render_file(req: &RenderRequest) -> Result<RenderOutput, PotatoError> {
     let started = std::time::Instant::now();
     let (film, luts) =
         get_film(&req.film_id).ok_or_else(|| PotatoError::InvalidFilm(req.film_id.clone()))?;
 
-    let bytes = std::fs::read(&req.negative_path)
-        .map_err(|e| PotatoError::Io(format!("Read {}: {e}", req.negative_path)))?;
-    let neg = decode_negative_bytes_cropped(&bytes, req.aspect_ratio, req.max_long_edge)?;
-    drop(bytes);
+    let neg = decode_and_maybe_combine(
+        &req.negative_path,
+        req.second_negative_path.as_deref(),
+        req.aspect_ratio,
+        req.max_long_edge,
+    )?;
 
     let (w, h) = (neg.width, neg.height);
     let is_hdr = neg.is_ultra_hdr;

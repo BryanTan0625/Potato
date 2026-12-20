@@ -43,6 +43,7 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import uniffi.potato_core.FilmInfo
 import uniffi.potato_core.PreviewLut
+import java.io.File
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
 
@@ -97,6 +98,20 @@ class CameraViewModel(app: Application) : AndroidViewModel(app) {
     var countdownRemaining by mutableIntStateOf(0)
         private set
     val isCountingDown: Boolean get() = countdownRemaining > 0
+    /** True when Double Exposure mode is armed (stays ON across pairs until manually turned OFF). */
+    var doubleExposureEnabled by mutableStateOf(false)
+        private set
+    /** Translucent film-graded preview of Exposure 1 while waiting for Exposure 2. */
+    var pendingGhostBitmap by mutableStateOf<Bitmap?>(null)
+        private set
+    /** Rotation in degrees to align [pendingGhostBitmap] with the portrait-locked live viewfinder. */
+    var pendingGhostRotationDeg by mutableFloatStateOf(0f)
+        private set
+    /** True when Exposure 1 of a double exposure has been captured and is waiting for Exposure 2. */
+    var hasPendingFirstExposure by mutableStateOf(false)
+        private set
+    private var pendingFirstNegFile: File? = null
+    private var pendingFirstFlashFired: Boolean = false
     /** Always starts at OFF on every fresh launch to prevent accidental flashes. */
     var flashMode by mutableStateOf(FlashMode.OFF)
         private set
@@ -247,6 +262,33 @@ class CameraViewModel(app: Application) : AndroidViewModel(app) {
 
     fun updateTimerSeconds(seconds: Int) {
         timerSeconds = seconds.coerceIn(0, MAX_TIMER_SECONDS)
+    }
+
+    /** Toggles Double Exposure mode ON/OFF; turning OFF also discards any staged Exposure 1. */
+    fun toggleDoubleExposure() {
+        cancelCountdown()
+        if (doubleExposureEnabled) {
+            discardPendingDoubleExposure()
+            doubleExposureEnabled = false
+        } else {
+            doubleExposureEnabled = true
+        }
+    }
+
+    /** Discards the staged Exposure 1 (temp file + ghost preview) so the user can retake Shot 1. */
+    fun discardPendingDoubleExposure() {
+        cancelCountdown()
+        val oldFile = pendingFirstNegFile
+        pendingFirstNegFile = null
+        pendingFirstFlashFired = false
+        hasPendingFirstExposure = false
+        pendingGhostBitmap = null
+        pendingGhostRotationDeg = 0f
+        if (oldFile != null) {
+            viewModelScope.launch(Dispatchers.IO) {
+                runCatching { oldFile.delete() }
+            }
+        }
     }
 
     fun cancelCountdown() {
@@ -422,9 +464,14 @@ class CameraViewModel(app: Application) : AndroidViewModel(app) {
         val shotFlashStrength = if (curSettings.flashEffectEnabled) curSettings.flashEffectStrength else 0f
         val shotEv = ev
         val shotLocation = if (curSettings.saveLocation) locationHelper.currentLocation() else null
+        val isDoubleMode = doubleExposureEnabled
+        val stagedFile = pendingFirstNegFile
+        val stagedFlashFired = pendingFirstFlashFired
+        val shotDeviceOrientation = snappedSensorOrientation
 
         viewModelScope.launch {
             val started = System.currentTimeMillis()
+            var isStagingFirst = false
             try {
                 val image = c.capture(
                     onShutterFiring = {
@@ -435,35 +482,86 @@ class CameraViewModel(app: Application) : AndroidViewModel(app) {
                         }
                     }
                 )
-                val entity = withContext(Dispatchers.Default) {
-                    repository.captureAndDevelop(
-                        negativeBytes = image.bytes,
-                        film = film,
-                        captureEv = shotEv,
-                        quality = shotQuality,
-                        aspectRatio = shotAspectRatio,
-                        flashFired = image.flashFired,
-                        flashEffectStrength = shotFlashStrength,
-                        location = shotLocation,
+
+                if (isDoubleMode && stagedFile == null) {
+                    // Exposure 1 of 2: stage raw negative on disk and render live viewfinder ghost
+                    isStagingFirst = true
+                    val tempFile = repository.createPendingDoubleExposureFile()
+                    val ghostBmp = withContext(Dispatchers.Default) {
+                        tempFile.writeBytes(image.bytes)
+                        repository.renderGhostBitmap(
+                            negativeFile = tempFile,
+                            filmId = film.id,
+                            aspectRatio = shotAspectRatio,
+                        )
+                    }
+                    pendingFirstNegFile = tempFile
+                    pendingFirstFlashFired = image.flashFired
+                    pendingGhostRotationDeg = ghostOverlayRotationDegrees(shotDeviceOrientation)
+                    pendingGhostBitmap = ghostBmp
+                    hasPendingFirstExposure = true
+                    Log.i(TAG, "Staged Double Exposure 1/2 (${image.bytes.size} bytes, rot=${pendingGhostRotationDeg}°)")
+                } else {
+                    // Normal single exposure OR Exposure 2 of 2 (physical linear-light double exposure)
+                    val firstBytes = if (isDoubleMode && stagedFile != null && stagedFile.exists()) {
+                        withContext(Dispatchers.IO) { stagedFile.readBytes() }
+                    } else {
+                        null
+                    }
+                    val entity = withContext(Dispatchers.Default) {
+                        if (firstBytes != null) {
+                            repository.captureAndDevelop(
+                                negativeBytes = firstBytes,
+                                secondNegativeBytes = image.bytes,
+                                film = film,
+                                captureEv = shotEv,
+                                quality = shotQuality,
+                                aspectRatio = shotAspectRatio,
+                                flashFired = stagedFlashFired || image.flashFired,
+                                flashEffectStrength = shotFlashStrength,
+                                location = shotLocation,
+                            )
+                        } else {
+                            repository.captureAndDevelop(
+                                negativeBytes = image.bytes,
+                                film = film,
+                                captureEv = shotEv,
+                                quality = shotQuality,
+                                aspectRatio = shotAspectRatio,
+                                flashFired = image.flashFired,
+                                flashEffectStrength = shotFlashStrength,
+                                location = shotLocation,
+                            )
+                        }
+                    }
+                    if (stagedFile != null) {
+                        pendingFirstNegFile = null
+                        pendingFirstFlashFired = false
+                        hasPendingFirstExposure = false
+                        pendingGhostBitmap = null
+                        pendingGhostRotationDeg = 0f
+                        withContext(Dispatchers.IO) { runCatching { stagedFile.delete() } }
+                    }
+                    repository.persistNewPhoto(entity)
+                    if (entity.latitude != null && entity.longitude != null) {
+                        ensurePhotoLocationResolved(entity)
+                    }
+                    developedCounter++
+                    Log.i(
+                        TAG,
+                        "Developed ${entity.width}x${entity.height} (HDR=${entity.negativeIsHdr}, " +
+                            "DoubleExp=${entity.secondNegativePath != null}, " +
+                            "FlashFired=${entity.flashFired}, Flash=${(entity.flashStrength * 100).toInt()}%, " +
+                            "GPS=${shotLocation != null}) with ${film.name} -> ${entity.exportUri}"
                     )
                 }
-                repository.persistNewPhoto(entity)
-                if (entity.latitude != null && entity.longitude != null) {
-                    ensurePhotoLocationResolved(entity)
-                }
-                developedCounter++
-                Log.i(
-                    TAG,
-                    "Developed ${entity.width}x${entity.height} (HDR=${entity.negativeIsHdr}, " +
-                        "FlashFired=${entity.flashFired}, Flash=${(entity.flashStrength * 100).toInt()}%, " +
-                        "GPS=${shotLocation != null}) with ${film.name} -> ${entity.exportUri}"
-                )
             } catch (e: Exception) {
                 Log.e(TAG, "Capture/develop failed", e)
                 message = "Capture failed: ${e.message}"
             } finally {
+                val minInterval = if (isStagingFirst) MIN_DOUBLE_EXP_STAGE_MS else MIN_SHOT_INTERVAL_MS
                 val elapsed = System.currentTimeMillis() - started
-                if (elapsed < MIN_SHOT_INTERVAL_MS) delay(MIN_SHOT_INTERVAL_MS - elapsed)
+                if (elapsed < minInterval) delay(minInterval - elapsed)
                 shutterBusy = false
             }
         }
@@ -538,6 +636,8 @@ class CameraViewModel(app: Application) : AndroidViewModel(app) {
 
     override fun onCleared() {
         cancelCountdown()
+        runCatching { pendingFirstNegFile?.delete() }
+        pendingFirstNegFile = null
         auditionJob?.cancel()
         locationHelper.stop()
         controller?.release()
@@ -549,6 +649,20 @@ class CameraViewModel(app: Application) : AndroidViewModel(app) {
     companion object {
         private const val TAG = "PotatoVM"
         const val MIN_SHOT_INTERVAL_MS = 1500L
+        const val MIN_DOUBLE_EXP_STAGE_MS = 450L
         const val MAX_TIMER_SECONDS = 10
+
+        /**
+         * Maps the snapped sensor orientation (`0`, `90`, `180`, `270`) captured during Shot 1
+         * to the Compose rotation needed to align the EXIF-upright ghost bitmap back over the
+         * portrait-locked live viewfinder.
+         */
+        fun ghostOverlayRotationDegrees(captureDeviceOrientation: Int): Float =
+            when (((captureDeviceOrientation % 360) + 360) % 360) {
+                90 -> 90f
+                180 -> 180f
+                270 -> -90f
+                else -> 0f
+            }
     }
 }

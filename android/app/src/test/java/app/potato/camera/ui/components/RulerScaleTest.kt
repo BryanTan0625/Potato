@@ -201,4 +201,13 @@ class RulerScaleTest {
         assertEquals(0f, bottomDeckLiftDp(580f), 1e-4f)
         assertEquals(0f, bottomDeckLiftDp(420f), 1e-4f)
     }
+
+    @Test
+    fun `ghostOverlayRotationDegrees aligns upright Shot 1 ghost back onto portrait viewfinder`() {
+        assertEquals(0f, CameraViewModel.ghostOverlayRotationDegrees(0), 1e-4f)
+        assertEquals(90f, CameraViewModel.ghostOverlayRotationDegrees(90), 1e-4f)
+        assertEquals(180f, CameraViewModel.ghostOverlayRotationDegrees(180), 1e-4f)
+        assertEquals(-90f, CameraViewModel.ghostOverlayRotationDegrees(270), 1e-4f)
+        assertEquals(-90f, CameraViewModel.ghostOverlayRotationDegrees(-90), 1e-4f)
+    }
 }

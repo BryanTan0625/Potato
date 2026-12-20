@@ -22,9 +22,11 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import uniffi.potato_core.EditSession
 import uniffi.potato_core.FilmInfo
 import uniffi.potato_core.RenderRequest
 import java.io.File
+import java.nio.ByteBuffer
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -56,9 +58,10 @@ class PhotoRepository(context: Context) {
     }
 
     /**
-     * Saves the camera's raw negative, runs MiDaS depth estimation when hardware flash fired
-     * and the Xenon flash effect is enabled, runs the initial full-res film render,
-     * exports to `DCIM/Potato`, and records the non-destructive recipe in Room.
+     * Saves the camera's raw negative (plus optional second exposure for physical double exposure),
+     * runs MiDaS depth estimation when hardware flash fired and the Xenon flash effect is enabled,
+     * runs the initial full-res film render, exports to `DCIM/Potato`, and records the non-destructive
+     * recipe in Room.
      */
     fun captureAndDevelop(
         negativeBytes: ByteArray,
@@ -69,10 +72,12 @@ class PhotoRepository(context: Context) {
         flashFired: Boolean = false,
         flashEffectStrength: Float = DEFAULT_FLASH_STRENGTH,
         location: Location? = null,
+        secondNegativeBytes: ByteArray? = null,
     ): PhotoEntity {
         val id = UUID.randomUUID().toString()
         val createdAt = System.currentTimeMillis()
         val negFile = File(negativesDir, "$id.jpg")
+        val neg2File = if (secondNegativeBytes != null) File(negativesDir, "${id}_2.jpg") else null
         val depthFile = File(depthDir, "$id.bin")
         val thumbFile = File(thumbsDir, "$id.jpg")
         val tempOut = File(tempDir, "out_$id.jpg")
@@ -86,6 +91,9 @@ class PhotoRepository(context: Context) {
 
         try {
             negFile.writeBytes(negativeBytes)
+            if (neg2File != null && secondNegativeBytes != null) {
+                neg2File.writeBytes(secondNegativeBytes)
+            }
 
             val savedDepthPath: String? = if (
                 initialFlashStrength > 0f &&
@@ -99,6 +107,7 @@ class PhotoRepository(context: Context) {
             val renderOut = uniffi.potato_core.render(
                 RenderRequest(
                     negativePath = negFile.absolutePath,
+                    secondNegativePath = neg2File?.absolutePath,
                     filmId = film.id,
                     editEv = 0f,
                     flashStrength = initialFlashStrength,
@@ -118,6 +127,7 @@ class PhotoRepository(context: Context) {
                 iso = film.iso.toInt(),
                 editEv = 0f,
                 flashStrength = initialFlashStrength,
+                isDoubleExposure = neg2File != null,
                 location = location,
                 prevExportUri = null,
             )
@@ -142,12 +152,14 @@ class PhotoRepository(context: Context) {
                 flashStrength = initialFlashStrength,
                 depthMapPath = savedDepthPath,
                 aspectRatio = aspectRatio.name,
+                secondNegativePath = neg2File?.absolutePath,
                 latitude = location?.latitude,
                 longitude = location?.longitude,
             )
             return entity
         } catch (e: Exception) {
             negFile.delete()
+            neg2File?.delete()
             depthFile.delete()
             thumbFile.delete()
             throw e
@@ -155,6 +167,45 @@ class PhotoRepository(context: Context) {
             tempOut.delete()
         }
     }
+
+    /**
+     * Renders a film-graded ghost preview bitmap for Exposure 1 of a double exposure so the user
+     * can align Exposure 2 live in the viewfinder.
+     */
+    fun renderGhostBitmap(
+        negativeFile: File,
+        filmId: String,
+        aspectRatio: PhotoRatio,
+        maxEdge: UInt = 960u,
+    ): Bitmap? {
+        var session: EditSession? = null
+        return try {
+            session = EditSession.open(
+                negativePath = negativeFile.absolutePath,
+                secondNegativePath = null,
+                filmId = filmId,
+                maxPreviewEdge = maxEdge,
+                depthMapPath = null,
+                aspectRatio = aspectRatio.longOverShort,
+            )
+            val frame = session.renderPreview(0f, 0f)
+            val w = frame.width.toInt()
+            val h = frame.height.toInt()
+            if (w <= 0 || h <= 0) return null
+            Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888).apply {
+                copyPixelsFromBuffer(ByteBuffer.wrap(frame.rgbaBytes))
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "renderGhostBitmap failed: ${e.message}")
+            null
+        } finally {
+            runCatching { session?.destroy() }
+        }
+    }
+
+    /** Allocates a temporary cache file for staging Exposure 1 outside heap RAM. */
+    fun createPendingDoubleExposureFile(): File =
+        File(tempDir, "pending_double_exp_${System.currentTimeMillis()}.jpg")
 
     suspend fun persistNewPhoto(entity: PhotoEntity) {
         dao.upsert(entity)
@@ -176,12 +227,14 @@ class PhotoRepository(context: Context) {
         val clampedEv = newEditEv.coerceIn(-2f, 2f)
         val snappedEv = if (abs(clampedEv) < 0.01f) 0f else uniffi.potato_core.snapEv(clampedEv, 0.01f)
         val persistedDepthPath = existing.depthMapPath?.takeIf { File(it).exists() }
+        val persistedSecondNegPath = existing.secondNegativePath?.takeIf { File(it).exists() }
         val photoAspect = PhotoRatio.fromRaw(existing.aspectRatio).longOverShort
 
         try {
             val renderOut = uniffi.potato_core.render(
                 RenderRequest(
                     negativePath = negFile.absolutePath,
+                    secondNegativePath = persistedSecondNegPath,
                     filmId = existing.filmId,
                     editEv = snappedEv,
                     flashStrength = existing.flashStrength,
@@ -202,6 +255,7 @@ class PhotoRepository(context: Context) {
                 iso = filmIso,
                 editEv = snappedEv,
                 flashStrength = existing.flashStrength,
+                isDoubleExposure = persistedSecondNegPath != null,
                 location = null,
                 prevExportUri = currentUri,
             )
@@ -246,6 +300,7 @@ class PhotoRepository(context: Context) {
 
     private fun deleteLocalAndExportFiles(photo: PhotoEntity) {
         runCatching { File(photo.negativePath).delete() }
+        runCatching { photo.secondNegativePath?.let { File(it).delete() } }
         runCatching { photo.depthMapPath?.let { File(it).delete() } }
         runCatching { File(photo.thumbPath).delete() }
         runCatching {
@@ -358,6 +413,7 @@ class PhotoRepository(context: Context) {
         iso: Int,
         editEv: Float,
         flashStrength: Float,
+        isDoubleExposure: Boolean,
         location: Location?,
         prevExportUri: Uri?,
     ) {
@@ -383,8 +439,9 @@ class PhotoRepository(context: Context) {
             dst.setAttribute(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL.toString())
             val evTag = if (abs(editEv) < 0.04f) "" else ", EV %+.1f".format(Locale.US, editEv)
             val flashTag = if (flashStrength < 0.01f) "" else ", Flash %.0f%%".format(Locale.US, flashStrength * 100f)
-            dst.setAttribute(ExifInterface.TAG_SOFTWARE, "Potato ($filmName$evTag$flashTag)")
-            dst.setAttribute(ExifInterface.TAG_IMAGE_DESCRIPTION, "Potato Film: $filmName (ISO $iso)$evTag$flashTag")
+            val dblTag = if (isDoubleExposure) ", Double Exposure" else ""
+            dst.setAttribute(ExifInterface.TAG_SOFTWARE, "Potato ($filmName$dblTag$evTag$flashTag)")
+            dst.setAttribute(ExifInterface.TAG_IMAGE_DESCRIPTION, "Potato Film: $filmName (ISO $iso)$dblTag$evTag$flashTag")
             dst.saveAttributes()
         }
     }

@@ -107,6 +107,7 @@ fn cmd_render(args: &[String]) {
 
     let res = render(RenderRequest {
         negative_path: input,
+        second_negative_path: None,
         film_id: film_id.clone(),
         edit_ev: ev,
         flash_strength: flash,

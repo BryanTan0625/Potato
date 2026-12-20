@@ -11,7 +11,9 @@ use zune_jpeg::zune_core::colorspace::ColorSpace;
 use zune_jpeg::zune_core::options::DecoderOptions;
 use zune_jpeg::JpegDecoder;
 
-use crate::color::{srgb8_to_fp_lut, srgb8_to_linear_lut, LINEAR_FP_INV, LINEAR_FP_ONE};
+use crate::color::{
+    inverse_display_tone, srgb8_to_fp_lut, srgb8_to_linear_lut, srgb8_to_scene_lut, LINEAR_FP_INV, LINEAR_FP_ONE,
+};
 use crate::PotatoError;
 
 #[derive(Clone)]
@@ -621,4 +623,99 @@ pub fn resize_linear(img: &LinearImage, nw: usize, nh: usize) -> LinearImage {
         buffer: PixelBuffer::LinearFp16(out),
         is_ultra_hdr: img.is_ultra_hdr,
     }
+}
+
+/// Automatic film exposure compensation (`-0.62 EV`) applied when summing two normally-metered
+/// exposures on the same virtual emulsion so shadows stay transparent and midtones stay luminous
+/// without blowing highlights before the film's H&D shoulder.
+pub const DOUBLE_EXPOSURE_GAIN: f32 = 0.65;
+
+/// Reads pre-desaturation scene-linear photon irradiance for pixel `pixel_index`.
+/// Standard SDR negatives have their ISP highlight shoulder inverted; Ultra HDR negatives already
+/// contain linear highlight headroom and are read directly.
+#[inline]
+fn read_scene_pre_desat(img: &LinearImage, pixel_index: usize, scene_lut: &[f32; 256]) -> [f32; 3] {
+    let base = pixel_index * 3;
+    match &img.buffer {
+        PixelBuffer::Srgb8(bytes) => [
+            scene_lut[bytes[base] as usize],
+            scene_lut[bytes[base + 1] as usize],
+            scene_lut[bytes[base + 2] as usize],
+        ],
+        PixelBuffer::LinearFp16(words) => {
+            let lin = [
+                words[base] as f32 * LINEAR_FP_INV,
+                words[base + 1] as f32 * LINEAR_FP_INV,
+                words[base + 2] as f32 * LINEAR_FP_INV,
+            ];
+            if img.is_ultra_hdr {
+                lin
+            } else {
+                [
+                    inverse_display_tone(lin[0]),
+                    inverse_display_tone(lin[1]),
+                    inverse_display_tone(lin[2]),
+                ]
+            }
+        }
+    }
+}
+
+#[inline]
+fn sample_scene_bilinear(img: &LinearImage, fx_norm: f32, fy_norm: f32, scene_lut: &[f32; 256]) -> [f32; 3] {
+    let (sw, sh) = (img.width, img.height);
+    let gx = (fx_norm * sw as f32 - 0.5).clamp(0.0, (sw - 1) as f32);
+    let gy = (fy_norm * sh as f32 - 0.5).clamp(0.0, (sh - 1) as f32);
+    let x0 = gx.floor() as usize;
+    let y0 = gy.floor() as usize;
+    let x1 = (x0 + 1).min(sw - 1);
+    let y1 = (y0 + 1).min(sh - 1);
+    let tx = gx - x0 as f32;
+    let ty = gy - y0 as f32;
+
+    let c00 = read_scene_pre_desat(img, y0 * sw + x0, scene_lut);
+    let c10 = read_scene_pre_desat(img, y0 * sw + x1, scene_lut);
+    let c01 = read_scene_pre_desat(img, y1 * sw + x0, scene_lut);
+    let c11 = read_scene_pre_desat(img, y1 * sw + x1, scene_lut);
+
+    let mut out = [0.0f32; 3];
+    for c in 0..3 {
+        let top = c00[c] + (c10[c] - c00[c]) * tx;
+        let bot = c01[c] + (c11[c] - c01[c]) * tx;
+        out[c] = top + (bot - top) * ty;
+    }
+    out
+}
+
+/// Physically combines two exposures on the same film frame by summing scene-linear photon
+/// irradiance (`(E1 + E2) * DOUBLE_EXPOSURE_GAIN`) into a high-headroom `LinearFp16` negative
+/// (`is_ultra_hdr = true` so downstream development applies ISP desaturation once without
+/// re-inverting the tone curve). Handles mismatched resolutions via on-the-fly bilinear sampling.
+pub fn combine_double_exposure(first: &LinearImage, second: &LinearImage) -> LinearImage {
+    let (w, h) = (first.width, first.height);
+    let same_dims = second.width == w && second.height == h;
+    let scene_lut = srgb8_to_scene_lut();
+    let mut out = vec![0u16; w * h * 3];
+    let inv_w = 1.0 / w.max(1) as f32;
+    let inv_h = 1.0 / h.max(1) as f32;
+
+    out.par_chunks_mut(w * 3).enumerate().for_each(|(y, row_out)| {
+        let fy = (y as f32 + 0.5) * inv_h;
+        for x in 0..w {
+            let idx = y * w + x;
+            let e1 = read_scene_pre_desat(first, idx, scene_lut);
+            let e2 = if same_dims {
+                read_scene_pre_desat(second, idx, scene_lut)
+            } else {
+                sample_scene_bilinear(second, (x as f32 + 0.5) * inv_w, fy, scene_lut)
+            };
+            let di = x * 3;
+            for c in 0..3 {
+                let combined = (e1[c] + e2[c]) * DOUBLE_EXPOSURE_GAIN;
+                row_out[di + c] = (combined * LINEAR_FP_ONE + 0.5).clamp(0.0, u16::MAX as f32) as u16;
+            }
+        }
+    });
+
+    LinearImage::from_fp16(w, h, out, true)
 }

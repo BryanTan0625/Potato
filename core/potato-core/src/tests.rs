@@ -6,7 +6,10 @@ use crate::emulsion::spectral::{planck, rgb_to_spectrum, Observer};
 use crate::emulsion::{encode_log, StockKind, MID_GREY};
 use crate::film::{f32_to_f16_bits, LUT_DIM};
 use crate::flash::{compute_off_axis_shadow, guided_filter, FlashGeometry, RawDepthMap};
-use crate::negative::{crop_center_aspect, decode_negative_bytes, resize_linear, LinearImage};
+use crate::negative::{
+    combine_double_exposure, crop_center_aspect, decode_negative_bytes, resize_linear, LinearImage,
+    DOUBLE_EXPOSURE_GAIN,
+};
 use crate::pipeline::{render_linear_image, render_linear_image_with_flash, render_owned_image};
 use jpeg_encoder::{ColorType, Encoder};
 
@@ -436,6 +439,7 @@ fn edit_session_adjusts_exposure_monotonically_from_negative() {
 
     let session = EditSession::open(
         neg_path.to_string_lossy().to_string(),
+        None,
         "portrait400".to_string(),
         512,
         None,
@@ -480,6 +484,7 @@ fn twenty_consecutive_renders_across_all_films_and_evs_succeed() {
         let ev = -1.5 + (shot as f32 * 0.15);
         let res = render(RenderRequest {
             negative_path: neg_path.to_string_lossy().to_string(),
+            second_negative_path: None,
             film_id: film.id.clone(),
             edit_ev: ev,
             flash_strength: if shot % 3 == 0 { 0.70 } else { 0.0 },
@@ -649,6 +654,7 @@ fn pdep_binary_roundtrip_and_edit_session_lazy_depth() {
 
     let session = EditSession::open(
         neg_path.to_string_lossy().to_string(),
+        None,
         "portrait400".to_string(),
         256,
         None,
@@ -738,6 +744,7 @@ fn render_and_edit_session_apply_matching_aspect_crop() {
     // 1:1 crop -> 240x240
     let res = render(RenderRequest {
         negative_path: neg_path.to_string_lossy().to_string(),
+        second_negative_path: None,
         film_id: "portrait400".to_string(),
         edit_ev: 0.0,
         flash_strength: 0.0,
@@ -753,6 +760,7 @@ fn render_and_edit_session_apply_matching_aspect_crop() {
 
     let session = EditSession::open(
         neg_path.to_string_lossy().to_string(),
+        None,
         "portrait400".to_string(),
         512,
         None,
@@ -764,6 +772,7 @@ fn render_and_edit_session_apply_matching_aspect_crop() {
     // 3:2 crop -> 320x214 (nearest even to 320 / 1.5 = 213.33)
     let res32 = render(RenderRequest {
         negative_path: neg_path.to_string_lossy().to_string(),
+        second_negative_path: None,
         film_id: "portrait400".to_string(),
         edit_ev: 0.0,
         flash_strength: 0.0,
@@ -780,4 +789,107 @@ fn render_and_edit_session_apply_matching_aspect_crop() {
     let _ = std::fs::remove_file(&neg_path);
     let _ = std::fs::remove_file(&out_path);
     let _ = std::fs::remove_file(&thumb_path);
+}
+
+#[test]
+fn double_exposure_adds_scene_light_preserving_transparent_shadows_and_hdr_headroom() {
+    let (w, h) = (32usize, 24usize);
+    // Shot 1: dark silhouette on left half (0), bright highlight on right half (240)
+    let mut px1 = vec![0u8; w * h * 3];
+    for y in 0..h {
+        for x in 0..w {
+            let v = if x < w / 2 { 0u8 } else { 240u8 };
+            let i = (y * w + x) * 3;
+            px1[i..i + 3].copy_from_slice(&[v, v, v]);
+        }
+    }
+    // Shot 2: uniform midtone (140)
+    let px2 = vec![140u8; w * h * 3];
+
+    let img1 = LinearImage::from_srgb8(w, h, px1);
+    let img2 = LinearImage::from_srgb8(w, h, px2);
+    let combined = combine_double_exposure(&img1, &img2);
+
+    assert!(combined.is_ultra_hdr, "combined linear negative must flag ultra_hdr to avoid double tone-inversion");
+    assert_eq!((combined.width, combined.height), (w, h));
+
+    let e_mid = inverse_display_tone(srgb_to_linear(140.0 / 255.0));
+    let e_hi = inverse_display_tone(srgb_to_linear(240.0 / 255.0));
+
+    // Left (shadow in Shot 1) receives 0.65 * E2
+    let shadow_px = combined.read_linear_rgb(12 * w + 4);
+    let expected_shadow = e_mid * DOUBLE_EXPOSURE_GAIN;
+    assert!(
+        (shadow_px[0] - expected_shadow).abs() < 0.005,
+        "shadow region mismatch: got {:.4}, expected {:.4}",
+        shadow_px[0],
+        expected_shadow
+    );
+
+    // Right (bright in Shot 1 + midtone in Shot 2) sums linearly above 1.0 HDR without clipping
+    let bright_px = combined.read_linear_rgb(12 * w + (w - 4));
+    let expected_bright = (e_hi + e_mid) * DOUBLE_EXPOSURE_GAIN;
+    assert!(expected_bright > 1.0, "expected HDR headroom > 1.0");
+    assert!(
+        (bright_px[0] - expected_bright).abs() < 0.01,
+        "highlight sum mismatch: got {:.4}, expected {:.4}",
+        bright_px[0],
+        expected_bright
+    );
+}
+
+#[test]
+fn double_exposure_handles_mismatched_dimensions_and_edit_session_roundtrip() {
+    let dir = std::env::temp_dir();
+    let neg1 = dir.join("potato_dbl_exp_1.jpg");
+    let neg2 = dir.join("potato_dbl_exp_2.jpg");
+    let out = dir.join("potato_dbl_exp_out.jpg");
+    let thumb = dir.join("potato_dbl_exp_thumb.jpg");
+
+    // Different resolutions (simulating lens switch between Shot 1 and Shot 2)
+    Encoder::new_file(&neg1, 95)
+        .unwrap()
+        .encode(&vec![40u8; 160 * 120 * 3], 160, 120, ColorType::Rgb)
+        .unwrap();
+    Encoder::new_file(&neg2, 95)
+        .unwrap()
+        .encode(&vec![180u8; 96 * 72 * 3], 96, 72, ColorType::Rgb)
+        .unwrap();
+
+    let res = render(RenderRequest {
+        negative_path: neg1.to_string_lossy().to_string(),
+        second_negative_path: Some(neg2.to_string_lossy().to_string()),
+        film_id: "portrait400".to_string(),
+        edit_ev: 0.0,
+        flash_strength: 0.0,
+        depth_map_path: None,
+        output_path: out.to_string_lossy().to_string(),
+        thumb_path: thumb.to_string_lossy().to_string(),
+        jpeg_quality: 94,
+        max_long_edge: None,
+        aspect_ratio: Some(4.0 / 3.0),
+    })
+    .expect("double exposure render");
+    assert_eq!((res.width, res.height), (160, 120));
+
+    let session = EditSession::open(
+        neg1.to_string_lossy().to_string(),
+        Some(neg2.to_string_lossy().to_string()),
+        "portrait400".to_string(),
+        512,
+        None,
+        Some(4.0 / 3.0),
+    )
+    .expect("double exposure edit session");
+    let dark = session.render_preview(-1.0, 0.0);
+    let bright = session.render_preview(1.0, 0.0);
+    let mean = |f: &PreviewFrame| -> f32 {
+        f.rgba_bytes.as_chunks::<4>().0.iter().map(|p| p[0] as f32).sum::<f32>() / (f.width * f.height) as f32
+    };
+    assert!(mean(&bright) > mean(&dark), "EV roulette must remain monotonic on double exposures");
+
+    let _ = std::fs::remove_file(&neg1);
+    let _ = std::fs::remove_file(&neg2);
+    let _ = std::fs::remove_file(&out);
+    let _ = std::fs::remove_file(&thumb);
 }

@@ -227,6 +227,7 @@ fun PhotoViewerScreen(
             session = withContext(Dispatchers.Default) {
                 EditSession.open(
                     negativePath = currentPhoto.negativePath,
+                    secondNegativePath = currentPhoto.secondNegativePath?.takeIf { java.io.File(it).exists() },
                     filmId = currentPhoto.filmId,
                     maxPreviewEdge = 1440u,
                     depthMapPath = currentPhoto.depthMapPath,
@@ -941,6 +942,15 @@ fun PhotoViewerScreen(
                         if (currentPhoto.flashStrength >= 0.01f) {
                             Text(
                                 text = "FLASH ${(currentPhoto.flashStrength * 100f).roundToInt()}%",
+                                color = colors.accent,
+                                fontSize = 12.sp,
+                                fontFamily = FontFamily.Monospace,
+                                fontWeight = FontWeight.Medium,
+                            )
+                        }
+                        if (currentPhoto.secondNegativePath != null) {
+                            Text(
+                                text = "2× EXP",
                                 color = colors.accent,
                                 fontSize = 12.sp,
                                 fontFamily = FontFamily.Monospace,

@@ -46,6 +46,8 @@ data class PhotoEntity(
     val depthMapPath: String? = null,
     /** Capture-time photo aspect ratio (`PhotoRatio.name`, defaults to `RATIO_4_3`). */
     val aspectRatio: String = PhotoRatio.DEFAULT.name,
+    /** Optional second exposure negative (`files/negatives/{id}_2.jpg`) for physical double exposure. */
+    val secondNegativePath: String? = null,
     /** Capture-time GPS latitude if location was enabled. */
     val latitude: Double? = null,
     /** Capture-time GPS longitude if location was enabled. */
@@ -75,7 +77,7 @@ interface PhotoDao {
     suspend fun deleteByIds(ids: List<String>)
 }
 
-@Database(entities = [PhotoEntity::class], version = 4, exportSchema = false)
+@Database(entities = [PhotoEntity::class], version = 5, exportSchema = false)
 abstract class PhotoDatabase : RoomDatabase() {
     abstract fun photoDao(): PhotoDao
 
@@ -104,13 +106,22 @@ abstract class PhotoDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_4_5 = object : Migration(4, 5) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE photos ADD COLUMN secondNegativePath TEXT")
+            }
+        }
+
         fun get(context: Context): PhotoDatabase =
             instance ?: synchronized(this) {
                 instance ?: Room.databaseBuilder(
                     context.applicationContext,
                     PhotoDatabase::class.java,
                     "potato_photos.db",
-                ).addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4).fallbackToDestructiveMigration().build().also { instance = it }
+                ).addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5)
+                    .fallbackToDestructiveMigration()
+                    .build()
+                    .also { instance = it }
             }
     }
 }
