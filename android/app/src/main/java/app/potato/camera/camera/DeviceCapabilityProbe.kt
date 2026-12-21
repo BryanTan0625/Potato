@@ -12,8 +12,17 @@ import android.os.Build
 import android.util.Log
 import android.util.Size
 
+/** Best available back and front camera profiles discovered on the device. */
+data class DeviceCameras(
+    val back: CameraProfile?,
+    val front: CameraProfile?,
+) {
+    val defaultProfile: CameraProfile? get() = back ?: front
+    val canSwitch: Boolean get() = back != null && front != null
+}
+
 /**
- * Reads Camera2 characteristics and builds a [CameraProfile] for the best back camera.
+ * Reads Camera2 characteristics and builds [CameraProfile]s for the best back and front cameras.
  * Prefers the logical multi-camera with the widest zoom range, so the phone's HAL
  * can switch between ultrawide / main / tele lenses while zooming.
  */
@@ -21,22 +30,44 @@ object DeviceCapabilityProbe {
     private const val TAG = "PotatoProbe"
 
     fun probe(context: Context): CameraProfile {
-        val manager = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
-        val backIds = manager.cameraIdList.filter { id ->
-            manager.getCameraCharacteristics(id).get(CameraCharacteristics.LENS_FACING) ==
-                CameraCharacteristics.LENS_FACING_BACK
-        }
-        require(backIds.isNotEmpty()) { "No back camera found" }
-
-        val chosen = backIds.maxWith(compareBy<String>(
-            { isLogical(manager.getCameraCharacteristics(it)) },
-            { zoomRange(manager.getCameraCharacteristics(it)).let { r -> r.second / r.first } },
-            { -backIds.indexOf(it) }, // tie-break: lowest id (usually the main camera)
-        ))
-        return build(manager, chosen).also { Log.i(TAG, it.toString()) }
+        return probeAll(context).back ?: error("No back camera found")
     }
 
-    private fun build(manager: CameraManager, id: String): CameraProfile {
+    fun probeAll(context: Context): DeviceCameras {
+        val manager = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
+        val back = probeFacing(manager, CameraCharacteristics.LENS_FACING_BACK)
+        val front = probeFacing(manager, CameraCharacteristics.LENS_FACING_FRONT)
+        return DeviceCameras(back = back, front = front)
+    }
+
+    private fun probeFacing(manager: CameraManager, lensFacing: Int): CameraProfile? {
+        val ids = manager.cameraIdList.filter { id ->
+            runCatching {
+                manager.getCameraCharacteristics(id).get(CameraCharacteristics.LENS_FACING) == lensFacing
+            }.getOrDefault(false)
+        }
+        if (ids.isEmpty()) return null
+
+        val chosen = ids.maxWith(compareBy<String>(
+            { isLogical(manager.getCameraCharacteristics(it)) },
+            { zoomRange(manager.getCameraCharacteristics(it)).let { r -> r.second / r.first } },
+            { maxJpegArea(manager.getCameraCharacteristics(it)) },
+            { -ids.indexOf(it) }, // tie-break: lowest id (usually the primary camera for that facing)
+        ))
+        return runCatching { build(manager, chosen, lensFacing == CameraCharacteristics.LENS_FACING_FRONT) }
+            .onSuccess { Log.i(TAG, it.toString()) }
+            .onFailure { Log.w(TAG, "Failed probing camera $chosen (facing=$lensFacing)", it) }
+            .getOrNull()
+    }
+
+    private fun maxJpegArea(c: CameraCharacteristics): Long {
+        val map = c.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP) ?: return 0L
+        return (map.getOutputSizes(ImageFormat.JPEG).orEmpty().toList() +
+            map.getHighResolutionOutputSizes(ImageFormat.JPEG).orEmpty().toList())
+            .maxOfOrNull { it.area() } ?: 0L
+    }
+
+    private fun build(manager: CameraManager, id: String, isFrontFacing: Boolean): CameraProfile {
         val c = manager.getCameraCharacteristics(id)
         val map = c.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)!!
         val caps = c.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES)?.toSet() ?: emptySet()
@@ -68,6 +99,7 @@ object DeviceCapabilityProbe {
 
         return CameraProfile(
             cameraId = id,
+            isFrontFacing = isFrontFacing,
             isLogicalMultiCamera = isLogical(c),
             sensorOrientation = c.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90,
             hardwareLevel = hardwareLevelName(c.get(CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL)),

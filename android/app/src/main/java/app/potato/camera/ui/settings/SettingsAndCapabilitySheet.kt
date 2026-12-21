@@ -335,6 +335,7 @@ fun SettingsAndCapabilitySheet(
                     }
 
                     if (profile != null) {
+                        InfoRow("Active Camera", if (profile.isFrontFacing) "Front (Selfie)" else "Back (Main)")
                         InfoRow("Camera ID", "${profile.cameraId} (${profile.hardwareLevel})")
                         InfoRow("Multi-Camera HAL", if (profile.isLogicalMultiCamera) "Yes (auto lens switch)" else "Single")
                         InfoRow("Max Reported MP", "%.1f MP".format(profile.maxMegapixels))
@@ -363,7 +364,7 @@ fun SettingsAndCapabilitySheet(
                             InfoRow("Lens #${lens.id} (${"%.1f".format(lens.focalLengthMm)} mm)", res)
                         }
                     } else {
-                        Text(text = "No back camera profile available.", color = colors.muted, fontSize = 12.sp)
+                        Text(text = "No camera profile available.", color = colors.muted, fontSize = 12.sp)
                     }
                 }
             }

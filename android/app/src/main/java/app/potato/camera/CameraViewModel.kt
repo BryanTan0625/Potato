@@ -70,6 +70,17 @@ class CameraViewModel(app: Application) : AndroidViewModel(app) {
 
     var profile by mutableStateOf<CameraProfile?>(null)
         private set
+    var backProfile by mutableStateOf<CameraProfile?>(null)
+        private set
+    var frontProfile by mutableStateOf<CameraProfile?>(null)
+        private set
+    var isFrontCamera by mutableStateOf(false)
+        private set
+    val canSwitchCamera: Boolean get() = backProfile != null && frontProfile != null
+    var cameraSwitchToken by mutableIntStateOf(0)
+        private set
+    var isSwitchingCamera by mutableStateOf(false)
+        private set
     var controller by mutableStateOf<CameraController?>(null)
         private set
     var coreVersion by mutableStateOf("loading…")
@@ -157,17 +168,24 @@ class CameraViewModel(app: Application) : AndroidViewModel(app) {
     init {
         // Run binder probe, native JNA load, film catalog parse, and initial 48^3 LUT bake off the Main thread.
         viewModelScope.launch {
-            val (probed, version, catalog) = withContext(Dispatchers.Default) {
-                val p = runCatching { DeviceCapabilityProbe.probe(app) }
+            val (cameras, version, catalog) = withContext(Dispatchers.Default) {
+                val c = runCatching { DeviceCapabilityProbe.probeAll(app) }
                     .onFailure { Log.e(TAG, "Probe failed", it) }.getOrNull()
                 val v = runCatching { uniffi.potato_core.coreVersion() }
                     .getOrElse { "unavailable (${it.message})" }
                 val f = runCatching { uniffi.potato_core.listFilms() }
                     .onFailure { Log.e(TAG, "listFilms failed", it) }
                     .getOrDefault(emptyList())
-                Triple(p, v, f)
+                Triple(c, v, f)
             }
+            backProfile = cameras?.back
+            frontProfile = cameras?.front
+            val probed = cameras?.defaultProfile
             profile = probed
+            isFrontCamera = probed?.isFrontFacing == true
+            if (probed != null) {
+                zoom = 1f.coerceIn(probed.zoomMin, probed.zoomMax)
+            }
             coreVersion = version
             films = catalog
             val ctrl = probed?.let { CameraController(app, it) }
@@ -282,12 +300,53 @@ class CameraViewModel(app: Application) : AndroidViewModel(app) {
     fun onStop() {
         cameraScreenActive = false
         pendingSurfaceTexture = null
+        isSwitchingCamera = false
         cancelCountdown()
         auditionJob?.cancel()
         shutterAudio.stop()
         shutterHaptics.cancel()
         controller?.stop()
         locationHelper.stop()
+    }
+
+    /**
+     * Toggles between the back and front camera.
+     * Returns the transition token if a switch began, or `null` when unavailable/busy.
+     */
+    fun switchCamera(): Int? {
+        if (!canSwitchCamera || shutterBusy || isSwitchingCamera) return null
+        val targetFront = !isFrontCamera
+        val target = if (targetFront) frontProfile else backProfile
+        if (target == null) return null
+
+        cancelCountdown()
+        val token = ++cameraSwitchToken
+        isSwitchingCamera = true
+        isFrontCamera = targetFront
+        profile = target
+
+        val nextZoom = 1f.coerceIn(target.zoomMin, target.zoomMax)
+        zoom = nextZoom
+        val nextEv = if (target.aeCompensationMax > target.aeCompensationMin) {
+            uniffi.potato_core.snapEv(ev.coerceIn(target.evMin, target.evMax), target.evUiStep)
+        } else {
+            0f
+        }
+        ev = nextEv
+
+        controller?.switchProfile(
+            newProfile = target,
+            initialZoom = nextZoom,
+            initialEv = nextEv,
+            initialFlashMode = flashMode,
+        )
+        return token
+    }
+
+    fun onCameraSwitchAnimationFinished(token: Int) {
+        if (token == cameraSwitchToken) {
+            isSwitchingCamera = false
+        }
     }
 
     fun selectFilm(film: FilmInfo) {
@@ -392,7 +451,7 @@ class CameraViewModel(app: Application) : AndroidViewModel(app) {
             shoot()
             return
         }
-        if (controller == null || selectedFilm == null || shutterBusy) return
+        if (controller == null || selectedFilm == null || shutterBusy || isSwitchingCamera) return
         if (!StorageGuard.hasEnoughSpace(getApplication())) {
             message = "Low storage space — free at least 120 MB to shoot"
             return
@@ -527,7 +586,7 @@ class CameraViewModel(app: Application) : AndroidViewModel(app) {
     fun shoot() {
         val c = controller ?: return
         val film = selectedFilm ?: return
-        if (shutterBusy) return
+        if (shutterBusy || isSwitchingCamera) return
 
         if (!StorageGuard.hasEnoughSpace(getApplication())) {
             message = "Low storage space — free at least 120 MB to shoot"

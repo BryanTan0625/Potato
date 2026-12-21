@@ -26,8 +26,7 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
-import androidx.compose.foundation.gestures.detectTapGestures
-import androidx.compose.foundation.gestures.detectTransformGestures
+import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.indication
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.PressInteraction
@@ -79,6 +78,7 @@ import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.changedToUpIgnoreConsumed
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.positionChanged
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalDensity
@@ -130,6 +130,23 @@ private const val PILL_HOLD_ENGAGE_MS = 200L
 private const val LIVE_VIEW_WIDTH_FRACTION = 0.92f
 private const val VIEWFINDER_CORNER_RADIUS_DP = 12f
 private const val BOTTOM_DECK_LIFT_MAX_DP = 36f
+private const val SWIPE_CAMERA_SWITCH_DP = 52f
+
+/**
+ * Classifies a single-finger drag vector `(dxPx, dyPx)` as a vertical camera-flip swipe:
+ * - `+1` for swipe up
+ * - `-1` for swipe down
+ * - `0` if below [thresholdPx] or too horizontal
+ */
+internal fun verticalCameraSwitchDirection(
+    dxPx: Float,
+    dyPx: Float,
+    thresholdPx: Float,
+): Int {
+    if (thresholdPx <= 0f) return 0
+    if (abs(dyPx) < thresholdPx || abs(dyPx) < abs(dxPx) * 1.35f) return 0
+    return if (dyPx < 0f) 1 else -1
+}
 
 /**
  * Computes the ergonomic bottom lift below the shutter bar (`36 dp` on standard/tall phones,
@@ -187,6 +204,16 @@ fun CameraScreen(vm: CameraViewModel) {
     var locationStatusMessage by remember { mutableStateOf<String?>(null) }
     var showBlackout by remember { mutableStateOf(false) }
     var focusPoint by remember { mutableStateOf<FocusPoint?>(null) }
+    var showCameraFacingBadge by remember { mutableStateOf(false) }
+
+    // Brief subtle badge ("FRONT" / "BACK") after a camera flip
+    LaunchedEffect(vm.cameraSwitchToken) {
+        if (vm.cameraSwitchToken > 0) {
+            showCameraFacingBadge = true
+            delay(700)
+            showCameraFacingBadge = false
+        }
+    }
 
     // Countdown pop animation + second tick haptics
     val countdownScale = remember { Animatable(1f) }
@@ -268,6 +295,7 @@ fun CameraScreen(vm: CameraViewModel) {
                 }
                 Lifecycle.Event.ON_PAUSE -> {
                     surfaceTextureRef = null
+                    rendererRef?.cancelCameraSwitch(vm.cameraSwitchToken)
                     vm.onStop()
                     glViewRef?.onPause()
                 }
@@ -311,11 +339,39 @@ fun CameraScreen(vm: CameraViewModel) {
     LaunchedEffect(rendererRef, bgArgb, cornerRadiusPx) {
         rendererRef?.setBackdropStyle(bgArgb, cornerRadiusPx)
     }
+    LaunchedEffect(camState, vm.cameraSwitchToken, vm.profile?.cameraId, rendererRef) {
+        val token = vm.cameraSwitchToken
+        if (token > 0 && vm.isSwitchingCamera) {
+            when (camState) {
+                is CameraController.State.Ready -> {
+                    if (camState.cameraId == vm.profile?.cameraId) {
+                        rendererRef?.onNewCameraSessionReady(token)
+                    }
+                }
+                is CameraController.State.Error -> {
+                    rendererRef?.cancelCameraSwitch(token)
+                }
+                else -> {}
+            }
+        }
+    }
 
     val currentZoom by rememberUpdatedState(vm.zoom)
     val currentActiveControl by rememberUpdatedState(activeControl)
     val currentRatio by rememberUpdatedState(vm.aspectRatio)
     val currentSourceAspect by rememberUpdatedState(sourceAspect)
+    val currentIsSwitching by rememberUpdatedState(vm.isSwitchingCamera)
+    val currentTriggerCameraSwitch by rememberUpdatedState { direction: Int ->
+        if (vm.canSwitchCamera && !vm.shutterBusy && !vm.isSwitchingCamera && !vm.isCountingDown) {
+            activeControl = null
+            focusPoint = null
+            val token = vm.switchCamera()
+            if (token != null) {
+                view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                rendererRef?.beginCameraSwitch(token, flipDirection = direction.toFloat())
+            }
+        }
+    }
 
     Column(
         modifier = Modifier
@@ -381,6 +437,7 @@ fun CameraScreen(vm: CameraViewModel) {
                                 vm.onSurfaceTexture(st)
                             },
                             requestRender = { runCatching { requestRender() } },
+                            onCameraSwitchFinished = { token -> vm.onCameraSwitchAnimationFinished(token) },
                         )
                         renderer.setTargetAspect(vm.aspectRatio.portraitAspect)
                         renderer.setSourceAspect(sourceAspect)
@@ -403,36 +460,74 @@ fun CameraScreen(vm: CameraViewModel) {
             val frameWidthDp = with(density) { frameW.toDp() }
             val frameHeightDp = with(density) { frameH.toDp() }
 
+            val swipeSwitchThresholdPx = with(density) { SWIPE_CAMERA_SWITCH_DP.dp.toPx() }
+
             Box(
                 modifier = Modifier
                     .size(width = frameWidthDp, height = frameHeightDp)
                     .clip(RoundedCornerShape(VIEWFINDER_CORNER_RADIUS_DP.dp))
-                    .pointerInput(profile) {
-                        if (profile != null) {
-                            detectTransformGestures { _, _, gestureZoom, _ ->
-                                if (currentActiveControl != ActiveControl.FILTER_GRID && abs(gestureZoom - 1f) > 0.004f) {
-                                    val next = (currentZoom * gestureZoom).coerceIn(profile.zoomMin, profile.zoomMax)
-                                    vm.updateZoom(next)
+                    .pointerInput(profile, vm.canSwitchCamera) {
+                        val touchSlopSq = viewConfiguration.touchSlop * viewConfiguration.touchSlop
+                        awaitEachGesture {
+                            val down = awaitFirstDown(requireUnconsumed = false)
+                            val startPos = down.position
+                            var maxPointers = 1
+                            var movedPastSlop = false
+                            var didZoom = false
+                            var didSwipeSwitch = false
+
+                            while (true) {
+                                val event = awaitPointerEvent()
+                                val pressed = event.changes.filter { it.pressed }
+                                if (pressed.size > maxPointers) maxPointers = pressed.size
+                                if (pressed.isEmpty()) break
+
+                                if (pressed.size >= 2) {
+                                    if (currentActiveControl != ActiveControl.FILTER_GRID && profile != null) {
+                                        val gestureZoom = event.calculateZoom()
+                                        if (abs(gestureZoom - 1f) > 0.004f) {
+                                            didZoom = true
+                                            val next = (currentZoom * gestureZoom).coerceIn(profile.zoomMin, profile.zoomMax)
+                                            vm.updateZoom(next)
+                                        }
+                                    }
+                                    event.changes.forEach { if (it.positionChanged()) it.consume() }
+                                } else if (maxPointers == 1 && !didSwipeSwitch) {
+                                    val change = pressed.first()
+                                    val dx = change.position.x - startPos.x
+                                    val dy = change.position.y - startPos.y
+                                    if (!movedPastSlop && (dx * dx + dy * dy) > touchSlopSq) {
+                                        movedPastSlop = true
+                                    }
+                                    val swipeDir = if (currentActiveControl != ActiveControl.FILTER_GRID) {
+                                        verticalCameraSwitchDirection(dx, dy, swipeSwitchThresholdPx)
+                                    } else {
+                                        0
+                                    }
+                                    if (swipeDir != 0) {
+                                        didSwipeSwitch = true
+                                        change.consume()
+                                        currentTriggerCameraSwitch(swipeDir)
+                                    }
                                 }
                             }
-                        }
-                    }
-                    .pointerInput(Unit) {
-                        detectTapGestures { offset ->
-                            if (currentActiveControl != null) {
-                                activeControl = null
-                            } else if (size.width > 0 && size.height > 0) {
-                                val nx = (offset.x / size.width).coerceIn(0f, 1f)
-                                val ny = (offset.y / size.height).coerceIn(0f, 1f)
-                                view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
-                                focusPoint = FocusPoint(nx, ny, System.currentTimeMillis())
-                                val (srcX, srcY) = mapViewfinderTapToSource(
-                                    normX = nx,
-                                    normY = ny,
-                                    viewAspect = currentRatio.portraitAspect,
-                                    sourceAspect = currentSourceAspect,
-                                )
-                                vm.focusAt(srcX, srcY)
+
+                            if (maxPointers == 1 && !movedPastSlop && !didZoom && !didSwipeSwitch) {
+                                if (currentActiveControl != null) {
+                                    activeControl = null
+                                } else if (!currentIsSwitching && size.width > 0 && size.height > 0) {
+                                    val nx = (startPos.x / size.width).coerceIn(0f, 1f)
+                                    val ny = (startPos.y / size.height).coerceIn(0f, 1f)
+                                    view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                                    focusPoint = FocusPoint(nx, ny, System.currentTimeMillis())
+                                    val (srcX, srcY) = mapViewfinderTapToSource(
+                                        normX = nx,
+                                        normY = ny,
+                                        viewAspect = currentRatio.portraitAspect,
+                                        sourceAspect = currentSourceAspect,
+                                    )
+                                    vm.focusAt(srcX, srcY)
+                                }
                             }
                         }
                     },
@@ -535,12 +630,43 @@ fun CameraScreen(vm: CameraViewModel) {
                     ) {
                         Text(
                             text = if (profile == null) {
-                                "No compatible back camera found on this device."
+                                "No compatible camera found on this device."
                             } else {
                                 "Film catalog unavailable. Please restart the app."
                             },
                             color = colors.danger,
                             fontSize = 14.sp,
+                        )
+                    }
+                }
+
+                // Brief frosted FRONT / BACK badge when switching cameras
+                androidx.compose.animation.AnimatedVisibility(
+                    visible = showCameraFacingBadge &&
+                        !vm.hasPendingFirstExposure &&
+                        activeControl != ActiveControl.FILTER_GRID,
+                    enter = fadeIn(tween(140)),
+                    exit = fadeOut(tween(240)),
+                    modifier = Modifier
+                        .align(Alignment.TopCenter)
+                        .padding(top = 12.dp),
+                ) {
+                    val badgeShape = RoundedCornerShape(14.dp)
+                    Box(
+                        modifier = Modifier
+                            .rotateInPlaceWithBounds(uiRotation)
+                            .clip(badgeShape)
+                            .background(Color.Black.copy(alpha = 0.52f))
+                            .border(1.dp, Color.White.copy(alpha = 0.22f), badgeShape)
+                            .padding(horizontal = 12.dp, vertical = 5.dp),
+                    ) {
+                        Text(
+                            text = if (vm.isFrontCamera) "FRONT" else "BACK",
+                            color = Color(0xFFF7F4EE),
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            fontFamily = FontFamily.Monospace,
+                            letterSpacing = 1.2.sp,
                         )
                     }
                 }

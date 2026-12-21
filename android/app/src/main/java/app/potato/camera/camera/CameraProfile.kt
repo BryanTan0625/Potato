@@ -13,9 +13,10 @@ data class LensInfo(
     val megapixels: Float get() = (maxResSize ?: maxSize)?.megapixels() ?: 0f
 }
 
-/** Everything Potato needs to know about the phone's back camera. Built once by [DeviceCapabilityProbe]. */
+/** Everything Potato needs to know about a phone camera (back or front). Built once by [DeviceCapabilityProbe]. */
 data class CameraProfile(
     val cameraId: String,
+    val isFrontFacing: Boolean = false,
     val isLogicalMultiCamera: Boolean,
     val sensorOrientation: Int,
     val hardwareLevel: String,

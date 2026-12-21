@@ -18,8 +18,10 @@ import java.nio.ByteOrder
 import java.nio.FloatBuffer
 import javax.microedition.khronos.egl.EGLConfig
 import javax.microedition.khronos.opengles.GL10
+import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.roundToInt
+import kotlin.math.sin
 
 /**
  * OpenGL ES 3.0 live film viewfinder renderer.
@@ -28,17 +30,36 @@ import kotlin.math.roundToInt
  * Phone sRGB -> de-process to scene light -> exposure vignette & halation ->
  * log2 encode -> Stage-1 RGBA16F 3D LUT (negative/slide dye densities) ->
  * per-layer density-dependent grain -> Stage-2 RGBA16F 3D LUT (dyes -> scan/print -> sRGB).
+ *
+ * Also drives a GPU-native 3D vertical flip + frosted blur transition when switching
+ * between back and front cameras, avoiding SurfaceView composition artifacts.
  */
 class FilmPreviewRenderer(
     private val onSurfaceTexture: (SurfaceTexture) -> Unit,
     private val requestRender: () -> Unit,
+    private val onCameraSwitchFinished: ((Int) -> Unit)? = null,
 ) : GLSurfaceView.Renderer {
+
+    private enum class SwitchPhase {
+        IDLE,
+        PENDING_CAPTURE,
+        FLIP_OUT,
+        HOLDING,
+        FLIP_IN,
+    }
 
     private val main = Handler(Looper.getMainLooper())
     private var program = 0
+    private var snapshotProgram = 0
     private var oesTex = 0
     private var lut1Tex = 0
     private var lut2Tex = 0
+    private var snapshotFbo = 0
+    private var snapshotTex = 0
+    private var snapshotW = 0
+    private var snapshotH = 0
+    private var hasValidSnapshot = false
+    private var hasDrawnInitialCameraFrame = false
     private var surfaceTexture: SurfaceTexture? = null
     private val texMatrix = FloatArray(16)
 
@@ -52,10 +73,24 @@ class FilmPreviewRenderer(
     @Volatile private var bgB = 0.047f
     @Volatile private var cornerRadiusPx = 0f
 
-    // Uniform locations
+    // Camera switch transition state (guarded by switchLock)
+    private val switchLock = Any()
+    private var switchPhase = SwitchPhase.IDLE
+    private var activeSwitchToken = 0
+    private var switchFlipDirection = 1f
+    private var sessionReadyToken = -1
+    private var newCameraFramesSinceReady = 0
+    private var phaseStartMs = 0L
+    private var holdStartMs = 0L
+    private var hasPendingSurfaceFrame = false
+
+    // Main film program uniform locations
     private var aPos = 0
     private var uTexMatrix = 0
     private var uCropScale = 0
+    private var uFlipAngle = 0
+    private var uFlipScale = 0
+    private var uTransitionBlur = 0
     private var uCamera = 0
     private var uLut1 = 0
     private var uLut2 = 0
@@ -77,6 +112,16 @@ class FilmPreviewRenderer(
     private var uTime = 0
     private var uCornerRadius = 0
     private var uBgColor = 0
+
+    // Snapshot present program uniform locations
+    private var snapAPos = 0
+    private var snapUFlipAngle = 0
+    private var snapUFlipScale = 0
+    private var snapUBlur = 0
+    private var snapUSnapshot = 0
+    private var snapUResolution = 0
+    private var snapUCornerRadius = 0
+    private var snapUBgColor = 0
 
     // Pending / active film LUT state
     @Volatile private var pendingLut: PreviewLut? = null
@@ -128,17 +173,71 @@ class FilmPreviewRenderer(
         }
     }
 
+    /**
+     * Begins a GPU-native vertical flip + frosted blur transition for camera switching.
+     * Captures the currently latched film-graded frame into an offscreen FBO and flips it
+     * in [flipDirection] (`+1f` for swipe-up, `-1f` for swipe-down) while Camera2 switches
+     * sensors, then flips in the live new camera once ready.
+     */
+    fun beginCameraSwitch(token: Int, flipDirection: Float = 1f) {
+        synchronized(switchLock) {
+            activeSwitchToken = token
+            switchFlipDirection = if (flipDirection < 0f) -1f else 1f
+            sessionReadyToken = -1
+            newCameraFramesSinceReady = 0
+            switchPhase = SwitchPhase.PENDING_CAPTURE
+        }
+        if (surfaceTexture != null) {
+            requestRender()
+        } else {
+            notifySwitchFinished(token)
+        }
+    }
+
+    /** Called once Camera2 reports `State.Ready` for the newly opened camera matching [token]. */
+    fun onNewCameraSessionReady(token: Int) {
+        var shouldRender = false
+        synchronized(switchLock) {
+            if (activeSwitchToken == token && switchPhase != SwitchPhase.IDLE) {
+                sessionReadyToken = token
+                newCameraFramesSinceReady = 0
+                shouldRender = true
+            }
+        }
+        if (shouldRender && surfaceTexture != null) {
+            requestRender()
+        }
+    }
+
+    /** Cancels an active transition (e.g., on camera error or lifecycle pause). */
+    fun cancelCameraSwitch(token: Int) {
+        var notify = false
+        synchronized(switchLock) {
+            if (activeSwitchToken == token && switchPhase != SwitchPhase.IDLE) {
+                switchPhase = SwitchPhase.IDLE
+                notify = true
+            }
+        }
+        if (notify) {
+            notifySwitchFinished(token)
+            if (surfaceTexture != null) requestRender()
+        }
+    }
+
+    private fun notifySwitchFinished(token: Int) {
+        onCameraSwitchFinished?.let { cb ->
+            main.post { cb(token) }
+        }
+    }
+
     override fun onSurfaceCreated(gl: GL10?, config: EGLConfig?) {
-        if (program != 0) {
-            GLES30.glDeleteProgram(program)
-            program = 0
+        deleteGlResources()
+        synchronized(switchLock) {
+            switchPhase = SwitchPhase.IDLE
+            hasPendingSurfaceFrame = false
         }
-        if (oesTex != 0 || lut1Tex != 0 || lut2Tex != 0) {
-            GLES30.glDeleteTextures(3, intArrayOf(oesTex, lut1Tex, lut2Tex), 0)
-            oesTex = 0
-            lut1Tex = 0
-            lut2Tex = 0
-        }
+        hasDrawnInitialCameraFrame = false
+
         program = runCatching { buildProgram(VERTEX, FRAGMENT) }
             .onFailure { Log.e("PotatoGL", "Film shader build failed; falling back to passthrough", it) }
             .getOrElse {
@@ -146,9 +245,16 @@ class FilmPreviewRenderer(
                     .onFailure { Log.e("PotatoGL", "Passthrough shader build failed", it) }
                     .getOrDefault(0)
             }
+        snapshotProgram = runCatching { buildProgram(SNAPSHOT_VERTEX, SNAPSHOT_FRAGMENT) }
+            .onFailure { Log.w("PotatoGL", "Snapshot transition shader build failed", it) }
+            .getOrDefault(0)
+
         aPos = if (program != 0) GLES30.glGetAttribLocation(program, "aPos") else -1
         uTexMatrix = if (program != 0) GLES30.glGetUniformLocation(program, "uTexMatrix") else -1
         uCropScale = if (program != 0) GLES30.glGetUniformLocation(program, "uCropScale") else -1
+        uFlipAngle = if (program != 0) GLES30.glGetUniformLocation(program, "uFlipAngle") else -1
+        uFlipScale = if (program != 0) GLES30.glGetUniformLocation(program, "uFlipScale") else -1
+        uTransitionBlur = if (program != 0) GLES30.glGetUniformLocation(program, "uTransitionBlur") else -1
         uCamera = if (program != 0) GLES30.glGetUniformLocation(program, "uCamera") else -1
         uLut1 = if (program != 0) GLES30.glGetUniformLocation(program, "uLut1") else -1
         uLut2 = if (program != 0) GLES30.glGetUniformLocation(program, "uLut2") else -1
@@ -170,6 +276,15 @@ class FilmPreviewRenderer(
         uTime = if (program != 0) GLES30.glGetUniformLocation(program, "uTime") else -1
         uCornerRadius = if (program != 0) GLES30.glGetUniformLocation(program, "uCornerRadius") else -1
         uBgColor = if (program != 0) GLES30.glGetUniformLocation(program, "uBgColor") else -1
+
+        snapAPos = if (snapshotProgram != 0) GLES30.glGetAttribLocation(snapshotProgram, "aPos") else -1
+        snapUFlipAngle = if (snapshotProgram != 0) GLES30.glGetUniformLocation(snapshotProgram, "uFlipAngle") else -1
+        snapUFlipScale = if (snapshotProgram != 0) GLES30.glGetUniformLocation(snapshotProgram, "uFlipScale") else -1
+        snapUBlur = if (snapshotProgram != 0) GLES30.glGetUniformLocation(snapshotProgram, "uBlur") else -1
+        snapUSnapshot = if (snapshotProgram != 0) GLES30.glGetUniformLocation(snapshotProgram, "uSnapshot") else -1
+        snapUResolution = if (snapshotProgram != 0) GLES30.glGetUniformLocation(snapshotProgram, "uResolution") else -1
+        snapUCornerRadius = if (snapshotProgram != 0) GLES30.glGetUniformLocation(snapshotProgram, "uCornerRadius") else -1
+        snapUBgColor = if (snapshotProgram != 0) GLES30.glGetUniformLocation(snapshotProgram, "uBgColor") else -1
 
         val tex = IntArray(3)
         GLES30.glGenTextures(3, tex, 0)
@@ -199,7 +314,15 @@ class FilmPreviewRenderer(
 
         surfaceTexture?.release()
         val st = SurfaceTexture(oesTex)
-        st.setOnFrameAvailableListener { requestRender() }
+        st.setOnFrameAvailableListener {
+            synchronized(switchLock) {
+                hasPendingSurfaceFrame = true
+                if (switchPhase != SwitchPhase.IDLE && sessionReadyToken == activeSwitchToken) {
+                    newCameraFramesSinceReady++
+                }
+            }
+            requestRender()
+        }
         surfaceTexture = st
         main.post { onSurfaceTexture(st) }
     }
@@ -213,12 +336,7 @@ class FilmPreviewRenderer(
     override fun onDrawFrame(gl: GL10?) {
         if (program == 0) return
         val st = surfaceTexture ?: return
-        try {
-            st.updateTexImage()
-        } catch (_: RuntimeException) {
-            return
-        }
-        st.getTransformMatrix(texMatrix)
+        val nowMs = SystemClock.uptimeMillis()
 
         pendingLut?.let { next ->
             pendingLut = null
@@ -228,68 +346,356 @@ class FilmPreviewRenderer(
             hasUploadedLut = true
         }
 
-        // Clear full surface to theme background so aspect-ratio margins blend seamlessly
-        GLES30.glViewport(0, 0, surfaceW, surfaceH)
-        GLES30.glClearColor(bgR, bgG, bgB, 1f)
-        GLES30.glClear(GLES30.GL_COLOR_BUFFER_BIT)
-
         val (fitW, fitH) = fitAspectRect(surfaceW.toFloat(), surfaceH.toFloat(), targetAspect)
         val vpW = fitW.roundToInt().coerceIn(1, surfaceW)
         val vpH = fitH.roundToInt().coerceIn(1, surfaceH)
         val vpX = (surfaceW - vpW) / 2
         val vpY = (surfaceH - vpH) / 2
-        GLES30.glViewport(vpX, vpY, vpW, vpH)
-
         val viewAspect = vpW.toFloat() / vpH.toFloat()
         val (cropX, cropY) = computeCenterCropScale(viewAspect, sourceAspect)
 
+        // Step 1: If a camera switch was just requested, snapshot the currently latched old camera frame
+        // BEFORE draining any incoming SurfaceTexture frames.
+        var shouldCaptureSnapshot = false
+        synchronized(switchLock) {
+            if (switchPhase == SwitchPhase.PENDING_CAPTURE) {
+                shouldCaptureSnapshot = true
+                switchPhase = SwitchPhase.FLIP_OUT
+                phaseStartMs = nowMs
+            }
+        }
+        if (shouldCaptureSnapshot) {
+            hasValidSnapshot = hasDrawnInitialCameraFrame && captureSnapshotToFbo(vpW, vpH, cropX, cropY)
+        }
+
+        // Step 2: Drain any queued SurfaceTexture frame so Camera2's BufferQueue never stalls.
+        val drainFrame: Boolean
+        synchronized(switchLock) {
+            drainFrame = hasPendingSurfaceFrame || !hasDrawnInitialCameraFrame
+            hasPendingSurfaceFrame = false
+        }
+        if (drainFrame) {
+            try {
+                st.updateTexImage()
+                st.getTransformMatrix(texMatrix)
+                hasDrawnInitialCameraFrame = true
+            } catch (_: RuntimeException) {
+                if (!hasDrawnInitialCameraFrame) return
+            }
+        }
+
+        // Step 3: Clear full surface to theme background so aspect-ratio margins & 3D flip edges blend seamlessly.
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
+        GLES30.glViewport(0, 0, surfaceW, surfaceH)
+        GLES30.glClearColor(bgR, bgG, bgB, 1f)
+        GLES30.glClear(GLES30.GL_COLOR_BUFFER_BIT)
+
+        // Step 4: Advance transition state machine and render either snapshot or live camera.
+        var finishedToken: Int? = null
+        var keepAnimating = false
+        val phase: SwitchPhase
+        val elapsedPhaseMs: Long
+        val holdElapsedMs: Long
+        val newFrameReady: Boolean
+        val curToken: Int
+        val flipDir: Float
+        synchronized(switchLock) {
+            curToken = activeSwitchToken
+            flipDir = switchFlipDirection
+            if (switchPhase == SwitchPhase.FLIP_OUT && nowMs - phaseStartMs >= FLIP_OUT_DURATION_MS) {
+                switchPhase = SwitchPhase.HOLDING
+                holdStartMs = nowMs
+            }
+            val ready = sessionReadyToken == activeSwitchToken && newCameraFramesSinceReady >= 1
+            if (switchPhase == SwitchPhase.HOLDING) {
+                if (ready) {
+                    switchPhase = SwitchPhase.FLIP_IN
+                    phaseStartMs = nowMs
+                } else if (nowMs - holdStartMs >= MAX_HOLD_TIMEOUT_MS) {
+                    switchPhase = SwitchPhase.IDLE
+                    finishedToken = activeSwitchToken
+                }
+            }
+            if (switchPhase == SwitchPhase.FLIP_IN && nowMs - phaseStartMs >= FLIP_IN_DURATION_MS) {
+                switchPhase = SwitchPhase.IDLE
+                finishedToken = activeSwitchToken
+            }
+            phase = switchPhase
+            elapsedPhaseMs = nowMs - phaseStartMs
+            holdElapsedMs = nowMs - holdStartMs
+            newFrameReady = ready
+        }
+
+        GLES30.glViewport(vpX, vpY, vpW, vpH)
+
+        when (phase) {
+            SwitchPhase.IDLE -> {
+                drawLiveFilmQuad(
+                    vpW = vpW,
+                    vpH = vpH,
+                    cropX = cropX,
+                    cropY = cropY,
+                    flipAngleRad = 0f,
+                    flipScale = 1f,
+                    transitionBlur = 0f,
+                    cornerRadius = cornerRadiusPx,
+                )
+            }
+            SwitchPhase.PENDING_CAPTURE, SwitchPhase.FLIP_OUT -> {
+                val t = (elapsedPhaseMs.toFloat() / FLIP_OUT_DURATION_MS.toFloat()).coerceIn(0f, 1f)
+                // Accelerate smoothly into the 90-degree midpoint while frosting out
+                val easedAngle = t * t
+                val angleRad = easedAngle * MAX_FLIP_ANGLE_RAD * flipDir
+                val scale = 1f - FLIP_SCALE_PULLBACK * sin(abs(angleRad))
+                val blur = 1f - (1f - t) * (1f - t)
+                if (hasValidSnapshot && snapshotProgram != 0) {
+                    drawSnapshotQuad(
+                        vpW = vpW,
+                        vpH = vpH,
+                        flipAngleRad = angleRad,
+                        flipScale = scale,
+                        blur = blur,
+                        cornerRadius = cornerRadiusPx,
+                    )
+                }
+                keepAnimating = true
+            }
+            SwitchPhase.HOLDING -> {
+                // Viewport sits cleanly edge-on in theme background while Camera2 finishes opening the new sensor.
+                // Keep requesting frames so the moment newFrameReady flips true we launch FLIP_IN immediately.
+                @Suppress("UNUSED_VARIABLE")
+                val _unusedHold = holdElapsedMs + (if (newFrameReady) 1 else 0) + curToken
+                keepAnimating = true
+            }
+            SwitchPhase.FLIP_IN -> {
+                val t = (elapsedPhaseMs.toFloat() / FLIP_IN_DURATION_MS.toFloat()).coerceIn(0f, 1f)
+                // Cubic ease-out so the live new camera glides smoothly from +/-88 deg into crisp focus
+                val inv = 1f - t
+                val eased = 1f - inv * inv * inv
+                val angleRad = -(1f - eased) * MAX_FLIP_ANGLE_RAD * flipDir
+                val scale = 1f - FLIP_SCALE_PULLBACK * sin(abs(angleRad))
+                val blur = (1f - eased) * (1f - eased)
+                drawLiveFilmQuad(
+                    vpW = vpW,
+                    vpH = vpH,
+                    cropX = cropX,
+                    cropY = cropY,
+                    flipAngleRad = angleRad,
+                    flipScale = scale,
+                    transitionBlur = blur,
+                    cornerRadius = cornerRadiusPx,
+                )
+                keepAnimating = true
+            }
+        }
+
+        finishedToken?.let { notifySwitchFinished(it) }
+        if (keepAnimating) {
+            requestRender()
+        }
+    }
+
+    private fun captureSnapshotToFbo(vpW: Int, vpH: Int, cropX: Float, cropY: Float): Boolean {
+        val targetW = (vpW / 2).coerceIn(256, 720)
+        val targetH = (vpH / 2).coerceIn(256, 960)
+        if (!ensureSnapshotFbo(targetW, targetH)) return false
+
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, snapshotFbo)
+        GLES30.glViewport(0, 0, snapshotW, snapshotH)
+        GLES30.glClearColor(bgR, bgG, bgB, 1f)
+        GLES30.glClear(GLES30.GL_COLOR_BUFFER_BIT)
+        drawLiveFilmQuad(
+            vpW = snapshotW,
+            vpH = snapshotH,
+            cropX = cropX,
+            cropY = cropY,
+            flipAngleRad = 0f,
+            flipScale = 1f,
+            transitionBlur = 0f,
+            cornerRadius = 0f,
+        )
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
+        return true
+    }
+
+    private fun ensureSnapshotFbo(width: Int, height: Int): Boolean {
+        if (snapshotFbo != 0 && snapshotTex != 0 && snapshotW == width && snapshotH == height) {
+            return true
+        }
+        if (snapshotFbo != 0) {
+            GLES30.glDeleteFramebuffers(1, intArrayOf(snapshotFbo), 0)
+            snapshotFbo = 0
+        }
+        if (snapshotTex != 0) {
+            GLES30.glDeleteTextures(1, intArrayOf(snapshotTex), 0)
+            snapshotTex = 0
+        }
+
+        val texIds = IntArray(1)
+        GLES30.glGenTextures(1, texIds, 0)
+        snapshotTex = texIds[0]
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, snapshotTex)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_LINEAR)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_LINEAR)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_S, GLES30.GL_CLAMP_TO_EDGE)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_T, GLES30.GL_CLAMP_TO_EDGE)
+        GLES30.glTexImage2D(
+            GLES30.GL_TEXTURE_2D,
+            0,
+            GLES30.GL_RGBA8,
+            width,
+            height,
+            0,
+            GLES30.GL_RGBA,
+            GLES30.GL_UNSIGNED_BYTE,
+            null,
+        )
+
+        val fboIds = IntArray(1)
+        GLES30.glGenFramebuffers(1, fboIds, 0)
+        snapshotFbo = fboIds[0]
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, snapshotFbo)
+        GLES30.glFramebufferTexture2D(
+            GLES30.GL_FRAMEBUFFER,
+            GLES30.GL_COLOR_ATTACHMENT0,
+            GLES30.GL_TEXTURE_2D,
+            snapshotTex,
+            0,
+        )
+        val status = GLES30.glCheckFramebufferStatus(GLES30.GL_FRAMEBUFFER)
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
+        if (status != GLES30.GL_FRAMEBUFFER_COMPLETE) {
+            Log.w("PotatoGL", "Snapshot FBO incomplete: $status")
+            GLES30.glDeleteFramebuffers(1, intArrayOf(snapshotFbo), 0)
+            GLES30.glDeleteTextures(1, intArrayOf(snapshotTex), 0)
+            snapshotFbo = 0
+            snapshotTex = 0
+            snapshotW = 0
+            snapshotH = 0
+            return false
+        }
+        snapshotW = width
+        snapshotH = height
+        return true
+    }
+
+    private fun drawLiveFilmQuad(
+        vpW: Int,
+        vpH: Int,
+        cropX: Float,
+        cropY: Float,
+        flipAngleRad: Float,
+        flipScale: Float,
+        transitionBlur: Float,
+        cornerRadius: Float,
+    ) {
         GLES30.glUseProgram(program)
 
         GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
         GLES30.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, oesTex)
-        GLES30.glUniform1i(uCamera, 0)
+        if (uCamera >= 0) GLES30.glUniform1i(uCamera, 0)
 
         GLES30.glActiveTexture(GLES30.GL_TEXTURE1)
         GLES30.glBindTexture(GLES30.GL_TEXTURE_3D, lut1Tex)
-        GLES30.glUniform1i(uLut1, 1)
+        if (uLut1 >= 0) GLES30.glUniform1i(uLut1, 1)
 
         GLES30.glActiveTexture(GLES30.GL_TEXTURE2)
         GLES30.glBindTexture(GLES30.GL_TEXTURE_3D, lut2Tex)
-        GLES30.glUniform1i(uLut2, 2)
+        if (uLut2 >= 0) GLES30.glUniform1i(uLut2, 2)
 
-        GLES30.glUniformMatrix4fv(uTexMatrix, 1, false, texMatrix, 0)
-        GLES30.glUniform2f(uCropScale, cropX, cropY)
-        GLES30.glUniform2f(uResolution, vpW.toFloat(), vpH.toFloat())
-        GLES30.glUniform1f(uCornerRadius, cornerRadiusPx)
-        GLES30.glUniform3f(uBgColor, bgR, bgG, bgB)
+        if (uTexMatrix >= 0) GLES30.glUniformMatrix4fv(uTexMatrix, 1, false, texMatrix, 0)
+        if (uCropScale >= 0) GLES30.glUniform2f(uCropScale, cropX, cropY)
+        if (uFlipAngle >= 0) GLES30.glUniform1f(uFlipAngle, flipAngleRad)
+        if (uFlipScale >= 0) GLES30.glUniform1f(uFlipScale, flipScale)
+        if (uTransitionBlur >= 0) GLES30.glUniform1f(uTransitionBlur, transitionBlur)
+        if (uResolution >= 0) GLES30.glUniform2f(uResolution, vpW.toFloat(), vpH.toFloat())
+        if (uCornerRadius >= 0) GLES30.glUniform1f(uCornerRadius, cornerRadius)
+        if (uBgColor >= 0) GLES30.glUniform3f(uBgColor, bgR, bgG, bgB)
         // Quantize time to ~24 fps steps for authentic analog grain cadence
         val frameTick = ((SystemClock.uptimeMillis() / 42L) % 1024L).toFloat()
-        GLES30.glUniform1f(uTime, frameTick)
+        if (uTime >= 0) GLES30.glUniform1f(uTime, frameTick)
 
         val lut = activeLut
         if (hasUploadedLut && lut != null) {
-            GLES30.glUniform1i(uHasLut, 1)
-            GLES30.glUniform1f(uLutSize, lut.size.toFloat())
-            GLES30.glUniform1f(uLogMin, lut.logMin)
-            GLES30.glUniform1f(uLogMax, lut.logMax)
-            GLES30.glUniform1i(uMonochrome, if (lut.monochrome) 1 else 0)
-            GLES30.glUniform1f(uHalationAmount, lut.halationAmount)
-            GLES30.glUniform1f(uHalationThreshold, lut.halationThreshold)
-            GLES30.glUniform1f(uHalationRadius, lut.halationRadius)
-            GLES30.glUniform3f(uHalationTint, lut.halationTintR, lut.halationTintG, lut.halationTintB)
-            GLES30.glUniform1f(uVignette, lut.vignetteAmount)
-            GLES30.glUniform1f(uGrainSize, lut.grainSize)
-            GLES30.glUniform3f(uGrainLayer, lut.grainLayerR, lut.grainLayerG, lut.grainLayerB)
-            GLES30.glUniform3f(uGrainAmp, lut.grainAmpR, lut.grainAmpG, lut.grainAmpB)
-            GLES30.glUniform1f(uGrainShared, lut.grainShared)
-        } else {
+            if (uHasLut >= 0) GLES30.glUniform1i(uHasLut, 1)
+            if (uLutSize >= 0) GLES30.glUniform1f(uLutSize, lut.size.toFloat())
+            if (uLogMin >= 0) GLES30.glUniform1f(uLogMin, lut.logMin)
+            if (uLogMax >= 0) GLES30.glUniform1f(uLogMax, lut.logMax)
+            if (uMonochrome >= 0) GLES30.glUniform1i(uMonochrome, if (lut.monochrome) 1 else 0)
+            if (uHalationAmount >= 0) GLES30.glUniform1f(uHalationAmount, lut.halationAmount)
+            if (uHalationThreshold >= 0) GLES30.glUniform1f(uHalationThreshold, lut.halationThreshold)
+            if (uHalationRadius >= 0) GLES30.glUniform1f(uHalationRadius, lut.halationRadius)
+            if (uHalationTint >= 0) GLES30.glUniform3f(uHalationTint, lut.halationTintR, lut.halationTintG, lut.halationTintB)
+            if (uVignette >= 0) GLES30.glUniform1f(uVignette, lut.vignetteAmount)
+            if (uGrainSize >= 0) GLES30.glUniform1f(uGrainSize, lut.grainSize)
+            if (uGrainLayer >= 0) GLES30.glUniform3f(uGrainLayer, lut.grainLayerR, lut.grainLayerG, lut.grainLayerB)
+            if (uGrainAmp >= 0) GLES30.glUniform3f(uGrainAmp, lut.grainAmpR, lut.grainAmpG, lut.grainAmpB)
+            if (uGrainShared >= 0) GLES30.glUniform1f(uGrainShared, lut.grainShared)
+        } else if (uHasLut >= 0) {
             GLES30.glUniform1i(uHasLut, 0)
         }
 
-        GLES30.glEnableVertexAttribArray(aPos)
-        GLES30.glVertexAttribPointer(aPos, 2, GLES30.GL_FLOAT, false, 0, quad)
-        GLES30.glDrawArrays(GLES30.GL_TRIANGLE_STRIP, 0, 4)
-        GLES30.glDisableVertexAttribArray(aPos)
+        if (aPos >= 0) {
+            GLES30.glEnableVertexAttribArray(aPos)
+            GLES30.glVertexAttribPointer(aPos, 2, GLES30.GL_FLOAT, false, 0, quad)
+            GLES30.glDrawArrays(GLES30.GL_TRIANGLE_STRIP, 0, 4)
+            GLES30.glDisableVertexAttribArray(aPos)
+        }
+    }
+
+    private fun drawSnapshotQuad(
+        vpW: Int,
+        vpH: Int,
+        flipAngleRad: Float,
+        flipScale: Float,
+        blur: Float,
+        cornerRadius: Float,
+    ) {
+        GLES30.glUseProgram(snapshotProgram)
+        GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, snapshotTex)
+        if (snapUSnapshot >= 0) GLES30.glUniform1i(snapUSnapshot, 0)
+        if (snapUFlipAngle >= 0) GLES30.glUniform1f(snapUFlipAngle, flipAngleRad)
+        if (snapUFlipScale >= 0) GLES30.glUniform1f(snapUFlipScale, flipScale)
+        if (snapUBlur >= 0) GLES30.glUniform1f(snapUBlur, blur)
+        if (snapUResolution >= 0) GLES30.glUniform2f(snapUResolution, vpW.toFloat(), vpH.toFloat())
+        if (snapUCornerRadius >= 0) GLES30.glUniform1f(snapUCornerRadius, cornerRadius)
+        if (snapUBgColor >= 0) GLES30.glUniform3f(snapUBgColor, bgR, bgG, bgB)
+
+        if (snapAPos >= 0) {
+            GLES30.glEnableVertexAttribArray(snapAPos)
+            GLES30.glVertexAttribPointer(snapAPos, 2, GLES30.GL_FLOAT, false, 0, quad)
+            GLES30.glDrawArrays(GLES30.GL_TRIANGLE_STRIP, 0, 4)
+            GLES30.glDisableVertexAttribArray(snapAPos)
+        }
+    }
+
+    private fun deleteGlResources() {
+        if (program != 0) {
+            runCatching { GLES30.glDeleteProgram(program) }
+            program = 0
+        }
+        if (snapshotProgram != 0) {
+            runCatching { GLES30.glDeleteProgram(snapshotProgram) }
+            snapshotProgram = 0
+        }
+        if (snapshotFbo != 0) {
+            runCatching { GLES30.glDeleteFramebuffers(1, intArrayOf(snapshotFbo), 0) }
+            snapshotFbo = 0
+        }
+        if (snapshotTex != 0) {
+            runCatching { GLES30.glDeleteTextures(1, intArrayOf(snapshotTex), 0) }
+            snapshotTex = 0
+        }
+        snapshotW = 0
+        snapshotH = 0
+        hasValidSnapshot = false
+        if (oesTex != 0 || lut1Tex != 0 || lut2Tex != 0) {
+            runCatching { GLES30.glDeleteTextures(3, intArrayOf(oesTex, lut1Tex, lut2Tex), 0) }
+            oesTex = 0
+            lut1Tex = 0
+            lut2Tex = 0
+        }
     }
 
     private fun uploadLut3D(texId: Int, dim: Int, rgba16fBytes: ByteArray) {
@@ -315,20 +721,16 @@ class FilmPreviewRenderer(
         )
     }
 
-    /** Releases EGL textures, shader program, SurfaceTexture, and LUT staging buffer on GL thread. */
+    /** Releases EGL textures, shader programs, FBO, SurfaceTexture, and LUT staging buffer on GL thread. */
     fun release() {
+        synchronized(switchLock) {
+            switchPhase = SwitchPhase.IDLE
+            hasPendingSurfaceFrame = false
+        }
+        hasDrawnInitialCameraFrame = false
         runCatching { surfaceTexture?.release() }
         surfaceTexture = null
-        if (program != 0) {
-            runCatching { GLES30.glDeleteProgram(program) }
-            program = 0
-        }
-        if (oesTex != 0 || lut1Tex != 0 || lut2Tex != 0) {
-            runCatching { GLES30.glDeleteTextures(3, intArrayOf(oesTex, lut1Tex, lut2Tex), 0) }
-            oesTex = 0
-            lut1Tex = 0
-            lut2Tex = 0
-        }
+        deleteGlResources()
         lutUploadBuffer = null
         hasUploadedLut = false
     }
@@ -369,10 +771,18 @@ class FilmPreviewRenderer(
     }
 
     companion object {
+        private const val FLIP_OUT_DURATION_MS = 105L
+        private const val FLIP_IN_DURATION_MS = 145L
+        private const val MAX_HOLD_TIMEOUT_MS = 1800L
+        private const val MAX_FLIP_ANGLE_RAD = (88.0 * PI / 180.0).toFloat()
+        private const val FLIP_SCALE_PULLBACK = 0.24f
+
         private const val VERTEX = """#version 300 es
 in vec2 aPos;
 uniform mat4 uTexMatrix;
 uniform vec2 uCropScale;
+uniform float uFlipAngle;
+uniform float uFlipScale;
 out vec2 vCamUv;
 out vec2 vScreenUv;
 void main() {
@@ -380,7 +790,13 @@ void main() {
     vScreenUv = uv;
     vec2 croppedUv = (uv - 0.5) * uCropScale + 0.5;
     vCamUv = (uTexMatrix * vec4(croppedUv, 0.0, 1.0)).xy;
-    gl_Position = vec4(aPos, 0.0, 1.0);
+    vec2 p = aPos * uFlipScale;
+    float c = cos(uFlipAngle);
+    float s = sin(uFlipAngle);
+    const float persp = 3.5;
+    float y = p.y * c;
+    float w = persp + p.y * s;
+    gl_Position = vec4(p.x * persp, y * persp, 0.0, w);
 }"""
 
         private const val FRAGMENT = """#version 300 es
@@ -393,6 +809,7 @@ uniform sampler3D uLut1;
 uniform sampler3D uLut2;
 uniform mat4 uTexMatrix;
 uniform vec2 uCropScale;
+uniform float uTransitionBlur;
 uniform int uHasLut;
 uniform float uLutSize;
 uniform float uLogMin;
@@ -519,10 +936,32 @@ vec3 applyRoundedCorners(vec3 rgb) {
     return rgb;
 }
 
+vec3 sampleCameraRgb() {
+    if (uTransitionBlur <= 0.001) {
+        return texture(uCamera, vCamUv).rgb;
+    }
+    float radius = uTransitionBlur * 0.020;
+    vec2 dx = (uTexMatrix * vec4(radius * uCropScale.x, 0.0, 0.0, 0.0)).xy;
+    vec2 dy = (uTexMatrix * vec4(0.0, radius * uCropScale.y, 0.0, 0.0)).xy;
+    vec3 sum = texture(uCamera, clamp(vCamUv, 0.001, 0.999)).rgb * 0.24;
+    sum += texture(uCamera, clamp(vCamUv + dx, 0.001, 0.999)).rgb * 0.11;
+    sum += texture(uCamera, clamp(vCamUv - dx, 0.001, 0.999)).rgb * 0.11;
+    sum += texture(uCamera, clamp(vCamUv + dy, 0.001, 0.999)).rgb * 0.11;
+    sum += texture(uCamera, clamp(vCamUv - dy, 0.001, 0.999)).rgb * 0.11;
+    vec2 d1 = (dx + dy) * 0.72;
+    vec2 d2 = (dx - dy) * 0.72;
+    sum += texture(uCamera, clamp(vCamUv + d1, 0.001, 0.999)).rgb * 0.08;
+    sum += texture(uCamera, clamp(vCamUv - d1, 0.001, 0.999)).rgb * 0.08;
+    sum += texture(uCamera, clamp(vCamUv + d2, 0.001, 0.999)).rgb * 0.08;
+    sum += texture(uCamera, clamp(vCamUv - d2, 0.001, 0.999)).rgb * 0.08;
+    return sum;
+}
+
 void main() {
-    vec3 camSrgb = texture(uCamera, vCamUv).rgb;
+    vec3 camSrgb = sampleCameraRgb();
     if (uHasLut == 0) {
-        fragColor = vec4(applyRoundedCorners(camSrgb), 1.0);
+        vec3 outRgb = mix(camSrgb, camSrgb * 0.78, uTransitionBlur * 0.45);
+        fragColor = vec4(applyRoundedCorners(outRgb), 1.0);
         return;
     }
 
@@ -584,8 +1023,75 @@ void main() {
     }
 
     // 6. Stage-2 LUT (dye spectra -> scan / print / light-box -> display sRGB)
-    vec3 srgb = sampleTetra(uLut2, dn, uLutSize);
-    fragColor = vec4(applyRoundedCorners(clamp(srgb, 0.0, 1.0)), 1.0);
+    vec3 srgb = clamp(sampleTetra(uLut2, dn, uLutSize), 0.0, 1.0);
+    if (uTransitionBlur > 0.001) {
+        srgb = mix(srgb, srgb * 0.80, uTransitionBlur * 0.45);
+    }
+    fragColor = vec4(applyRoundedCorners(srgb), 1.0);
+}"""
+
+        private const val SNAPSHOT_VERTEX = """#version 300 es
+in vec2 aPos;
+uniform float uFlipAngle;
+uniform float uFlipScale;
+out vec2 vScreenUv;
+void main() {
+    vScreenUv = aPos * 0.5 + 0.5;
+    vec2 p = aPos * uFlipScale;
+    float c = cos(uFlipAngle);
+    float s = sin(uFlipAngle);
+    const float persp = 3.5;
+    float y = p.y * c;
+    float w = persp + p.y * s;
+    gl_Position = vec4(p.x * persp, y * persp, 0.0, w);
+}"""
+
+        private const val SNAPSHOT_FRAGMENT = """#version 300 es
+precision highp float;
+uniform sampler2D uSnapshot;
+uniform float uBlur;
+uniform vec2 uResolution;
+uniform float uCornerRadius;
+uniform vec3 uBgColor;
+in vec2 vScreenUv;
+out vec4 fragColor;
+
+vec3 applyRoundedCorners(vec3 rgb) {
+    if (uCornerRadius > 0.5) {
+        vec2 halfSize = uResolution * 0.5;
+        vec2 p = abs((vScreenUv - 0.5) * uResolution) - (halfSize - vec2(uCornerRadius));
+        if (p.x > 0.0 && p.y > 0.0) {
+            float dist = length(p) - uCornerRadius;
+            float mask = 1.0 - smoothstep(-0.75, 0.75, dist);
+            return mix(uBgColor, rgb, mask);
+        }
+    }
+    return rgb;
+}
+
+void main() {
+    float r = uBlur * 0.022;
+    vec2 aspect = vec2(max(uResolution.y, 1.0) / max(uResolution.x, 1.0), 1.0);
+    vec2 dx = vec2(r * aspect.x, 0.0);
+    vec2 dy = vec2(0.0, r * aspect.y);
+    vec3 col;
+    if (uBlur <= 0.001) {
+        col = texture(uSnapshot, vScreenUv).rgb;
+    } else {
+        col = texture(uSnapshot, clamp(vScreenUv, 0.002, 0.998)).rgb * 0.24;
+        col += texture(uSnapshot, clamp(vScreenUv + dx, 0.002, 0.998)).rgb * 0.11;
+        col += texture(uSnapshot, clamp(vScreenUv - dx, 0.002, 0.998)).rgb * 0.11;
+        col += texture(uSnapshot, clamp(vScreenUv + dy, 0.002, 0.998)).rgb * 0.11;
+        col += texture(uSnapshot, clamp(vScreenUv - dy, 0.002, 0.998)).rgb * 0.11;
+        vec2 d1 = (dx + dy) * 0.72;
+        vec2 d2 = (dx - dy) * 0.72;
+        col += texture(uSnapshot, clamp(vScreenUv + d1, 0.002, 0.998)).rgb * 0.08;
+        col += texture(uSnapshot, clamp(vScreenUv - d1, 0.002, 0.998)).rgb * 0.08;
+        col += texture(uSnapshot, clamp(vScreenUv + d2, 0.002, 0.998)).rgb * 0.08;
+        col += texture(uSnapshot, clamp(vScreenUv - d2, 0.002, 0.998)).rgb * 0.08;
+        col = mix(col, col * 0.72, uBlur * 0.55);
+    }
+    fragColor = vec4(applyRoundedCorners(col), 1.0);
 }"""
 
         private const val FRAGMENT_PASSTHROUGH = """#version 300 es

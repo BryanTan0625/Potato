@@ -44,14 +44,23 @@ class CapturedImage(
  * Owns the Camera2 device and session. All camera state lives on a dedicated handler thread;
  * public methods are thread-safe and post work to it.
  */
-class CameraController(context: Context, val profile: CameraProfile) {
+class CameraController(context: Context, initialProfile: CameraProfile) {
 
     sealed interface State {
         data object Closed : State
         data object Opening : State
-        data class Ready(val config: CaptureConfig, val previewSize: Size) : State
+        data class Ready(
+            val config: CaptureConfig,
+            val previewSize: Size,
+            val cameraId: String,
+            val isFrontFacing: Boolean,
+        ) : State
         data class Error(val message: String) : State
     }
+
+    @Volatile
+    var profile: CameraProfile = initialProfile
+        private set
 
     private val _state = MutableStateFlow<State>(State.Closed)
     val state: StateFlow<State> = _state.asStateFlow()
@@ -68,6 +77,7 @@ class CameraController(context: Context, val profile: CameraProfile) {
     private var surfaceTexture: SurfaceTexture? = null
     private var previewSurface: Surface? = null
     private var config: CaptureConfig? = null
+    private var deviceGeneration = 0
     private var sessionGeneration = 0
     private var jpegRBroken = false
     private var wantOpen = false
@@ -153,6 +163,43 @@ class CameraController(context: Context, val profile: CameraProfile) {
     }
 
     /**
+     * Switches the active Camera2 device to [newProfile] on the camera thread while preserving
+     * the existing preview [SurfaceTexture] and [Surface] for a glitch-free handoff.
+     */
+    fun switchProfile(
+        newProfile: CameraProfile,
+        initialZoom: Float,
+        initialEv: Float,
+        initialFlashMode: FlashMode,
+    ) {
+        handler.post {
+            val targetZoom = initialZoom.coerceIn(newProfile.zoomMin, newProfile.zoomMax)
+            val targetEv = initialEv.coerceIn(newProfile.evMin, newProfile.evMax)
+            val targetFlash = if (newProfile.flashAvailable) initialFlashMode else FlashMode.OFF
+
+            if (profile.cameraId == newProfile.cameraId) {
+                profile = newProfile
+                zoom = targetZoom
+                ev = targetEv
+                flashMode = targetFlash
+                updatePreview()
+                return@post
+            }
+
+            val shouldReopen = wantOpen && surfaceTexture != null
+            closeInternal(nextState = if (shouldReopen) State.Opening else State.Closed)
+            profile = newProfile
+            jpegRBroken = false
+            zoom = targetZoom
+            ev = targetEv
+            flashMode = targetFlash
+            if (shouldReopen) {
+                openInternal()
+            }
+        }
+    }
+
+    /**
      * Triggers tap-to-focus & spot/region AE metering at normalized portrait viewfinder coordinates `[0..1]`.
      */
     fun focusAndMeterAt(normX: Float, normY: Float) {
@@ -230,16 +277,23 @@ class CameraController(context: Context, val profile: CameraProfile) {
 
     @SuppressLint("MissingPermission") // permission is checked by MainActivity before the camera screen shows
     private fun openInternal() {
+        val openGen = ++deviceGeneration
+        val activeProfile = profile
         _state.value = State.Opening
         try {
-            manager.openCamera(profile.cameraId, executor, object : CameraDevice.StateCallback() {
+            manager.openCamera(activeProfile.cameraId, executor, object : CameraDevice.StateCallback() {
                 override fun onOpened(camera: CameraDevice) {
+                    if (openGen != deviceGeneration || !wantOpen) {
+                        camera.close()
+                        return
+                    }
                     device = camera
-                    if (!wantOpen) closeInternal() else createSessionInternal()
+                    createSessionInternal()
                 }
 
                 override fun onDisconnected(camera: CameraDevice) {
                     camera.close()
+                    if (openGen != deviceGeneration) return
                     if (device === camera) device = null
                     closeSessionInternal()
                     _state.value = State.Error("Camera is being used by another app")
@@ -247,15 +301,20 @@ class CameraController(context: Context, val profile: CameraProfile) {
 
                 override fun onError(camera: CameraDevice, error: Int) {
                     camera.close()
+                    if (openGen != deviceGeneration) return
                     if (device === camera) device = null
                     closeSessionInternal()
                     _state.value = State.Error("Camera error ($error)")
                 }
             })
         } catch (e: CameraAccessException) {
-            _state.value = State.Error("Cannot open camera: ${e.message}")
+            if (openGen == deviceGeneration) {
+                _state.value = State.Error("Cannot open camera: ${e.message}")
+            }
         } catch (e: SecurityException) {
-            _state.value = State.Error("Camera permission missing")
+            if (openGen == deviceGeneration) {
+                _state.value = State.Error("Camera permission missing")
+            }
         }
     }
 
@@ -280,6 +339,7 @@ class CameraController(context: Context, val profile: CameraProfile) {
         }
 
         val generation = ++sessionGeneration
+        val sessionProfile = profile
         val sessionConfig = SessionConfiguration(
             SessionConfiguration.SESSION_REGULAR,
             listOf(previewOut, stillOut),
@@ -291,7 +351,12 @@ class CameraController(context: Context, val profile: CameraProfile) {
                     }
                     session = s
                     config = cfg
-                    _state.value = State.Ready(cfg, previewSize)
+                    _state.value = State.Ready(
+                        config = cfg,
+                        previewSize = previewSize,
+                        cameraId = sessionProfile.cameraId,
+                        isFrontFacing = sessionProfile.isFrontFacing,
+                    )
                     updatePreview()
                 }
 
@@ -380,13 +445,12 @@ class CameraController(context: Context, val profile: CameraProfile) {
     }
 
     private fun buildMeteringRect(viewX: Float, viewY: Float): MeteringRectangle {
-        // Transform portrait screen [0..1] -> active sensor array coordinates
-        val (su, sv) = when (profile.sensorOrientation) {
-            90 -> viewY to (1f - viewX)
-            270 -> (1f - viewY) to viewX
-            180 -> (1f - viewX) to (1f - viewY)
-            else -> viewX to viewY
-        }
+        val (su, sv) = mapViewToSensorCoords(
+            viewX = viewX,
+            viewY = viewY,
+            sensorOrientation = profile.sensorOrientation,
+            isFrontFacing = profile.isFrontFacing,
+        )
         val visible = cropRegion(zoom)
         val cx = (visible.left + su * visible.width()).toInt()
         val cy = (visible.top + sv * visible.height()).toInt()
@@ -556,7 +620,10 @@ class CameraController(context: Context, val profile: CameraProfile) {
                 b.set(CaptureRequest.SENSOR_PIXEL_MODE, CameraMetadata.SENSOR_PIXEL_MODE_MAXIMUM_RESOLUTION)
             }
             b.set(CaptureRequest.CONTROL_CAPTURE_INTENT, CameraMetadata.CONTROL_CAPTURE_INTENT_STILL_CAPTURE)
-            b.set(CaptureRequest.JPEG_ORIENTATION, (profile.sensorOrientation + deviceOrientation) % 360)
+            b.set(
+                CaptureRequest.JPEG_ORIENTATION,
+                jpegOrientation(profile.sensorOrientation, deviceOrientation, profile.isFrontFacing),
+            )
             b.set(CaptureRequest.JPEG_QUALITY, 100.toByte())
             s.capture(b.build(), object : CameraCaptureSession.CaptureCallback() {
                 override fun onCaptureStarted(
@@ -696,12 +763,55 @@ class CameraController(context: Context, val profile: CameraProfile) {
         config = null
     }
 
-    private fun closeInternal() {
+    private fun closeInternal(nextState: State = State.Closed) {
+        deviceGeneration++
         closeSessionInternal()
         device?.close()
         device = null
-        if (_state.value !is State.Error) _state.value = State.Closed
+        if (_state.value !is State.Error || nextState is State.Opening) {
+            _state.value = nextState
+        }
     }
 
-    companion object { private const val TAG = "PotatoCamera" }
+    companion object {
+        private const val TAG = "PotatoCamera"
+
+        /**
+         * Computes Android Camera2 `JPEG_ORIENTATION` for both back and front cameras.
+         * - Back camera: `(sensorOrientation + deviceOrientation) % 360`
+         * - Front camera: `(sensorOrientation - deviceOrientation + 360) % 360`
+         */
+        fun jpegOrientation(
+            sensorOrientation: Int,
+            deviceOrientation: Int,
+            isFrontFacing: Boolean,
+        ): Int {
+            val dev = ((deviceOrientation % 360) + 360) % 360
+            val sensor = ((sensorOrientation % 360) + 360) % 360
+            return if (isFrontFacing) {
+                (sensor - dev + 360) % 360
+            } else {
+                (sensor + dev) % 360
+            }
+        }
+
+        /**
+         * Maps normalized portrait viewfinder coordinates `[0..1]` to sensor active-array
+         * coordinates `[0..1]`, accounting for horizontal mirroring of front-facing previews.
+         */
+        fun mapViewToSensorCoords(
+            viewX: Float,
+            viewY: Float,
+            sensorOrientation: Int,
+            isFrontFacing: Boolean,
+        ): Pair<Float, Float> {
+            val effectiveX = if (isFrontFacing) 1f - viewX else viewX
+            return when (((sensorOrientation % 360) + 360) % 360) {
+                90 -> viewY to (1f - effectiveX)
+                270 -> (1f - viewY) to effectiveX
+                180 -> (1f - effectiveX) to (1f - viewY)
+                else -> effectiveX to viewY
+            }
+        }
+    }
 }
