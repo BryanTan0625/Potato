@@ -98,16 +98,21 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import app.potato.camera.CameraViewModel
 import app.potato.camera.camera.CameraController
+import app.potato.camera.camera.CaptureMode
 import app.potato.camera.camera.FlashMode
 import app.potato.camera.camera.PhotoRatio
 import app.potato.camera.camera.aspect
 import app.potato.camera.camera.fitAspectRect
 import app.potato.camera.camera.mapViewfinderTapToSource
 import app.potato.camera.preview.FilmPreviewRenderer
+import app.potato.camera.preview.RecordableEglConfigChooser
+import app.potato.camera.ui.components.CaptureModeIcon
 import app.potato.camera.ui.components.FILTER_SCRUB_STEP_DP
 import app.potato.camera.ui.components.FilmBoxArt
 import app.potato.camera.ui.components.FilmGridOverlay
 import app.potato.camera.ui.components.FilmPickerStrip
+import app.potato.camera.ui.components.MODE_SCRUB_STEP_DP
+import app.potato.camera.ui.components.ModePickerStrip
 import app.potato.camera.ui.components.RATIO_SCRUB_STEP_DP
 import app.potato.camera.ui.components.RULER_FULL_RANGE_DP
 import app.potato.camera.ui.components.RatioPickerStrip
@@ -124,7 +129,7 @@ import uniffi.potato_core.FilmInfo
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
-private enum class ActiveControl { FILTER_GRID, FILTER_STRIP, TIMER, EV, ZOOM, RATIO }
+private enum class ActiveControl { MODE, FILTER_GRID, FILTER_STRIP, TIMER, EV, ZOOM, RATIO }
 
 private const val PILL_HOLD_ENGAGE_MS = 200L
 private const val LIVE_VIEW_WIDTH_FRACTION = 0.92f
@@ -202,9 +207,30 @@ fun CameraScreen(vm: CameraViewModel) {
     }
     var showSettings by remember { mutableStateOf(false) }
     var locationStatusMessage by remember { mutableStateOf<String?>(null) }
+    var hasRequestedAudioPermission by remember { mutableStateOf(false) }
     var showBlackout by remember { mutableStateOf(false) }
     var focusPoint by remember { mutableStateOf<FocusPoint?>(null) }
     var showCameraFacingBadge by remember { mutableStateOf(false) }
+
+    val audioPermissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        vm.onAudioPermissionResult(granted)
+        if (!granted) {
+            vm.message = "Microphone denied — Live Photos will record silently"
+        }
+    }
+
+    fun applyCaptureMode(mode: CaptureMode, closeDrawer: Boolean) {
+        vm.selectCaptureMode(mode)
+        if (closeDrawer) {
+            activeControl = null
+        }
+        if (mode == CaptureMode.LIVE_PHOTO && !vm.hasAudioPermission() && !hasRequestedAudioPermission) {
+            hasRequestedAudioPermission = true
+            audioPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+        }
+    }
 
     // Brief subtle badge ("FRONT" / "BACK") after a camera flip
     LaunchedEffect(vm.cameraSwitchToken) {
@@ -308,6 +334,7 @@ fun CameraScreen(vm: CameraViewModel) {
             val rendererToRelease = rendererRef
             val glView = glViewRef
             surfaceTextureRef = null
+            vm.attachPreviewRenderer(null)
             vm.onStop()
             if (glView != null && rendererToRelease != null) {
                 runCatching { glView.queueEvent { rendererToRelease.release() } }
@@ -431,6 +458,7 @@ fun CameraScreen(vm: CameraViewModel) {
                 factory = { ctx ->
                     GLSurfaceView(ctx).apply {
                         setEGLContextClientVersion(3)
+                        setEGLConfigChooser(RecordableEglConfigChooser())
                         val renderer = FilmPreviewRenderer(
                             onSurfaceTexture = { st ->
                                 surfaceTextureRef = st
@@ -445,6 +473,7 @@ fun CameraScreen(vm: CameraViewModel) {
                         setRenderer(renderer)
                         renderMode = GLSurfaceView.RENDERMODE_WHEN_DIRTY
                         vm.currentPreviewLut?.let { renderer.setFilmLut(it) }
+                        vm.attachPreviewRenderer(renderer)
                         rendererRef = renderer
                         glViewRef = this
                     }
@@ -698,6 +727,38 @@ fun CameraScreen(vm: CameraViewModel) {
                     }
                 }
 
+                // Frosted LIVE indicator pill at top of viewfinder while capturing the 1.5 s post-shutter tail
+                if (vm.isRecordingLivePhoto && activeControl != ActiveControl.FILTER_GRID) {
+                    val livePillShape = RoundedCornerShape(14.dp)
+                    Row(
+                        modifier = Modifier
+                            .align(Alignment.TopCenter)
+                            .padding(top = 10.dp)
+                            .rotateInPlaceWithBounds(uiRotation)
+                            .clip(livePillShape)
+                            .background(Color.Black.copy(alpha = 0.62f))
+                            .border(1.dp, colors.accent.copy(alpha = 0.80f), livePillShape)
+                            .padding(horizontal = 12.dp, vertical = 5.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(7.dp)
+                                .clip(RoundedCornerShape(4.dp))
+                                .background(colors.accent),
+                        )
+                        Text(
+                            text = "LIVE",
+                            color = colors.accent,
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            fontFamily = FontFamily.Monospace,
+                            letterSpacing = 1.sp,
+                        )
+                    }
+                }
+
                 // Frosted 1/2 Double Exposure pill + quick discard/retake button at top of viewfinder
                 if (vm.hasPendingFirstExposure && activeControl != ActiveControl.FILTER_GRID) {
                     val pillShape = RoundedCornerShape(16.dp)
@@ -813,6 +874,14 @@ fun CameraScreen(vm: CameraViewModel) {
                     val drawerControl = activeControl?.takeIf { it != ActiveControl.FILTER_GRID }
                         ?: lastBottomDrawerControl
                     when (drawerControl) {
+                        ActiveControl.MODE -> {
+                            ModePickerStrip(
+                                modes = CaptureMode.entries,
+                                selectedMode = vm.captureMode,
+                                onSelect = { mode -> applyCaptureMode(mode, closeDrawer = true) },
+                                onScrubSelect = { mode -> applyCaptureMode(mode, closeDrawer = false) },
+                            )
+                        }
                         ActiveControl.FILTER_STRIP -> {
                             FilmPickerStrip(
                                 films = vm.films,
@@ -878,8 +947,16 @@ fun CameraScreen(vm: CameraViewModel) {
             }
         }
 
-        // 4. Controls above shutter: Double Exp | Timer | EV | Zoom | Ratio (Filter at bottom-right)
+        // 4. Controls above shutter: Mode | Timer | EV | Zoom | Ratio (Filter at bottom-right)
         val activeFilm = vm.selectedFilm
+        val modeScale = remember {
+            RulerScale(
+                min = 0f,
+                max = CaptureMode.entries.lastIndex.toFloat(),
+                step = 1f,
+                defaultValue = CaptureMode.DEFAULT.ordinal.toFloat(),
+            )
+        }
         val timerScale = remember {
             RulerScale(
                 min = 0f,
@@ -920,11 +997,7 @@ fun CameraScreen(vm: CameraViewModel) {
                 defaultValue = PhotoRatio.DEFAULT.ordinal.toFloat(),
             )
         }
-        val doubleExpValue = when {
-            vm.hasPendingFirstExposure -> "1/2"
-            vm.doubleExposureEnabled -> "ON"
-            else -> "OFF"
-        }
+        val modeValue = if (vm.hasPendingFirstExposure) "1/2" else vm.captureMode.shortLabel
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -933,19 +1006,39 @@ fun CameraScreen(vm: CameraViewModel) {
             verticalAlignment = Alignment.CenterVertically,
         ) {
             ControlPill(
-                contentDescription = "Double exposure $doubleExpValue",
-                icon = { tint -> DoubleExposureIcon(tint = tint, active = vm.doubleExposureEnabled) },
-                value = doubleExpValue,
-                selected = false,
-                highlighted = vm.doubleExposureEnabled,
+                contentDescription = "Capture mode ${vm.captureMode.label}",
+                icon = { tint ->
+                    CaptureModeIcon(
+                        mode = vm.captureMode,
+                        tint = tint,
+                        active = !vm.captureMode.isDefault,
+                    )
+                },
+                value = modeValue,
+                selected = activeControl == ActiveControl.MODE,
+                highlighted = !vm.captureMode.isDefault,
                 uiRotationDegrees = uiRotation,
-                onClick = {
-                    val hadPending = vm.hasPendingFirstExposure
+                scrubScale = modeScale,
+                scrubValue = vm.captureMode.ordinal.toFloat(),
+                scrubFullRangeDp = MODE_SCRUB_STEP_DP * CaptureMode.entries.lastIndex,
+                invertScrubDirection = true,
+                onScrubStart = { activeControl = ActiveControl.MODE },
+                onScrubValueChange = { rawIdx ->
+                    val idx = CaptureMode.clampedIndex(rawIdx, CaptureMode.entries.size)
+                    applyCaptureMode(CaptureMode.entries[idx], closeDrawer = false)
+                },
+                onScrubEnd = { activeControl = null },
+                onDoubleClick = {
+                    val changed = !vm.captureMode.isDefault
                     view.performHapticFeedback(
-                        if (hadPending) HapticFeedbackConstants.LONG_PRESS
+                        if (changed) HapticFeedbackConstants.LONG_PRESS
                         else HapticFeedbackConstants.KEYBOARD_TAP
                     )
-                    vm.toggleDoubleExposure()
+                    applyCaptureMode(CaptureMode.DEFAULT, closeDrawer = true)
+                },
+                onClick = {
+                    view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                    activeControl = if (activeControl == ActiveControl.MODE) null else ActiveControl.MODE
                 },
             )
             ControlPill(
@@ -1106,6 +1199,8 @@ fun CameraScreen(vm: CameraViewModel) {
                 busy = vm.shutterBusy,
                 countingDown = vm.isCountingDown,
                 doubleExpHalf = vm.hasPendingFirstExposure,
+                recordingLive = vm.isRecordingLivePhoto,
+                liveProgress = vm.livePhotoProgress,
                 enabled = camState is CameraController.State.Ready &&
                     vm.selectedFilm != null &&
                     (!vm.shutterBusy || vm.isCountingDown),
@@ -1413,6 +1508,8 @@ private fun ShutterButton(
     busy: Boolean,
     countingDown: Boolean,
     doubleExpHalf: Boolean = false,
+    recordingLive: Boolean = false,
+    liveProgress: Float = 0f,
     enabled: Boolean,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
@@ -1427,6 +1524,7 @@ private fun ShutterButton(
     )
 
     val shutterLabel = when {
+        recordingLive -> "Recording Live Photo"
         countingDown -> "Cancel self-timer countdown"
         busy -> "Developing exposure"
         doubleExpHalf -> "Take second exposure"
@@ -1450,6 +1548,21 @@ private fun ShutterButton(
         Canvas(modifier = Modifier.fillMaxSize()) {
             val ringStroke = 3.dp.toPx()
             when {
+                recordingLive -> {
+                    drawCircle(
+                        color = colors.muted.copy(alpha = 0.30f),
+                        style = Stroke(width = ringStroke),
+                    )
+                    drawArc(
+                        color = colors.accent,
+                        startAngle = -90f,
+                        sweepAngle = (liveProgress.coerceIn(0f, 1f) * 360f).coerceAtLeast(12f),
+                        useCenter = false,
+                        style = Stroke(width = ringStroke, cap = StrokeCap.Round),
+                    )
+                    val innerRadius = (size.minDimension / 2f) - 10.dp.toPx()
+                    drawCircle(color = colors.accent.copy(alpha = 0.90f), radius = innerRadius)
+                }
                 countingDown -> {
                     drawCircle(
                         color = colors.accent,
@@ -1734,57 +1847,6 @@ private fun FilterBoxButton(
                 modifier = Modifier.fillMaxSize(),
             )
         }
-    }
-}
-
-/**
- * Classic overlapping twin-frame Double Exposure icon (20 dp).
- */
-@Composable
-private fun DoubleExposureIcon(
-    tint: Color,
-    active: Boolean,
-    modifier: Modifier = Modifier,
-) {
-    Canvas(modifier = modifier.size(20.dp)) {
-        val frameSize = Size(11.dp.toPx(), 11.dp.toPx())
-        val corner = CornerRadius(2.4.dp.toPx())
-        val backTopLeft = Offset(2.0.dp.toPx(), 2.2.dp.toPx())
-        val frontTopLeft = Offset(7.0.dp.toPx(), 6.8.dp.toPx())
-
-        // Back exposure frame (upper-left)
-        drawRoundRect(
-            color = tint.copy(alpha = if (active) 0.92f else 0.72f),
-            topLeft = backTopLeft,
-            size = frameSize,
-            cornerRadius = corner,
-            style = Stroke(width = 1.5.dp.toPx()),
-        )
-
-        // Subtle overlap tint when Double Exposure is armed
-        if (active) {
-            val ovLeft = frontTopLeft.x
-            val ovTop = frontTopLeft.y
-            val ovRight = backTopLeft.x + frameSize.width
-            val ovBottom = backTopLeft.y + frameSize.height
-            if (ovRight > ovLeft && ovBottom > ovTop) {
-                drawRoundRect(
-                    color = tint.copy(alpha = 0.22f),
-                    topLeft = Offset(ovLeft, ovTop),
-                    size = Size(ovRight - ovLeft, ovBottom - ovTop),
-                    cornerRadius = CornerRadius(1.2.dp.toPx()),
-                )
-            }
-        }
-
-        // Front exposure frame (lower-right)
-        drawRoundRect(
-            color = tint,
-            topLeft = frontTopLeft,
-            size = frameSize,
-            cornerRadius = corner,
-            style = Stroke(width = 1.6.dp.toPx()),
-        )
     }
 }
 

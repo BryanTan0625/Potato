@@ -129,11 +129,33 @@ class FilmPreviewRenderer(
     private var hasUploadedLut = false
     private var lutUploadBuffer: ByteBuffer? = null
 
+    // Active Live Photo GPU dual-surface rolling recorder (non-null while in Live Photo mode on Camera screen)
+    private val recorderLock = Any()
+    private var liveRecorder: LivePhotoRecorder? = null
+    private val pendingReleaseRecorders = ArrayList<LivePhotoRecorder>()
+
     private val quad: FloatBuffer = ByteBuffer.allocateDirect(8 * 4).order(ByteOrder.nativeOrder())
         .asFloatBuffer().apply { put(floatArrayOf(-1f, -1f, 1f, -1f, -1f, 1f, 1f, 1f)); position(0) }
 
     fun setFilmLut(lut: PreviewLut) {
         pendingLut = lut
+        if (surfaceTexture != null) {
+            requestRender()
+        }
+    }
+
+    /**
+     * Attaches (or detaches when `null`) a [LivePhotoRecorder] to receive every film-graded
+     * preview frame directly on the OpenGL render thread.
+     */
+    fun attachLiveRecorder(recorder: LivePhotoRecorder?) {
+        synchronized(recorderLock) {
+            val prev = liveRecorder
+            if (prev != null && prev !== recorder) {
+                pendingReleaseRecorders.add(prev)
+            }
+            liveRecorder = recorder
+        }
         if (surfaceTexture != null) {
             requestRender()
         }
@@ -232,6 +254,11 @@ class FilmPreviewRenderer(
 
     override fun onSurfaceCreated(gl: GL10?, config: EGLConfig?) {
         deleteGlResources()
+        synchronized(recorderLock) {
+            liveRecorder?.releaseGlSurfaceOnGlThread()
+            pendingReleaseRecorders.forEach { it.releaseGlSurfaceOnGlThread() }
+            pendingReleaseRecorders.clear()
+        }
         synchronized(switchLock) {
             switchPhase = SwitchPhase.IDLE
             hasPendingSurfaceFrame = false
@@ -340,10 +367,14 @@ class FilmPreviewRenderer(
 
         pendingLut?.let { next ->
             pendingLut = null
+            val switchedFilm = hasUploadedLut && activeLut != null && activeLut !== next
             uploadLut3D(lut1Tex, next.size.toInt(), next.lut1Rgba16f)
             uploadLut3D(lut2Tex, next.size.toInt(), next.lut2Rgba16f)
             activeLut = next
             hasUploadedLut = true
+            if (switchedFilm) {
+                synchronized(recorderLock) { liveRecorder }?.clearRingBuffer()
+            }
         }
 
         val (fitW, fitH) = fitAspectRect(surfaceW.toFloat(), surfaceH.toFloat(), targetAspect)
@@ -490,6 +521,36 @@ class FilmPreviewRenderer(
         }
 
         finishedToken?.let { notifySwitchFinished(it) }
+
+        // Release detached Live Photo EGLSurfaces and encode current frame when recording
+        val toRelease: List<LivePhotoRecorder>
+        val activeRec: LivePhotoRecorder?
+        synchronized(recorderLock) {
+            toRelease = if (pendingReleaseRecorders.isNotEmpty()) {
+                pendingReleaseRecorders.toList().also { pendingReleaseRecorders.clear() }
+            } else {
+                emptyList()
+            }
+            activeRec = liveRecorder
+        }
+        toRelease.forEach { it.releaseGlSurfaceOnGlThread() }
+        if (activeRec != null && phase == SwitchPhase.IDLE && hasDrawnInitialCameraFrame) {
+            activeRec.renderFrameOnGlThread { encW, encH ->
+                val encAspect = encW.toFloat() / encH.toFloat()
+                val (encCropX, encCropY) = computeCenterCropScale(encAspect, sourceAspect)
+                drawLiveFilmQuad(
+                    vpW = encW,
+                    vpH = encH,
+                    cropX = encCropX,
+                    cropY = encCropY,
+                    flipAngleRad = 0f,
+                    flipScale = 1f,
+                    transitionBlur = 0f,
+                    cornerRadius = 0f,
+                )
+            }
+        }
+
         if (keepAnimating) {
             requestRender()
         }

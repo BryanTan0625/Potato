@@ -3,8 +3,12 @@ package app.potato.camera.ui.gallery
 import android.content.ClipData
 import android.content.Intent
 import android.graphics.Bitmap
+import android.graphics.SurfaceTexture
+import android.media.MediaPlayer
 import android.net.Uri
 import android.view.HapticFeedbackConstants
+import android.view.Surface
+import android.view.TextureView
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.Crossfade
@@ -27,6 +31,7 @@ import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -51,6 +56,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.getValue
@@ -67,6 +73,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.AwaitPointerEventScope
@@ -88,9 +95,11 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.viewinterop.AndroidView
 import app.potato.camera.camera.PhotoRatio
 import app.potato.camera.data.PhotoEntity
 import app.potato.camera.ui.components.ExposureRouletteOverlay
+import app.potato.camera.ui.components.LivePhotoIcon
 import app.potato.camera.ui.orientation.LocalUiRotation
 import app.potato.camera.ui.orientation.LocalUiTargetRotation
 import app.potato.camera.ui.orientation.rotateInPlaceWithBounds
@@ -195,11 +204,20 @@ fun PhotoViewerScreen(
     val currentPhoto = photos.getOrNull(pagerState.currentPage.coerceIn(0, photos.lastIndex)) ?: return
     var confirmDelete by remember { mutableStateOf(false) }
 
-    // --- Inline press-and-hold exposure roulette & zoom state ---
+    // --- Inline press-and-hold exposure roulette, zoom & Live Photo playback state ---
     var isAdjustingExposure by remember { mutableStateOf(false) }
     var currentZoomScale by remember { mutableFloatStateOf(PhotoZoomMath.MIN_SCALE) }
     var isPinchingZoom by remember { mutableStateOf(false) }
     var resetZoomRequestTick by remember { mutableIntStateOf(0) }
+    var isPlayingLivePhoto by remember { mutableStateOf(false) }
+    val currentMotionVideoPath = remember(currentPhoto.id, currentPhoto.motionVideoPath) {
+        currentPhoto.motionVideoPath?.takeIf { java.io.File(it).exists() }
+    }
+    LaunchedEffect(isAdjustingExposure, isPinchingZoom) {
+        if (isAdjustingExposure || isPinchingZoom) {
+            isPlayingLivePhoto = false
+        }
+    }
     var draftEv by remember(currentPhoto.id) { mutableFloatStateOf(currentPhoto.editEv) }
     var livePreviewBitmap by remember { mutableStateOf<Bitmap?>(null) }
     var liveRenderedEv by remember { mutableFloatStateOf(Float.NaN) }
@@ -219,6 +237,7 @@ fun PhotoViewerScreen(
         isAdjustingExposure = false
         currentZoomScale = PhotoZoomMath.MIN_SCALE
         isPinchingZoom = false
+        isPlayingLivePhoto = false
         livePreviewBitmap = null
         liveRenderedEv = Float.NaN
         val pinned = pinnedOverride
@@ -835,10 +854,7 @@ fun PhotoViewerScreen(
                             val targetW = boxMaxWidth + (boxMaxHeight - boxMaxWidth) * t
                             val targetH = boxMaxHeight + (boxMaxWidth - boxMaxHeight) * t
                             if (shownBitmap != null) {
-                                Image(
-                                    bitmap = shownBitmap.asImageBitmap(),
-                                    contentDescription = item.filmName,
-                                    contentScale = ContentScale.Fit,
+                                Box(
                                     modifier = Modifier
                                         .requiredSize(width = targetW, height = targetH)
                                         .graphicsLayer {
@@ -848,7 +864,27 @@ fun PhotoViewerScreen(
                                             translationX = zoomState.offsetX
                                             translationY = zoomState.offsetY
                                         },
-                                )
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Image(
+                                        bitmap = shownBitmap.asImageBitmap(),
+                                        contentDescription = item.filmName,
+                                        contentScale = ContentScale.Fit,
+                                        modifier = Modifier.fillMaxSize(),
+                                    )
+                                    val videoPath = currentMotionVideoPath
+                                    if (isCurrentPage && isPlayingLivePhoto && videoPath != null &&
+                                        shownBitmap.width > 0 && shownBitmap.height > 0
+                                    ) {
+                                        LivePhotoVideoPlayer(
+                                            videoPath = videoPath,
+                                            onFinished = { isPlayingLivePhoto = false },
+                                            modifier = Modifier.aspectRatio(
+                                                shownBitmap.width.toFloat() / shownBitmap.height.toFloat()
+                                            ),
+                                        )
+                                    }
+                                }
                             } else {
                                 Text(
                                     text = "Photo unavailable",
@@ -859,6 +895,48 @@ fun PhotoViewerScreen(
                             }
                         }
                     }
+                }
+            }
+
+            // Dedicated LIVE playback pill (top-left of viewport; zero conflict with hold-for-EV or double-tap zoom)
+            androidx.compose.animation.AnimatedVisibility(
+                visible = currentMotionVideoPath != null && !isAdjustingExposure,
+                enter = fadeIn(animationSpec = tween(150)),
+                exit = fadeOut(animationSpec = tween(150)),
+                modifier = Modifier
+                    .align(Alignment.TopStart)
+                    .padding(start = 16.dp, top = 10.dp),
+            ) {
+                val pillShape = RoundedCornerShape(14.dp)
+                val borderTint = if (isPlayingLivePhoto) colors.accent else Color.White.copy(alpha = 0.28f)
+                val contentTint = if (isPlayingLivePhoto) colors.accent else Color(0xFFF5F2EC)
+                Row(
+                    modifier = Modifier
+                        .rotateInPlaceWithBounds(uiRotation)
+                        .clip(pillShape)
+                        .background(Color.Black.copy(alpha = 0.60f))
+                        .border(1.dp, borderTint, pillShape)
+                        .semantics {
+                            contentDescription = if (isPlayingLivePhoto) "Stop Live Photo" else "Play Live Photo"
+                            role = Role.Button
+                        }
+                        .clickable {
+                            view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                            isPlayingLivePhoto = !isPlayingLivePhoto
+                        }
+                        .padding(horizontal = 10.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                ) {
+                    LivePhotoIcon(tint = contentTint, size = 15.dp)
+                    Text(
+                        text = "LIVE",
+                        color = contentTint,
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        fontFamily = FontFamily.Monospace,
+                        letterSpacing = 0.8.sp,
+                    )
                 }
             }
 
@@ -973,6 +1051,15 @@ fun PhotoViewerScreen(
                         if (currentPhoto.secondNegativePath != null) {
                             Text(
                                 text = "2× EXP",
+                                color = colors.accent,
+                                fontSize = 12.sp,
+                                fontFamily = FontFamily.Monospace,
+                                fontWeight = FontWeight.Medium,
+                            )
+                        }
+                        if (currentMotionVideoPath != null) {
+                            Text(
+                                text = "LIVE",
                                 color = colors.accent,
                                 fontSize = 12.sp,
                                 fontFamily = FontFamily.Monospace,
@@ -1282,4 +1369,81 @@ private fun openLocationInMaps(
         val webUri = Uri.parse("https://maps.google.com/?q=$coords")
         runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, webUri)) }
     }
+}
+
+/**
+ * Lightweight hardware-decoded Live Photo video player rendered onto a [TextureView] so it
+ * participates seamlessly in Compose `graphicsLayer` rotation and zoom transforms.
+ */
+@Composable
+private fun LivePhotoVideoPlayer(
+    videoPath: String,
+    onFinished: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val latestOnFinished by rememberUpdatedState(onFinished)
+    val playerHolder = remember { arrayOfNulls<MediaPlayer>(1) }
+    val surfaceHolder = remember { arrayOfNulls<Surface>(1) }
+
+    DisposableEffect(videoPath) {
+        onDispose {
+            runCatching {
+                playerHolder[0]?.let { mp ->
+                    if (mp.isPlaying) mp.stop()
+                    mp.release()
+                }
+            }
+            playerHolder[0] = null
+            runCatching { surfaceHolder[0]?.release() }
+            surfaceHolder[0] = null
+        }
+    }
+
+    AndroidView(
+        factory = { ctx ->
+            TextureView(ctx).apply {
+                isOpaque = false
+                surfaceTextureListener = object : TextureView.SurfaceTextureListener {
+                    override fun onSurfaceTextureAvailable(st: SurfaceTexture, width: Int, height: Int) {
+                        runCatching {
+                            val surface = Surface(st)
+                            surfaceHolder[0] = surface
+                            val mp = MediaPlayer().apply {
+                                setDataSource(videoPath)
+                                setSurface(surface)
+                                setOnPreparedListener { start() }
+                                setOnCompletionListener { latestOnFinished() }
+                                setOnErrorListener { _, _, _ ->
+                                    latestOnFinished()
+                                    true
+                                }
+                                prepareAsync()
+                            }
+                            playerHolder[0] = mp
+                        }.onFailure {
+                            latestOnFinished()
+                        }
+                    }
+
+                    override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, width: Int, height: Int) = Unit
+
+                    override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean {
+                        runCatching {
+                            playerHolder[0]?.let { mp ->
+                                if (mp.isPlaying) mp.stop()
+                                mp.release()
+                            }
+                        }
+                        playerHolder[0] = null
+                        runCatching { surfaceHolder[0]?.release() }
+                        surfaceHolder[0] = null
+                        return true
+                    }
+
+                    override fun onSurfaceTextureUpdated(st: SurfaceTexture) = Unit
+                }
+            }
+        },
+        modifier = modifier,
+    )
 }

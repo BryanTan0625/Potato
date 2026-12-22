@@ -1,10 +1,13 @@
 package app.potato.camera
 
+import android.Manifest
 import android.app.Application
+import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.SurfaceTexture
 import android.util.Log
+import androidx.core.content.ContextCompat
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
@@ -14,6 +17,7 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import app.potato.camera.camera.CameraController
 import app.potato.camera.camera.CameraProfile
+import app.potato.camera.camera.CaptureMode
 import app.potato.camera.camera.DeviceCapabilityProbe
 import app.potato.camera.camera.FlashMode
 import app.potato.camera.camera.PhotoRatio
@@ -22,6 +26,9 @@ import app.potato.camera.data.PhotoEntity
 import app.potato.camera.data.PhotoRepository
 import app.potato.camera.data.SettingsRepository
 import app.potato.camera.data.UserSettings
+import app.potato.camera.preview.ExportedLiveClip
+import app.potato.camera.preview.FilmPreviewRenderer
+import app.potato.camera.preview.LivePhotoRecorder
 import app.potato.camera.ui.theme.ThemeMode
 import app.potato.camera.util.AnalogShutterAudio
 import app.potato.camera.util.LocationHelper
@@ -30,8 +37,10 @@ import app.potato.camera.util.ShutterHaptics
 import app.potato.camera.util.ShutterSoundPreset
 import app.potato.camera.util.StorageGuard
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.flow.SharingStarted
@@ -115,9 +124,22 @@ class CameraViewModel(app: Application) : AndroidViewModel(app) {
     var countdownRemaining by mutableIntStateOf(0)
         private set
     val isCountingDown: Boolean get() = countdownRemaining > 0
-    /** True when Double Exposure mode is armed (stays ON across pairs until manually turned OFF). */
-    var doubleExposureEnabled by mutableStateOf(false)
+    /** Active capture mode (`NORMAL` on fresh launch; switchable to `DOUBLE_EXPOSURE` or `LIVE_PHOTO`). */
+    var captureMode by mutableStateOf(CaptureMode.DEFAULT)
         private set
+    val doubleExposureEnabled: Boolean get() = captureMode == CaptureMode.DOUBLE_EXPOSURE
+    val livePhotoEnabled: Boolean get() = captureMode == CaptureMode.LIVE_PHOTO
+    /** True while collecting the 1.5 s post-shutter Live Photo tail (after 1.5 s rolling pre-shutter). */
+    var isRecordingLivePhoto by mutableStateOf(false)
+        private set
+    /** Normalized post-shutter tail progress (`0f..1f`) for the shutter ring arc during Live Photo capture. */
+    var livePhotoProgress by mutableFloatStateOf(0f)
+        private set
+    @Volatile private var previewRenderer: FilmPreviewRenderer? = null
+    @Volatile private var activeLiveRecorder: LivePhotoRecorder? = null
+    @Volatile private var liveAbortRequested: Boolean = false
+    private val liveBufferMutex = Mutex()
+    private val liveBufferGen = AtomicInteger(0)
     /** Translucent film-graded preview of Exposure 1 while waiting for Exposure 2. */
     var pendingGhostBitmap by mutableStateOf<Bitmap?>(null)
         private set
@@ -240,6 +262,7 @@ class CameraViewModel(app: Application) : AndroidViewModel(app) {
             settings.map { it.aspectRatio }.distinctUntilChanged().collectLatest { ratio ->
                 if (aspectRatio != ratio) {
                     aspectRatio = ratio
+                    syncLivePhotoBufferState()
                 }
             }
         }
@@ -267,6 +290,7 @@ class CameraViewModel(app: Application) : AndroidViewModel(app) {
 
     fun openGallery() {
         cancelCountdown()
+        stopLivePhotoBufferAsync(abortActiveShot = true)
         cameraScreenActive = false
         pendingSurfaceTexture = null
         screen = AppScreen.Gallery
@@ -274,6 +298,7 @@ class CameraViewModel(app: Application) : AndroidViewModel(app) {
     fun openCamera() { screen = AppScreen.Camera }
     fun openViewer(photoId: String) {
         cancelCountdown()
+        stopLivePhotoBufferAsync(abortActiveShot = true)
         cameraScreenActive = false
         pendingSurfaceTexture = null
         screen = AppScreen.Viewer(photoId)
@@ -287,6 +312,7 @@ class CameraViewModel(app: Application) : AndroidViewModel(app) {
             }
         }
         if (settings.value.saveLocation) locationHelper.startIfPermitted()
+        syncLivePhotoBufferState()
     }
 
     fun onSurfaceTexture(st: SurfaceTexture) {
@@ -297,11 +323,21 @@ class CameraViewModel(app: Application) : AndroidViewModel(app) {
         if (settings.value.saveLocation) locationHelper.startIfPermitted()
     }
 
+    fun attachPreviewRenderer(renderer: FilmPreviewRenderer?) {
+        val prev = previewRenderer
+        if (prev != null && prev !== renderer) {
+            prev.attachLiveRecorder(null)
+        }
+        previewRenderer = renderer
+        syncLivePhotoBufferState()
+    }
+
     fun onStop() {
         cameraScreenActive = false
         pendingSurfaceTexture = null
         isSwitchingCamera = false
         cancelCountdown()
+        stopLivePhotoBufferAsync(abortActiveShot = true)
         auditionJob?.cancel()
         shutterAudio.stop()
         shutterHaptics.cancel()
@@ -314,7 +350,7 @@ class CameraViewModel(app: Application) : AndroidViewModel(app) {
      * Returns the transition token if a switch began, or `null` when unavailable/busy.
      */
     fun switchCamera(): Int? {
-        if (!canSwitchCamera || shutterBusy || isSwitchingCamera) return null
+        if (!canSwitchCamera || shutterBusy || isSwitchingCamera || isRecordingLivePhoto) return null
         val targetFront = !isFrontCamera
         val target = if (targetFront) frontProfile else backProfile
         if (target == null) return null
@@ -322,6 +358,7 @@ class CameraViewModel(app: Application) : AndroidViewModel(app) {
         cancelCountdown()
         val token = ++cameraSwitchToken
         isSwitchingCamera = true
+        stopLivePhotoBufferAsync()
         isFrontCamera = targetFront
         profile = target
 
@@ -346,16 +383,19 @@ class CameraViewModel(app: Application) : AndroidViewModel(app) {
     fun onCameraSwitchAnimationFinished(token: Int) {
         if (token == cameraSwitchToken) {
             isSwitchingCamera = false
+            syncLivePhotoBufferState()
         }
     }
 
     fun selectFilm(film: FilmInfo) {
+        if (isRecordingLivePhoto) return
         applySelectedFilm(film)
         viewModelScope.launch { settingsRepo.setSelectedFilmId(film.id) }
     }
 
     /** Updates the live viewfinder and UI selection immediately without writing DataStore mid-scrub. */
     fun previewFilm(film: FilmInfo) {
+        if (isRecordingLivePhoto) return
         if (selectedFilm?.id != film.id) {
             applySelectedFilm(film)
         }
@@ -402,16 +442,178 @@ class CameraViewModel(app: Application) : AndroidViewModel(app) {
         timerSeconds = seconds.coerceIn(0, MAX_TIMER_SECONDS)
     }
 
-    /** Toggles Double Exposure mode ON/OFF; turning OFF also discards any staged Exposure 1. */
-    fun toggleDoubleExposure() {
+    /** Switches capture mode; leaving Double Exposure cleanly discards any staged Exposure 1. */
+    fun selectCaptureMode(mode: CaptureMode) {
+        if (isRecordingLivePhoto) return
         cancelCountdown()
-        if (doubleExposureEnabled) {
+        if (captureMode == CaptureMode.DOUBLE_EXPOSURE && mode != CaptureMode.DOUBLE_EXPOSURE) {
             discardPendingDoubleExposure()
-            doubleExposureEnabled = false
-        } else {
-            doubleExposureEnabled = true
+        }
+        captureMode = mode
+        syncLivePhotoBufferState()
+    }
+
+    /** Called after the runtime `RECORD_AUDIO` permission dialog completes so the rolling buffer picks up audio. */
+    fun onAudioPermissionResult(@Suppress("UNUSED_PARAMETER") granted: Boolean) {
+        syncLivePhotoBufferState()
+    }
+
+    /**
+     * Reconciles the continuous rolling Live Photo ring-buffer encoder with current screen, mode,
+     * aspect ratio, camera-switch state, and microphone permission.
+     */
+    private fun syncLivePhotoBufferState() {
+        val renderer = previewRenderer
+        val shouldRun = cameraScreenActive &&
+            screen == AppScreen.Camera &&
+            captureMode == CaptureMode.LIVE_PHOTO &&
+            renderer != null &&
+            !isSwitchingCamera
+
+        if (!shouldRun) {
+            stopLivePhotoBufferAsync()
+            return
+        }
+
+        val (targetW, targetH) = LivePhotoRecorder.computeVideoDimensions(aspectRatio.portraitAspect)
+        val wantAudio = hasAudioPermission()
+        val existing = activeLiveRecorder
+        if (existing != null && existing.isRunning &&
+            existing.videoWidth == targetW &&
+            existing.videoHeight == targetH &&
+            existing.recordAudio == wantAudio
+        ) {
+            renderer?.attachLiveRecorder(existing)
+            return
+        }
+
+        val gen = liveBufferGen.incrementAndGet()
+        viewModelScope.launch {
+            liveBufferMutex.withLock {
+                if (liveBufferGen.get() != gen) return@withLock
+                val curRenderer = previewRenderer
+                val stillWant = cameraScreenActive &&
+                    screen == AppScreen.Camera &&
+                    captureMode == CaptureMode.LIVE_PHOTO &&
+                    curRenderer != null &&
+                    !isSwitchingCamera
+                if (!stillWant) {
+                    stopActiveRecorderLocked()
+                    return@withLock
+                }
+
+                val curExisting = activeLiveRecorder
+                if (curExisting != null && curExisting.isRunning &&
+                    curExisting.videoWidth == targetW &&
+                    curExisting.videoHeight == targetH &&
+                    curExisting.recordAudio == wantAudio
+                ) {
+                    curRenderer?.attachLiveRecorder(curExisting)
+                    return@withLock
+                }
+
+                stopActiveRecorderLocked()
+
+                val next = LivePhotoRecorder(
+                    videoWidth = targetW,
+                    videoHeight = targetH,
+                    recordAudio = wantAudio,
+                )
+                val started = withContext(Dispatchers.Default) { next.start() }
+                if (!started) return@withLock
+
+                val stillValid = liveBufferGen.get() == gen &&
+                    cameraScreenActive &&
+                    screen == AppScreen.Camera &&
+                    captureMode == CaptureMode.LIVE_PHOTO &&
+                    previewRenderer === curRenderer &&
+                    !isSwitchingCamera
+                if (!stillValid) {
+                    withContext(Dispatchers.Default) { next.stop() }
+                    return@withLock
+                }
+
+                activeLiveRecorder = next
+                curRenderer?.attachLiveRecorder(next)
+            }
         }
     }
+
+    private suspend fun stopActiveRecorderLocked() {
+        previewRenderer?.attachLiveRecorder(null)
+        val old = activeLiveRecorder
+        activeLiveRecorder = null
+        if (old != null) {
+            withContext(Dispatchers.Default) { old.stop() }
+        }
+    }
+
+    private fun stopLivePhotoBufferAsync(abortActiveShot: Boolean = false) {
+        if (abortActiveShot) {
+            liveAbortRequested = true
+            isRecordingLivePhoto = false
+            livePhotoProgress = 0f
+        }
+        liveBufferGen.incrementAndGet()
+        previewRenderer?.attachLiveRecorder(null)
+        val immediateOld = activeLiveRecorder
+        activeLiveRecorder = null
+        if (immediateOld != null) {
+            viewModelScope.launch {
+                liveBufferMutex.withLock {
+                    withContext(Dispatchers.Default) { immediateOld.stop() }
+                }
+            }
+        }
+    }
+
+    /**
+     * Returns the already-running rolling [LivePhotoRecorder] with zero latency when warmed up,
+     * or awaits/starts it cleanly under [liveBufferMutex] if the user pressed shutter immediately
+     * after entering Live Photo mode.
+     */
+    private suspend fun ensureLiveRecorderReady(
+        shotAspectRatio: PhotoRatio,
+        renderer: FilmPreviewRenderer,
+    ): LivePhotoRecorder? {
+        val (targetW, targetH) = LivePhotoRecorder.computeVideoDimensions(shotAspectRatio.portraitAspect)
+        val existing = activeLiveRecorder
+        if (existing != null && existing.isRunning &&
+            existing.videoWidth == targetW &&
+            existing.videoHeight == targetH
+        ) {
+            renderer.attachLiveRecorder(existing)
+            return existing
+        }
+        return liveBufferMutex.withLock {
+            val cur = activeLiveRecorder
+            if (cur != null && cur.isRunning &&
+                cur.videoWidth == targetW &&
+                cur.videoHeight == targetH
+            ) {
+                renderer.attachLiveRecorder(cur)
+                return@withLock cur
+            }
+            if (!cameraScreenActive || screen != AppScreen.Camera || captureMode != CaptureMode.LIVE_PHOTO) {
+                return@withLock null
+            }
+            stopActiveRecorderLocked()
+            val next = LivePhotoRecorder(
+                videoWidth = targetW,
+                videoHeight = targetH,
+                recordAudio = hasAudioPermission(),
+            )
+            val started = withContext(Dispatchers.Default) { next.start() }
+            if (!started) return@withLock null
+            activeLiveRecorder = next
+            renderer.attachLiveRecorder(next)
+            next
+        }
+    }
+
+    fun hasAudioPermission(): Boolean =
+        ContextCompat.checkSelfPermission(getApplication(), Manifest.permission.RECORD_AUDIO) ==
+            PackageManager.PERMISSION_GRANTED
 
     /** Discards the staged Exposure 1 (temp file + ghost preview) so the user can retake Shot 1. */
     fun discardPendingDoubleExposure() {
@@ -442,6 +644,7 @@ class CameraViewModel(app: Application) : AndroidViewModel(app) {
      * - Runs a 1-second tick countdown and then calls [shoot] when [timerSeconds] > 0.
      */
     fun onShutterPressed() {
+        if (isRecordingLivePhoto) return
         if (isCountingDown) {
             cancelCountdown()
             return
@@ -474,12 +677,15 @@ class CameraViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun selectAspectRatio(ratio: PhotoRatio) {
+        if (isRecordingLivePhoto) return
         aspectRatio = ratio
         viewModelScope.launch { settingsRepo.setAspectRatio(ratio) }
+        syncLivePhotoBufferState()
     }
 
     /** Updates the live viewfinder and UI selection immediately without writing DataStore mid-scrub. */
     fun previewAspectRatio(ratio: PhotoRatio) {
+        if (isRecordingLivePhoto) return
         if (aspectRatio != ratio) {
             aspectRatio = ratio
         }
@@ -487,10 +693,12 @@ class CameraViewModel(app: Application) : AndroidViewModel(app) {
 
     /** Persists the currently previewed aspect ratio once a hold-and-drag scrub finishes. */
     fun commitAspectRatio() {
+        if (isRecordingLivePhoto) return
         val current = aspectRatio
         if (settings.value.aspectRatio != current) {
             viewModelScope.launch { settingsRepo.setAspectRatio(current) }
         }
+        syncLivePhotoBufferState()
     }
 
     fun cycleFlashMode() {
@@ -603,86 +811,89 @@ class CameraViewModel(app: Application) : AndroidViewModel(app) {
         val shotEv = ev
         val shotLocation = if (curSettings.saveLocation) locationHelper.currentLocation() else null
         val isDoubleMode = doubleExposureEnabled
+        val isLiveMode = livePhotoEnabled
         val stagedFile = pendingFirstNegFile
         val stagedFlashFired = pendingFirstFlashFired
         val shotDeviceOrientation = snappedSensorOrientation
+        val renderer = previewRenderer
 
         viewModelScope.launch {
             val started = System.currentTimeMillis()
             var isStagingFirst = false
+            var liveTempMp4: File? = null
             try {
-                val image = c.capture(
-                    onShutterFiring = {
-                        if (playSound) shutterAudio.play(shotShutterPreset)
-                        shutterHaptics.play(shotShutterPreset)
-                        viewModelScope.launch(Dispatchers.Main.immediate) {
-                            shotCounter++
-                        }
-                    }
-                )
-
-                if (isDoubleMode && stagedFile == null) {
-                    // Exposure 1 of 2: stage raw negative on disk and render live viewfinder ghost
-                    isStagingFirst = true
-                    val tempFile = repository.createPendingDoubleExposureFile()
-                    val ghostBmp = withContext(Dispatchers.Default) {
-                        tempFile.writeBytes(image.bytes)
-                        repository.renderGhostBitmap(
-                            negativeFile = tempFile,
-                            filmId = film.id,
-                            aspectRatio = shotAspectRatio,
+                if (isLiveMode && renderer != null) {
+                    // Live Photo: rolling 1.5 s pre-shutter + 1.5 s post-shutter (~3.0 s total).
+                    // Speaker shutter sound is suppressed in Live mode so ambient audio stays clean
+                    // around the 1.5 s midpoint; crisp haptic & viewfinder blackout still fire.
+                    val rollingRec = ensureLiveRecorderReady(shotAspectRatio, renderer)
+                    val shutterPtsSignal = CompletableDeferred<Long?>()
+                    val stillDeferred = async {
+                        c.capture(
+                            onShutterFiring = {
+                                shutterHaptics.play(shotShutterPreset)
+                                val ptsUs = rollingRec?.markShutterAndPin()
+                                shutterPtsSignal.complete(ptsUs)
+                                viewModelScope.launch(Dispatchers.Main.immediate) {
+                                    shotCounter++
+                                }
+                            }
                         )
                     }
-                    pendingFirstNegFile = tempFile
-                    pendingFirstFlashFired = image.flashFired
-                    pendingGhostRotationDeg = ghostOverlayRotationDegrees(shotDeviceOrientation)
-                    pendingGhostBitmap = ghostBmp
-                    hasPendingFirstExposure = true
-                    Log.i(TAG, "Staged Double Exposure 1/2 (${image.bytes.size} bytes, rot=${pendingGhostRotationDeg}°)")
-                } else {
-                    // Normal single exposure OR Exposure 2 of 2 (physical linear-light double exposure)
-                    val firstBytes = if (isDoubleMode && stagedFile != null && stagedFile.exists()) {
-                        withContext(Dispatchers.IO) { stagedFile.readBytes() }
-                    } else {
-                        null
-                    }
-                    val entity = withContext(Dispatchers.Default) {
-                        if (firstBytes != null) {
-                            repository.captureAndDevelop(
-                                negativeBytes = firstBytes,
-                                secondNegativeBytes = image.bytes,
-                                film = film,
-                                captureEv = shotEv,
-                                quality = shotQuality,
-                                aspectRatio = shotAspectRatio,
-                                flashFired = stagedFlashFired || image.flashFired,
-                                flashEffectStrength = shotFlashStrength,
-                                location = shotLocation,
-                                firstFlashFired = stagedFlashFired,
-                                secondFlashFired = image.flashFired,
-                            )
-                        } else {
-                            repository.captureAndDevelop(
-                                negativeBytes = image.bytes,
-                                film = film,
-                                captureEv = shotEv,
-                                quality = shotQuality,
-                                aspectRatio = shotAspectRatio,
-                                flashFired = image.flashFired,
-                                flashEffectStrength = shotFlashStrength,
-                                location = shotLocation,
-                                firstFlashFired = image.flashFired,
-                                secondFlashFired = false,
-                            )
+                    stillDeferred.invokeOnCompletion { shutterPtsSignal.complete(null) }
+
+                    var exportedLive: ExportedLiveClip? = null
+                    val shutterPtsUs = shutterPtsSignal.await()
+                    if (rollingRec != null && shutterPtsUs != null) {
+                        liveAbortRequested = false
+                        isRecordingLivePhoto = true
+                        livePhotoProgress = 0f
+                        try {
+                            val tailStartMs = System.currentTimeMillis()
+                            while (cameraScreenActive && !liveAbortRequested) {
+                                val elapsed = System.currentTimeMillis() - tailStartMs
+                                livePhotoProgress = (elapsed.toFloat() / LivePhotoRecorder.POST_SHUTTER_DURATION_MS.toFloat())
+                                    .coerceIn(0f, 1f)
+                                if (elapsed >= LivePhotoRecorder.POST_SHUTTER_DURATION_MS) break
+                                delay(25L)
+                            }
+                            if (cameraScreenActive && !liveAbortRequested) {
+                                // Brief cushion so the final post-shutter frames clear the H.264/AAC pipeline
+                                delay(LivePhotoRecorder.ENCODER_DRAIN_CUSHION_MS)
+                                val tempMp4 = repository.createTempMotionVideoFile()
+                                liveTempMp4 = tempMp4
+                                val orientHint = LivePhotoRecorder.videoOrientationHint(shotDeviceOrientation)
+                                exportedLive = withContext(Dispatchers.Default) {
+                                    rollingRec.exportClip(
+                                        outputFile = tempMp4,
+                                        shutterPtsUs = shutterPtsUs,
+                                        orientationHint = orientHint,
+                                    )
+                                }
+                            }
+                        } finally {
+                            rollingRec.unpinAfterCapture()
+                            isRecordingLivePhoto = false
+                            livePhotoProgress = 0f
                         }
                     }
-                    if (stagedFile != null) {
-                        pendingFirstNegFile = null
-                        pendingFirstFlashFired = false
-                        hasPendingFirstExposure = false
-                        pendingGhostBitmap = null
-                        pendingGhostRotationDeg = 0f
-                        withContext(Dispatchers.IO) { runCatching { stagedFile.delete() } }
+
+                    val image = stillDeferred.await()
+                    val entity = withContext(Dispatchers.Default) {
+                        repository.captureAndDevelop(
+                            negativeBytes = image.bytes,
+                            film = film,
+                            captureEv = shotEv,
+                            quality = shotQuality,
+                            aspectRatio = shotAspectRatio,
+                            flashFired = image.flashFired,
+                            flashEffectStrength = shotFlashStrength,
+                            location = shotLocation,
+                            firstFlashFired = image.flashFired,
+                            secondFlashFired = false,
+                            motionVideoTempFile = exportedLive?.file,
+                            motionPresentationUs = exportedLive?.presentationTimestampUs ?: 0L,
+                        )
                     }
                     repository.persistNewPhoto(entity)
                     if (entity.latitude != null && entity.longitude != null) {
@@ -691,11 +902,97 @@ class CameraViewModel(app: Application) : AndroidViewModel(app) {
                     developedCounter++
                     Log.i(
                         TAG,
-                        "Developed ${entity.width}x${entity.height} (HDR=${entity.negativeIsHdr}, " +
-                            "DoubleExp=${entity.secondNegativePath != null}, " +
-                            "FlashFired=${entity.flashFired}, Flash=${(entity.flashStrength * 100).toInt()}%, " +
-                            "GPS=${shotLocation != null}) with ${film.name} -> ${entity.exportUri}"
+                        "Developed Live Photo ${entity.width}x${entity.height} (Motion=${entity.motionVideoPath != null}, " +
+                            "StillAtUs=${entity.motionPresentationUs}, HDR=${entity.negativeIsHdr}) " +
+                            "with ${film.name} -> ${entity.exportUri}"
                     )
+                } else {
+                    val image = c.capture(
+                        onShutterFiring = {
+                            if (playSound) shutterAudio.play(shotShutterPreset)
+                            shutterHaptics.play(shotShutterPreset)
+                            viewModelScope.launch(Dispatchers.Main.immediate) {
+                                shotCounter++
+                            }
+                        }
+                    )
+
+                    if (isDoubleMode && stagedFile == null) {
+                        // Exposure 1 of 2: stage raw negative on disk and render live viewfinder ghost
+                        isStagingFirst = true
+                        val tempFile = repository.createPendingDoubleExposureFile()
+                        val ghostBmp = withContext(Dispatchers.Default) {
+                            tempFile.writeBytes(image.bytes)
+                            repository.renderGhostBitmap(
+                                negativeFile = tempFile,
+                                filmId = film.id,
+                                aspectRatio = shotAspectRatio,
+                            )
+                        }
+                        pendingFirstNegFile = tempFile
+                        pendingFirstFlashFired = image.flashFired
+                        pendingGhostRotationDeg = ghostOverlayRotationDegrees(shotDeviceOrientation)
+                        pendingGhostBitmap = ghostBmp
+                        hasPendingFirstExposure = true
+                        Log.i(TAG, "Staged Double Exposure 1/2 (${image.bytes.size} bytes, rot=${pendingGhostRotationDeg}°)")
+                    } else {
+                        // Normal single exposure OR Exposure 2 of 2 (physical linear-light double exposure)
+                        val firstBytes = if (isDoubleMode && stagedFile != null && stagedFile.exists()) {
+                            withContext(Dispatchers.IO) { stagedFile.readBytes() }
+                        } else {
+                            null
+                        }
+                        val entity = withContext(Dispatchers.Default) {
+                            if (firstBytes != null) {
+                                repository.captureAndDevelop(
+                                    negativeBytes = firstBytes,
+                                    secondNegativeBytes = image.bytes,
+                                    film = film,
+                                    captureEv = shotEv,
+                                    quality = shotQuality,
+                                    aspectRatio = shotAspectRatio,
+                                    flashFired = stagedFlashFired || image.flashFired,
+                                    flashEffectStrength = shotFlashStrength,
+                                    location = shotLocation,
+                                    firstFlashFired = stagedFlashFired,
+                                    secondFlashFired = image.flashFired,
+                                )
+                            } else {
+                                repository.captureAndDevelop(
+                                    negativeBytes = image.bytes,
+                                    film = film,
+                                    captureEv = shotEv,
+                                    quality = shotQuality,
+                                    aspectRatio = shotAspectRatio,
+                                    flashFired = image.flashFired,
+                                    flashEffectStrength = shotFlashStrength,
+                                    location = shotLocation,
+                                    firstFlashFired = image.flashFired,
+                                    secondFlashFired = false,
+                                )
+                            }
+                        }
+                        if (stagedFile != null) {
+                            pendingFirstNegFile = null
+                            pendingFirstFlashFired = false
+                            hasPendingFirstExposure = false
+                            pendingGhostBitmap = null
+                            pendingGhostRotationDeg = 0f
+                            withContext(Dispatchers.IO) { runCatching { stagedFile.delete() } }
+                        }
+                        repository.persistNewPhoto(entity)
+                        if (entity.latitude != null && entity.longitude != null) {
+                            ensurePhotoLocationResolved(entity)
+                        }
+                        developedCounter++
+                        Log.i(
+                            TAG,
+                            "Developed ${entity.width}x${entity.height} (HDR=${entity.negativeIsHdr}, " +
+                                "DoubleExp=${entity.secondNegativePath != null}, " +
+                                "FlashFired=${entity.flashFired}, Flash=${(entity.flashStrength * 100).toInt()}%, " +
+                                "GPS=${shotLocation != null}) with ${film.name} -> ${entity.exportUri}"
+                        )
+                    }
                 }
             } catch (e: CancellationException) {
                 throw e
@@ -709,6 +1006,9 @@ class CameraViewModel(app: Application) : AndroidViewModel(app) {
                     message = "Capture failed: ${e.message}"
                 }
             } finally {
+                liveTempMp4?.let { tmp ->
+                    withContext(Dispatchers.IO) { runCatching { tmp.delete() } }
+                }
                 val minInterval = if (isStagingFirst) MIN_DOUBLE_EXP_STAGE_MS else MIN_SHOT_INTERVAL_MS
                 val elapsed = System.currentTimeMillis() - started
                 if (elapsed < minInterval) delay(minInterval - elapsed)
@@ -794,6 +1094,15 @@ class CameraViewModel(app: Application) : AndroidViewModel(app) {
 
     override fun onCleared() {
         cancelCountdown()
+        liveAbortRequested = true
+        liveBufferGen.incrementAndGet()
+        previewRenderer?.attachLiveRecorder(null)
+        previewRenderer = null
+        val oldRec = activeLiveRecorder
+        activeLiveRecorder = null
+        if (oldRec != null) {
+            Thread({ runCatching { oldRec.stop() } }, "PotatoLiveCleanup").start()
+        }
         runCatching { pendingFirstNegFile?.delete() }
         pendingFirstNegFile = null
         auditionJob?.cancel()

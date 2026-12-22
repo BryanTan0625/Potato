@@ -93,6 +93,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import app.potato.camera.data.PhotoEntity
+import app.potato.camera.ui.components.LivePhotoIcon
 import app.potato.camera.ui.orientation.LocalUiRotation
 import app.potato.camera.ui.theme.PotatoTheme
 import kotlinx.coroutines.Dispatchers
@@ -738,6 +739,20 @@ private fun GalleryTile(
                         color = colors.muted,
                         fontSize = 10.sp,
                     )
+                }
+            }
+
+            if (photo.motionVideoPath != null && !isSelectionMode) {
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.TopStart)
+                        .padding(5.dp)
+                        .size(22.dp)
+                        .clip(CircleShape)
+                        .background(Color.Black.copy(alpha = 0.56f)),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    LivePhotoIcon(tint = Color(0xFFF5F2EC), size = 14.dp)
                 }
             }
 

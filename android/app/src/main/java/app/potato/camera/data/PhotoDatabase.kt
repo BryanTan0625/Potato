@@ -48,6 +48,10 @@ data class PhotoEntity(
     val aspectRatio: String = PhotoRatio.DEFAULT.name,
     /** Optional second exposure negative (`files/negatives/{id}_2.jpg`) for physical double exposure. */
     val secondNegativePath: String? = null,
+    /** Optional local film-filtered Live Photo clip (`files/motion/{id}.mp4`) for playback & Motion Photo V2 re-muxing. */
+    val motionVideoPath: String? = null,
+    /** Exact microsecond offset of the still shutter inside [motionVideoPath] for Motion Photo V2 XMP. */
+    val motionPresentationUs: Long = 0L,
     /** Capture-time GPS latitude if location was enabled. */
     val latitude: Double? = null,
     /** Capture-time GPS longitude if location was enabled. */
@@ -77,7 +81,7 @@ interface PhotoDao {
     suspend fun deleteByIds(ids: List<String>)
 }
 
-@Database(entities = [PhotoEntity::class], version = 5, exportSchema = false)
+@Database(entities = [PhotoEntity::class], version = 7, exportSchema = false)
 abstract class PhotoDatabase : RoomDatabase() {
     abstract fun photoDao(): PhotoDao
 
@@ -112,13 +116,25 @@ abstract class PhotoDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_5_6 = object : Migration(5, 6) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE photos ADD COLUMN motionVideoPath TEXT")
+            }
+        }
+
+        val MIGRATION_6_7 = object : Migration(6, 7) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE photos ADD COLUMN motionPresentationUs INTEGER NOT NULL DEFAULT 0")
+            }
+        }
+
         fun get(context: Context): PhotoDatabase =
             instance ?: synchronized(this) {
                 instance ?: Room.databaseBuilder(
                     context.applicationContext,
                     PhotoDatabase::class.java,
                     "potato_photos.db",
-                ).addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5)
+                ).addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7)
                     .build()
                     .also { instance = it }
             }

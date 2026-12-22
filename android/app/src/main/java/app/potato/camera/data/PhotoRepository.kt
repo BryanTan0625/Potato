@@ -16,6 +16,7 @@ import androidx.exifinterface.media.ExifInterface
 import app.potato.camera.camera.PhotoRatio
 import app.potato.camera.camera.Quality
 import app.potato.camera.ml.DepthEstimator
+import app.potato.camera.util.MotionPhotoMuxer
 import app.potato.camera.util.PhotoMetadataFormatter
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
@@ -47,6 +48,7 @@ class PhotoRepository(context: Context) {
     private val dao = PhotoDatabase.get(appContext).photoDao()
     private val negativesDir = File(appContext.filesDir, "negatives").apply { mkdirs() }
     private val depthDir = File(appContext.filesDir, "depth").apply { mkdirs() }
+    private val motionDir = File(appContext.filesDir, "motion").apply { mkdirs() }
     private val thumbsDir = File(appContext.filesDir, "thumbs").apply { mkdirs() }
     private val tempDir = File(appContext.cacheDir, "renders").apply { mkdirs() }
     private val depthEstimator = DepthEstimator(appContext)
@@ -76,14 +78,22 @@ class PhotoRepository(context: Context) {
         secondNegativeBytes: ByteArray? = null,
         firstFlashFired: Boolean = flashFired,
         secondFlashFired: Boolean = false,
+        motionVideoTempFile: File? = null,
+        motionPresentationUs: Long = 0L,
     ): PhotoEntity {
         val id = UUID.randomUUID().toString()
         val createdAt = System.currentTimeMillis()
         val negFile = File(negativesDir, "$id.jpg")
         val neg2File = if (secondNegativeBytes != null) File(negativesDir, "${id}_2.jpg") else null
+        val motionFile = if (motionVideoTempFile != null && motionVideoTempFile.exists() && motionVideoTempFile.length() > 1024L) {
+            File(motionDir, "$id.mp4")
+        } else {
+            null
+        }
         val depthFile = File(depthDir, "$id.bin")
         val thumbFile = File(thumbsDir, "$id.jpg")
         val tempOut = File(tempDir, "out_$id.jpg")
+        val packedOut = File(tempDir, "motion_out_$id.jpg")
 
         val maxLongEdge: Int? = when (quality) {
             Quality.MAX -> null
@@ -96,6 +106,9 @@ class PhotoRepository(context: Context) {
             negFile.writeBytes(negativeBytes)
             if (neg2File != null && secondNegativeBytes != null) {
                 neg2File.writeBytes(secondNegativeBytes)
+            }
+            if (motionFile != null && motionVideoTempFile != null) {
+                motionVideoTempFile.copyTo(motionFile, overwrite = true)
             }
 
             // For double exposure where only Shot 2 fired flash, estimate depth from Shot 2.
@@ -137,10 +150,23 @@ class PhotoRepository(context: Context) {
                 editEv = 0f,
                 flashStrength = initialFlashStrength,
                 isDoubleExposure = neg2File != null,
+                isLivePhoto = motionFile != null,
                 location = location,
                 prevExportUri = null,
             )
-            val exportUri = insertMediaStore(tempOut, createdAt)
+
+            val fileToExport = if (motionFile != null) {
+                MotionPhotoMuxer.packMotionPhoto(
+                    stillJpeg = tempOut,
+                    mp4File = motionFile,
+                    outputFile = packedOut,
+                    presentationTimestampUs = motionPresentationUs.coerceAtLeast(0L),
+                )
+                packedOut
+            } else {
+                tempOut
+            }
+            val exportUri = insertMediaStore(fileToExport, createdAt)
 
             val entity = PhotoEntity(
                 id = id,
@@ -162,6 +188,8 @@ class PhotoRepository(context: Context) {
                 depthMapPath = savedDepthPath,
                 aspectRatio = aspectRatio.name,
                 secondNegativePath = neg2File?.absolutePath,
+                motionVideoPath = motionFile?.absolutePath,
+                motionPresentationUs = if (motionFile != null) motionPresentationUs.coerceAtLeast(0L) else 0L,
                 latitude = location?.latitude,
                 longitude = location?.longitude,
             )
@@ -169,11 +197,13 @@ class PhotoRepository(context: Context) {
         } catch (e: Exception) {
             negFile.delete()
             neg2File?.delete()
+            motionFile?.delete()
             depthFile.delete()
             thumbFile.delete()
             throw e
         } finally {
             tempOut.delete()
+            packedOut.delete()
         }
     }
 
@@ -216,6 +246,10 @@ class PhotoRepository(context: Context) {
     fun createPendingDoubleExposureFile(): File =
         File(tempDir, "pending_double_exp_${System.currentTimeMillis()}.jpg")
 
+    /** Allocates a temporary cache file for exporting a sliced Live Photo MP4 clip. */
+    fun createTempMotionVideoFile(): File =
+        File(tempDir, "pending_live_${System.currentTimeMillis()}.mp4")
+
     suspend fun persistNewPhoto(entity: PhotoEntity) {
         withContext(NonCancellable) {
             dao.upsert(entity)
@@ -235,11 +269,13 @@ class PhotoRepository(context: Context) {
         val thumbFile = File(existing.thumbPath)
         val tempThumb = File(tempDir, "thumb_reedit_${existing.id}.jpg")
         val tempOut = File(tempDir, "reedit_${existing.id}.jpg")
+        val packedOut = File(tempDir, "reedit_motion_${existing.id}.jpg")
 
         val clampedEv = newEditEv.coerceIn(-2f, 2f)
         val snappedEv = if (abs(clampedEv) < 0.01f) 0f else uniffi.potato_core.snapEv(clampedEv, 0.01f)
         val persistedDepthPath = existing.depthMapPath?.takeIf { isValidPdepFile(File(it)) }
         val persistedSecondNegPath = existing.secondNegativePath?.takeIf { File(it).exists() }
+        val persistedMotionFile = existing.motionVideoPath?.let(::File)?.takeIf { it.exists() && it.length() > 1024L }
         val photoAspect = PhotoRatio.fromRaw(existing.aspectRatio).longOverShort
 
         try {
@@ -275,12 +311,25 @@ class PhotoRepository(context: Context) {
                 editEv = snappedEv,
                 flashStrength = existing.flashStrength,
                 isDoubleExposure = persistedSecondNegPath != null,
+                isLivePhoto = persistedMotionFile != null,
                 location = null,
                 prevExportUri = currentUri,
             )
 
+            val fileToExport = if (persistedMotionFile != null) {
+                MotionPhotoMuxer.packMotionPhoto(
+                    stillJpeg = tempOut,
+                    mp4File = persistedMotionFile,
+                    outputFile = packedOut,
+                    presentationTimestampUs = existing.motionPresentationUs.coerceAtLeast(0L),
+                )
+                packedOut
+            } else {
+                tempOut
+            }
+
             // Overwrite the existing DCIM/Potato MediaStore entry in place; if externally removed, recreate it.
-            val finalUri = overwriteOrInsertMediaStore(currentUri, tempOut, existing.createdAt)
+            val finalUri = overwriteOrInsertMediaStore(currentUri, fileToExport, existing.createdAt)
 
             val updated = existing.copy(
                 editEv = snappedEv,
@@ -297,6 +346,7 @@ class PhotoRepository(context: Context) {
         } finally {
             tempThumb.delete()
             tempOut.delete()
+            packedOut.delete()
         }
     }
 
@@ -337,6 +387,7 @@ class PhotoRepository(context: Context) {
     private fun deleteLocalAndExportFiles(photo: PhotoEntity) {
         runCatching { File(photo.negativePath).delete() }
         runCatching { photo.secondNegativePath?.let { File(it).delete() } }
+        runCatching { photo.motionVideoPath?.let { File(it).delete() } }
         runCatching { photo.depthMapPath?.let { File(it).delete() } }
         runCatching { File(photo.thumbPath).delete() }
         runCatching {
@@ -452,6 +503,7 @@ class PhotoRepository(context: Context) {
         editEv: Float,
         flashStrength: Float,
         isDoubleExposure: Boolean,
+        isLivePhoto: Boolean,
         location: Location?,
         prevExportUri: Uri?,
     ) {
@@ -478,8 +530,9 @@ class PhotoRepository(context: Context) {
             val evTag = if (abs(editEv) < 0.04f) "" else ", EV %+.1f".format(Locale.US, editEv)
             val flashTag = if (flashStrength < 0.01f) "" else ", Flash %.0f%%".format(Locale.US, flashStrength * 100f)
             val dblTag = if (isDoubleExposure) ", Double Exposure" else ""
-            dst.setAttribute(ExifInterface.TAG_SOFTWARE, "Potato ($filmName$dblTag$evTag$flashTag)")
-            dst.setAttribute(ExifInterface.TAG_IMAGE_DESCRIPTION, "Potato Film: $filmName (ISO $iso)$dblTag$evTag$flashTag")
+            val liveTag = if (isLivePhoto) ", Live Photo" else ""
+            dst.setAttribute(ExifInterface.TAG_SOFTWARE, "Potato ($filmName$dblTag$liveTag$evTag$flashTag)")
+            dst.setAttribute(ExifInterface.TAG_IMAGE_DESCRIPTION, "Potato Film: $filmName (ISO $iso)$dblTag$liveTag$evTag$flashTag")
             dst.saveAttributes()
         }
     }
