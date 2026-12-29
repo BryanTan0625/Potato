@@ -12,6 +12,8 @@ import androidx.room.Room
 import androidx.room.RoomDatabase
 import androidx.room.migration.Migration
 import androidx.sqlite.db.SupportSQLiteDatabase
+import app.potato.camera.camera.DateStampColor
+import app.potato.camera.camera.DateStampStyle
 import app.potato.camera.camera.PhotoRatio
 import kotlinx.coroutines.flow.Flow
 
@@ -58,6 +60,18 @@ data class PhotoEntity(
     val longitude: Double? = null,
     /** Cached reverse-geocoded place name (e.g. "Shibuya, Tokyo"). */
     val locationName: String? = null,
+    /** Post-shot white balance temperature adjustment (`-100 .. +100`, `0` = As Shot). */
+    val editWb: Float = 0f,
+    /** Capture-time optical lens filter ID (`"none"`, `"black_mist"`, `"white_mist"`, `"glare"`, `"atmos"`). */
+    val lensFilterType: String = "none",
+    /** Capture-time optical lens filter grade (`0` = Off, `1..3` = Light / Medium / Strong). */
+    val lensFilterStrength: Int = 0,
+    /** Capture-time formatted date & time stamp (`YYYY/MM/DD  HH:MM`), or `null` when shot without a stamp. */
+    val dateStampText: String? = null,
+    /** Capture-time date stamp style ID (`"quartz"` or `"ccd_pixel"`). */
+    val dateStampStyle: String = DateStampStyle.DEFAULT.id,
+    /** Capture-time date stamp color ID (`"amber"`, `"yellow"`, or `"white"`). */
+    val dateStampColor: String = DateStampColor.DEFAULT.id,
 )
 
 @Dao
@@ -81,7 +95,7 @@ interface PhotoDao {
     suspend fun deleteByIds(ids: List<String>)
 }
 
-@Database(entities = [PhotoEntity::class], version = 7, exportSchema = false)
+@Database(entities = [PhotoEntity::class], version = 10, exportSchema = false)
 abstract class PhotoDatabase : RoomDatabase() {
     abstract fun photoDao(): PhotoDao
 
@@ -128,13 +142,44 @@ abstract class PhotoDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_7_8 = object : Migration(7, 8) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE photos ADD COLUMN editWb REAL NOT NULL DEFAULT 0.0")
+            }
+        }
+
+        val MIGRATION_8_9 = object : Migration(8, 9) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE photos ADD COLUMN lensFilterType TEXT NOT NULL DEFAULT 'none'")
+                db.execSQL("ALTER TABLE photos ADD COLUMN lensFilterStrength INTEGER NOT NULL DEFAULT 0")
+            }
+        }
+
+        val MIGRATION_9_10 = object : Migration(9, 10) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE photos ADD COLUMN dateStampText TEXT")
+                db.execSQL("ALTER TABLE photos ADD COLUMN dateStampStyle TEXT NOT NULL DEFAULT 'quartz'")
+                db.execSQL("ALTER TABLE photos ADD COLUMN dateStampColor TEXT NOT NULL DEFAULT 'amber'")
+            }
+        }
+
         fun get(context: Context): PhotoDatabase =
             instance ?: synchronized(this) {
                 instance ?: Room.databaseBuilder(
                     context.applicationContext,
                     PhotoDatabase::class.java,
                     "potato_photos.db",
-                ).addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7)
+                ).addMigrations(
+                    MIGRATION_1_2,
+                    MIGRATION_2_3,
+                    MIGRATION_3_4,
+                    MIGRATION_4_5,
+                    MIGRATION_5_6,
+                    MIGRATION_6_7,
+                    MIGRATION_7_8,
+                    MIGRATION_8_9,
+                    MIGRATION_9_10,
+                )
                     .build()
                     .also { instance = it }
             }

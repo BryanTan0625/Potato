@@ -15,6 +15,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -134,7 +135,9 @@ fun ModePickerStrip(
                 verticalArrangement = Arrangement.Center,
             ) {
                 Column(
-                    modifier = Modifier.rotateInPlaceWithBounds(uiRotationDegrees),
+                    modifier = Modifier
+                        .rotateInPlaceWithBounds(uiRotationDegrees)
+                        .widthIn(min = 52.dp),
                     horizontalAlignment = Alignment.CenterHorizontally,
                 ) {
                     CaptureModeIcon(mode = mode, tint = iconTint, active = selected)
@@ -143,8 +146,10 @@ fun ModePickerStrip(
                         text = mode.label,
                         color = if (selected) colors.accent else colors.onBackground,
                         fontSize = 11.sp,
+                        lineHeight = 13.sp,
                         fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
                         fontFamily = FontFamily.Monospace,
+                        softWrap = false,
                         maxLines = 1,
                     )
                 }

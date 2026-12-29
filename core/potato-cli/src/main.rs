@@ -57,7 +57,7 @@ fn print_usage() {
     eprintln!(
         "Usage:
   potato-cli list
-  potato-cli render <input.jpg> --film <id> [--ev <stops>] [--flash <0..1>] [--depth <file.bin>] [--ratio <a:b>] -o <output.jpg>
+  potato-cli render <input.jpg> --film <id> [--ev <stops>] [--wb <-100..100>] [--flash <0..1>] [--depth <file.bin>] [--lens-filter <none|black_mist|white_mist|glare|atmos>] [--lens-strength <1|2|3>] [--ratio <a:b>] [--date-stamp <text>] [--date-style <quartz|ccd_pixel>] [--date-color <amber|yellow|white>] -o <output.jpg>
   potato-cli contact-sheet [<input.jpg>] [--chart] -o <sheet.jpg>
   potato-cli exposure-ladder <film_id> [<input.jpg>] -o <ladder.jpg>
   potato-cli flash-ladder <film_id> [<input.jpg>] [--depth <file.bin>] -o <ladder.jpg>
@@ -104,9 +104,15 @@ fn cmd_render(args: &[String]) -> Result<(), String> {
     let input = args[0].clone();
     let mut film_id = "portrait400".to_string();
     let mut ev = 0.0f32;
+    let mut wb = 0.0f32;
     let mut flash = 0.0f32;
     let mut depth: Option<String> = None;
+    let mut lens_filter = "none".to_string();
+    let mut lens_strength: Option<u8> = None;
     let mut aspect_ratio: Option<f32> = None;
+    let mut date_stamp_text: Option<String> = None;
+    let mut date_stamp_style = "quartz".to_string();
+    let mut date_stamp_color = "amber".to_string();
     let mut output = "out.jpg".to_string();
 
     let mut i = 1;
@@ -120,6 +126,10 @@ fn cmd_render(args: &[String]) -> Result<(), String> {
                 ev = parse_finite_arg("--ev", next_value(args, i, "--ev")?)?;
                 i += 2;
             }
+            "--wb" => {
+                wb = parse_finite_arg("--wb", next_value(args, i, "--wb")?)?;
+                i += 2;
+            }
             "--flash" => {
                 flash = parse_finite_arg("--flash", next_value(args, i, "--flash")?)?;
                 i += 2;
@@ -128,8 +138,35 @@ fn cmd_render(args: &[String]) -> Result<(), String> {
                 depth = Some(next_value(args, i, "--depth")?.to_string());
                 i += 2;
             }
+            "--lens-filter" => {
+                lens_filter = next_value(args, i, "--lens-filter")?.to_string();
+                i += 2;
+            }
+            "--lens-strength" => {
+                let raw = next_value(args, i, "--lens-strength")?;
+                let parsed: u8 = raw
+                    .parse()
+                    .map_err(|_| format!("Invalid --lens-strength value: '{raw}' (expected 0..3)"))?;
+                if parsed > 3 {
+                    return Err(format!("Invalid --lens-strength value: '{raw}' (expected 0..3)"));
+                }
+                lens_strength = Some(parsed);
+                i += 2;
+            }
             "--ratio" => {
                 aspect_ratio = Some(parse_ratio_arg(next_value(args, i, "--ratio")?)?);
+                i += 2;
+            }
+            "--date-stamp" => {
+                date_stamp_text = Some(next_value(args, i, "--date-stamp")?.to_string());
+                i += 2;
+            }
+            "--date-style" => {
+                date_stamp_style = next_value(args, i, "--date-style")?.to_string();
+                i += 2;
+            }
+            "--date-color" => {
+                date_stamp_color = next_value(args, i, "--date-color")?.to_string();
                 i += 2;
             }
             "-o" | "--out" => {
@@ -140,29 +177,44 @@ fn cmd_render(args: &[String]) -> Result<(), String> {
         }
     }
 
+    let resolved_lens_strength = match lens_strength {
+        Some(s) => s,
+        None if lens_filter != "none" => 2,
+        None => 0,
+    };
+
     let res = render(RenderRequest {
         negative_path: input,
         second_negative_path: None,
         film_id: film_id.clone(),
         edit_ev: ev,
+        edit_wb: wb,
         flash_strength: flash,
         depth_map_path: depth,
+        lens_filter_type: lens_filter.clone(),
+        lens_filter_strength: resolved_lens_strength,
         output_path: output.clone(),
         thumb_path: String::new(),
         jpeg_quality: 95,
         max_long_edge: None,
         aspect_ratio,
+        date_stamp_text,
+        date_stamp_style,
+        date_stamp_color,
     })
     .map_err(|e| format!("Render failed: {e}"))?;
 
     println!(
-        "Rendered {}x{} ({}) with {} (EV {:+.2}, Flash {:.0}%) -> {} in {} ms",
+        "Rendered {}x{} ({}) with {} (EV {:+.2}, WB {:+.0}, Flash {:.0}%, Lens {}:{}) -> {} in {} ms",
         res.width,
         res.height,
         if res.is_ultra_hdr_source { "Ultra HDR" } else { "JPEG" },
         film_id,
         ev,
+        wb.clamp(-100.0, 100.0),
         flash.clamp(0.0, 1.0) * 100.0,
+        lens_filter,
+        resolved_lens_strength,
         output,
         res.elapsed_ms
     );

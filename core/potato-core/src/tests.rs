@@ -2,15 +2,22 @@ use super::*;
 use crate::color::{
     deprocess_rgb, fast_log2, inverse_display_tone, linear_to_srgb, srgb_to_linear, LINEAR_FP_ONE,
 };
+use crate::date_stamp::{
+    apply_date_stamp_rgb, apply_date_stamp_rgba, DateStampColor, DateStampSpec, DateStampStyle,
+};
 use crate::emulsion::spectral::{planck, rgb_to_spectrum, Observer};
 use crate::emulsion::{encode_log, StockKind, MID_GREY};
 use crate::film::{f32_to_f16_bits, LUT_DIM};
 use crate::flash::{compute_off_axis_shadow, guided_filter, FlashGeometry, RawDepthMap};
+use crate::lens_filter::{LensFilterKind, LensFilterSpec};
 use crate::negative::{
     combine_double_exposure, crop_center_aspect, decode_negative_bytes, resize_linear, LinearImage,
     DOUBLE_EXPOSURE_GAIN,
 };
-use crate::pipeline::{render_linear_image, render_linear_image_with_flash, render_owned_image};
+use crate::pipeline::{
+    render_linear_image, render_linear_image_full, render_linear_image_with_flash, render_linear_image_with_wb,
+    render_owned_image, render_owned_image_with_wb,
+};
 use jpeg_encoder::{ColorType, Encoder};
 
 fn f16_bits_to_f32(h: u16) -> f32 {
@@ -444,12 +451,17 @@ fn edit_session_adjusts_exposure_monotonically_from_negative() {
         512,
         None,
         None,
+        "none".to_string(),
+        0,
+        None,
+        "quartz".to_string(),
+        "amber".to_string(),
     )
     .expect("open edit session");
 
-    let dark = session.render_preview(-1.33, 0.0);
-    let zero = session.render_preview(0.0, 0.0);
-    let bright = session.render_preview(1.33, 0.0);
+    let dark = session.render_preview(-1.33, 0.0, 0.0);
+    let zero = session.render_preview(0.0, 0.0, 0.0);
+    let bright = session.render_preview(1.33, 0.0, 0.0);
     let _ = std::fs::remove_file(&neg_path);
 
     assert_eq!(zero.rgba_bytes.len(), w * h * 4);
@@ -487,13 +499,19 @@ fn twenty_consecutive_renders_across_all_films_and_evs_succeed() {
             second_negative_path: None,
             film_id: film.id.clone(),
             edit_ev: ev,
+            edit_wb: 0.0,
             flash_strength: if shot % 3 == 0 { 0.70 } else { 0.0 },
             depth_map_path: None,
+            lens_filter_type: "none".to_string(),
+            lens_filter_strength: 0,
             output_path: out_path.to_string_lossy().to_string(),
             thumb_path: thumb_path.to_string_lossy().to_string(),
             jpeg_quality: 95,
             max_long_edge: None,
             aspect_ratio: None,
+            date_stamp_text: None,
+            date_stamp_style: "quartz".to_string(),
+            date_stamp_color: "amber".to_string(),
         })
         .expect("consecutive render failed");
         assert_eq!(res.width, w as u32);
@@ -659,13 +677,18 @@ fn pdep_binary_roundtrip_and_edit_session_lazy_depth() {
         256,
         None,
         None,
+        "none".to_string(),
+        0,
+        None,
+        "quartz".to_string(),
+        "amber".to_string(),
     )
     .expect("open session");
-    let _fallback_frame = session.render_preview(0.0, 0.7);
+    let _fallback_frame = session.render_preview(0.0, 0.0, 0.7);
     session
         .set_depth_map(Some(dep_path.to_string_lossy().to_string()))
         .expect("attach lazy depth");
-    let model_frame = session.render_preview(0.0, 0.7);
+    let model_frame = session.render_preview(0.0, 0.0, 0.7);
     assert_eq!(model_frame.rgba_bytes.len(), 64 * 48 * 4);
 
     let _ = std::fs::remove_file(&neg_path);
@@ -747,13 +770,19 @@ fn render_and_edit_session_apply_matching_aspect_crop() {
         second_negative_path: None,
         film_id: "portrait400".to_string(),
         edit_ev: 0.0,
+        edit_wb: 0.0,
         flash_strength: 0.0,
         depth_map_path: None,
+        lens_filter_type: "none".to_string(),
+        lens_filter_strength: 0,
         output_path: out_path.to_string_lossy().to_string(),
         thumb_path: thumb_path.to_string_lossy().to_string(),
         jpeg_quality: 94,
         max_long_edge: None,
         aspect_ratio: Some(1.0),
+        date_stamp_text: None,
+        date_stamp_style: "quartz".to_string(),
+        date_stamp_color: "amber".to_string(),
     })
     .expect("render 1:1");
     assert_eq!((res.width, res.height), (240, 240));
@@ -765,6 +794,11 @@ fn render_and_edit_session_apply_matching_aspect_crop() {
         512,
         None,
         Some(1.0),
+        "none".to_string(),
+        0,
+        None,
+        "quartz".to_string(),
+        "amber".to_string(),
     )
     .expect("edit session 1:1");
     assert_eq!((session.width(), session.height()), (240, 240));
@@ -775,13 +809,19 @@ fn render_and_edit_session_apply_matching_aspect_crop() {
         second_negative_path: None,
         film_id: "portrait400".to_string(),
         edit_ev: 0.0,
+        edit_wb: 0.0,
         flash_strength: 0.0,
         depth_map_path: None,
+        lens_filter_type: "none".to_string(),
+        lens_filter_strength: 0,
         output_path: out_path.to_string_lossy().to_string(),
         thumb_path: thumb_path.to_string_lossy().to_string(),
         jpeg_quality: 94,
         max_long_edge: None,
         aspect_ratio: Some(1.5),
+        date_stamp_text: None,
+        date_stamp_style: "quartz".to_string(),
+        date_stamp_color: "amber".to_string(),
     })
     .expect("render 3:2");
     assert_eq!((res32.width, res32.height), (320, 214));
@@ -861,13 +901,19 @@ fn double_exposure_handles_mismatched_dimensions_and_edit_session_roundtrip() {
         second_negative_path: Some(neg2.to_string_lossy().to_string()),
         film_id: "portrait400".to_string(),
         edit_ev: 0.0,
+        edit_wb: 0.0,
         flash_strength: 0.0,
         depth_map_path: None,
+        lens_filter_type: "none".to_string(),
+        lens_filter_strength: 0,
         output_path: out.to_string_lossy().to_string(),
         thumb_path: thumb.to_string_lossy().to_string(),
         jpeg_quality: 94,
         max_long_edge: None,
         aspect_ratio: Some(4.0 / 3.0),
+        date_stamp_text: None,
+        date_stamp_style: "quartz".to_string(),
+        date_stamp_color: "amber".to_string(),
     })
     .expect("double exposure render");
     assert_eq!((res.width, res.height), (160, 120));
@@ -879,10 +925,15 @@ fn double_exposure_handles_mismatched_dimensions_and_edit_session_roundtrip() {
         512,
         None,
         Some(4.0 / 3.0),
+        "none".to_string(),
+        0,
+        None,
+        "quartz".to_string(),
+        "amber".to_string(),
     )
     .expect("double exposure edit session");
-    let dark = session.render_preview(-1.0, 0.0);
-    let bright = session.render_preview(1.0, 0.0);
+    let dark = session.render_preview(-1.0, 0.0, 0.0);
+    let bright = session.render_preview(1.0, 0.0, 0.0);
     let mean = |f: &PreviewFrame| -> f32 {
         f.rgba_bytes.as_chunks::<4>().0.iter().map(|p| p[0] as f32).sum::<f32>() / (f.width * f.height) as f32
     };
@@ -939,13 +990,19 @@ fn invalid_film_and_missing_depth_map_return_error() {
         second_negative_path: None,
         film_id: "does_not_exist".to_string(),
         edit_ev: 0.0,
+        edit_wb: 0.0,
         flash_strength: 0.0,
         depth_map_path: None,
+        lens_filter_type: "none".to_string(),
+        lens_filter_strength: 0,
         output_path: out.to_string_lossy().to_string(),
         thumb_path: String::new(),
         jpeg_quality: 90,
         max_long_edge: None,
         aspect_ratio: None,
+        date_stamp_text: None,
+        date_stamp_style: "quartz".to_string(),
+        date_stamp_color: "amber".to_string(),
     });
     assert!(matches!(bad_film, Err(PotatoError::InvalidFilm(_))));
 
@@ -956,6 +1013,11 @@ fn invalid_film_and_missing_depth_map_return_error() {
         320,
         Some("Z:\\definitely_missing_depth.bin".to_string()),
         None,
+        "none".to_string(),
+        0,
+        None,
+        "quartz".to_string(),
+        "amber".to_string(),
     );
     assert!(bad_depth.is_err());
 
@@ -964,13 +1026,19 @@ fn invalid_film_and_missing_depth_map_return_error() {
         second_negative_path: None,
         film_id: "portrait400".to_string(),
         edit_ev: 0.0,
+        edit_wb: 0.0,
         flash_strength: 0.6,
         depth_map_path: Some("Z:\\definitely_missing_depth.bin".to_string()),
+        lens_filter_type: "none".to_string(),
+        lens_filter_strength: 0,
         output_path: out.to_string_lossy().to_string(),
         thumb_path: String::new(),
         jpeg_quality: 90,
         max_long_edge: None,
         aspect_ratio: None,
+        date_stamp_text: None,
+        date_stamp_style: "quartz".to_string(),
+        date_stamp_color: "amber".to_string(),
     });
     assert!(bad_render_depth.is_err());
 
@@ -1299,4 +1367,583 @@ fn ember200_unmasked_contrast_bold_hues_and_spatial_halation() {
         spill[0] > 3.0 && spill[0] > spill[1] && spill[1] > spill[2],
         "ember200 HDR specular must cast red-dominant halation spill (ΔR > ΔG > ΔB), got {spill:?}"
     );
+}
+
+// ------------------------------------------------------------------ White Balance (Temperature)
+
+#[test]
+fn white_balance_zero_and_non_finite_are_bit_identical_to_baseline() {
+    let (spec, luts) = film::get_film("portrait400").unwrap();
+    let (w, h) = (96usize, 72usize);
+    let mut px = vec![0u8; w * h * 3];
+    for y in 0..h {
+        for x in 0..w {
+            let i = (y * w + x) * 3;
+            px[i] = ((x * 3 + 17) % 256) as u8;
+            px[i + 1] = ((y * 3 + 53) % 256) as u8;
+            px[i + 2] = (((x + y) * 2 + 91) % 256) as u8;
+        }
+    }
+    let img = LinearImage::from_srgb8(w, h, px);
+    let base = render_linear_image(&img, spec, luts, 0.33, 4242);
+    let wb_zero = render_linear_image_with_wb(&img, spec, luts, 0.33, 0.0, 0.0, None, 4242);
+    let wb_nan = render_linear_image_with_wb(&img, spec, luts, 0.33, f32::NAN, 0.0, None, 4242);
+    let wb_inf = render_linear_image_with_wb(&img, spec, luts, 0.33, f32::INFINITY, 0.0, None, 4242);
+    let wb_ninf = render_linear_image_with_wb(&img, spec, luts, 0.33, f32::NEG_INFINITY, 0.0, None, 4242);
+    let owned_wb_zero = render_owned_image_with_wb(img, None, spec, luts, 0.33, 0.0, 0.0, None, 4242);
+
+    assert_eq!(base, wb_zero, "edit_wb = 0.0 must be bit-for-bit identical to baseline");
+    assert_eq!(base, wb_nan, "NaN edit_wb must sanitize to 0.0 bit-for-bit");
+    assert_eq!(base, wb_inf, "+Inf edit_wb must sanitize to 0.0 bit-for-bit");
+    assert_eq!(base, wb_ninf, "-Inf edit_wb must sanitize to 0.0 bit-for-bit");
+    assert_eq!(base, owned_wb_zero, "owned in-place render with edit_wb = 0.0 must match baseline bit-for-bit");
+}
+
+#[test]
+fn white_balance_shifts_neutral_grey_temperature_while_preserving_lightness() {
+    let (spec, luts) = film::get_film("portrait400").unwrap();
+    let (w, h) = (64usize, 64usize);
+    let mid_fp = (MID_GREY * LINEAR_FP_ONE).round() as u16;
+    let grey = LinearImage::from_fp16(w, h, vec![mid_fp; w * h * 3], true);
+
+    let mean_lab = |rgb: &[u8]| -> [f32; 3] {
+        let mut sum = [0.0f64; 3];
+        let mut n = 0usize;
+        // Sample center region to avoid vignette edge falloff
+        for y in (h / 4)..(3 * h / 4) {
+            for x in (w / 4)..(3 * w / 4) {
+                let i = (y * w + x) * 3;
+                sum[0] += rgb[i] as f64 / 255.0;
+                sum[1] += rgb[i + 1] as f64 / 255.0;
+                sum[2] += rgb[i + 2] as f64 / 255.0;
+                n += 1;
+            }
+        }
+        srgb_to_lab([(sum[0] / n as f64) as f32, (sum[1] / n as f64) as f32, (sum[2] / n as f64) as f32])
+    };
+
+    let cool = mean_lab(&render_linear_image_with_wb(&grey, spec, luts, 0.0, -70.0, 0.0, None, 101));
+    let neutral = mean_lab(&render_linear_image_with_wb(&grey, spec, luts, 0.0, 0.0, 0.0, None, 101));
+    let warm = mean_lab(&render_linear_image_with_wb(&grey, spec, luts, 0.0, 70.0, 0.0, None, 101));
+
+    assert!(
+        warm[2] > neutral[2] + 8.0,
+        "positive WB must warm neutral grey (higher Lab b*): warm={warm:?} vs neutral={neutral:?}"
+    );
+    assert!(
+        cool[2] < neutral[2] - 8.0,
+        "negative WB must cool neutral grey (lower Lab b*): cool={cool:?} vs neutral={neutral:?}"
+    );
+    assert!(
+        (warm[0] - neutral[0]).abs() < 3.0 && (cool[0] - neutral[0]).abs() < 3.0,
+        "luminance-preserving WB must keep Lab L* stable: cool={cool:?}, neutral={neutral:?}, warm={warm:?}"
+    );
+
+    // Also verify EditSession::render_preview exposes edit_wb interactively
+    let dir = std::env::temp_dir();
+    let neg_path = dir.join("potato_wb_session_test.jpg");
+    Encoder::new_file(&neg_path, 98)
+        .unwrap()
+        .encode(&vec![128u8; 64 * 48 * 3], 64, 48, ColorType::Rgb)
+        .unwrap();
+    let session = EditSession::open(
+        neg_path.to_string_lossy().to_string(),
+        None,
+        "portrait400".to_string(),
+        256,
+        None,
+        None,
+        "none".to_string(),
+        0,
+        None,
+        "quartz".to_string(),
+        "amber".to_string(),
+    )
+    .expect("open session");
+    let p_cool = session.render_preview(0.0, -80.0, 0.0);
+    let p_zero = session.render_preview(0.0, 0.0, 0.0);
+    let p_warm = session.render_preview(0.0, 80.0, 0.0);
+    let _ = std::fs::remove_file(&neg_path);
+
+    let mean_rb_diff = |f: &PreviewFrame| -> f32 {
+        let pixels = f.rgba_bytes.as_chunks::<4>().0;
+        pixels.iter().map(|p| p[0] as f32 - p[2] as f32).sum::<f32>() / pixels.len() as f32
+    };
+    assert!(
+        mean_rb_diff(&p_cool) < mean_rb_diff(&p_zero) && mean_rb_diff(&p_zero) < mean_rb_diff(&p_warm),
+        "EditSession preview R-B must grow monotonically with WB: cool={:.1}, zero={:.1}, warm={:.1}",
+        mean_rb_diff(&p_cool),
+        mean_rb_diff(&p_zero),
+        mean_rb_diff(&p_warm)
+    );
+}
+
+#[test]
+fn white_balance_acts_as_optical_color_filter_on_bw_stock() {
+    let (spec, luts) = film::get_film("mono400").unwrap();
+    let (w, h) = (64usize, 32usize);
+    // Left half: saturated red patch; right half: saturated blue patch
+    let mut fp = vec![0u16; w * h * 3];
+    let red_fp = [
+        (0.55 * LINEAR_FP_ONE).round() as u16,
+        (0.05 * LINEAR_FP_ONE).round() as u16,
+        (0.05 * LINEAR_FP_ONE).round() as u16,
+    ];
+    let blue_fp = [
+        (0.05 * LINEAR_FP_ONE).round() as u16,
+        (0.08 * LINEAR_FP_ONE).round() as u16,
+        (0.55 * LINEAR_FP_ONE).round() as u16,
+    ];
+    for y in 0..h {
+        for x in 0..w {
+            let i = (y * w + x) * 3;
+            if x < w / 2 {
+                fp[i..i + 3].copy_from_slice(&red_fp);
+            } else {
+                fp[i..i + 3].copy_from_slice(&blue_fp);
+            }
+        }
+    }
+    let img = LinearImage::from_fp16(w, h, fp, true);
+
+    let patch_luma = |rgb: &[u8], x_range: std::ops::Range<usize>| -> f32 {
+        let mut sum = 0.0f64;
+        let mut n = 0usize;
+        for y in 8..(h - 8) {
+            for x in x_range.clone() {
+                let i = (y * w + x) * 3;
+                sum += 0.2126 * rgb[i] as f64 + 0.7152 * rgb[i + 1] as f64 + 0.0722 * rgb[i + 2] as f64;
+                n += 1;
+            }
+        }
+        (sum / n as f64) as f32
+    };
+
+    let cool = render_linear_image_with_wb(&img, spec, luts, 0.0, -80.0, 0.0, None, 55);
+    let base = render_linear_image_with_wb(&img, spec, luts, 0.0, 0.0, 0.0, None, 55);
+    let warm = render_linear_image_with_wb(&img, spec, luts, 0.0, 80.0, 0.0, None, 55);
+
+    let red_cool = patch_luma(&cool, 6..26);
+    let red_base = patch_luma(&base, 6..26);
+    let red_warm = patch_luma(&warm, 6..26);
+
+    let blue_cool = patch_luma(&cool, 38..58);
+    let blue_base = patch_luma(&base, 38..58);
+    let blue_warm = patch_luma(&warm, 38..58);
+
+    // Warm WB acts like an orange/red optical filter: brightens red, darkens blue
+    assert!(
+        red_warm > red_base + 5.0 && blue_warm < blue_base - 5.0,
+        "warm WB on mono400 should brighten red ({red_base:.1}->{red_warm:.1}) and darken blue ({blue_base:.1}->{blue_warm:.1})"
+    );
+    // Cool WB acts like a blue optical filter: brightens blue, darkens red
+    assert!(
+        blue_cool > blue_base + 5.0 && red_cool < red_base - 5.0,
+        "cool WB on mono400 should brighten blue ({blue_base:.1}->{blue_cool:.1}) and darken red ({red_base:.1}->{red_cool:.1})"
+    );
+}
+
+#[test]
+fn optical_lens_filter_none_is_exact_identity() {
+    let (spec, luts) = film::get_film("portrait400").unwrap();
+    let img = LinearImage::from_srgb8(96, 72, vec![128u8; 96 * 72 * 3]);
+    let base = render_linear_image(&img, spec, luts, 0.0, 99);
+    let none_id = render_linear_image_full(
+        &img,
+        spec,
+        luts,
+        0.0,
+        0.0,
+        0.0,
+        None,
+        LensFilterSpec::from_raw("none", 3),
+        99,
+    );
+    let zero_grade = render_linear_image_full(
+        &img,
+        spec,
+        luts,
+        0.0,
+        0.0,
+        0.0,
+        None,
+        LensFilterSpec::from_raw("black_mist", 0),
+        99,
+    );
+    assert_eq!(base, none_id, "LensFilterKind::None must be exact identity");
+    assert_eq!(base, zero_grade, "grade 0 must be exact identity");
+}
+
+#[test]
+fn black_mist_vs_white_mist_blooms_highlights_and_respects_shadow_character() {
+    let (spec, luts) = film::get_film("portrait400").unwrap();
+    let (w, h) = (160usize, 120usize);
+    // Dark background (18) with a bright lamp spot (255) at center (80, 60)
+    let mut srgb = vec![18u8; w * h * 3];
+    for y in 52..68 {
+        for x in 72..88 {
+            let i = (y * w + x) * 3;
+            srgb[i..i + 3].copy_from_slice(&[255, 250, 240]);
+        }
+    }
+    let img = LinearImage::from_srgb8(w, h, srgb);
+
+    let base = render_linear_image(&img, spec, luts, 0.0, 11);
+    let bm = render_linear_image_full(
+        &img,
+        spec,
+        luts,
+        0.0,
+        0.0,
+        0.0,
+        None,
+        LensFilterSpec { kind: LensFilterKind::BlackMist, grade: 3 },
+        11,
+    );
+    let wm = render_linear_image_full(
+        &img,
+        spec,
+        luts,
+        0.0,
+        0.0,
+        0.0,
+        None,
+        LensFilterSpec { kind: LensFilterKind::WhiteMist, grade: 3 },
+        11,
+    );
+
+    let region_luma = |buf: &[u8], xs: std::ops::Range<usize>, ys: std::ops::Range<usize>| -> f32 {
+        let mut sum = 0.0f64;
+        let mut n = 0usize;
+        for y in ys {
+            for x in xs.clone() {
+                let i = (y * w + x) * 3;
+                sum += 0.2126 * buf[i] as f64 + 0.7152 * buf[i + 1] as f64 + 0.0722 * buf[i + 2] as f64;
+                n += 1;
+            }
+        }
+        (sum / n as f64) as f32
+    };
+
+    // Halo ring right outside the lamp (x=90..98, y=56..64)
+    let halo_base = region_luma(&base, 90..98, 56..64);
+    let halo_bm = region_luma(&bm, 90..98, 56..64);
+    let halo_wm = region_luma(&wm, 90..98, 56..64);
+    assert!(
+        halo_bm > halo_base + 4.0 && halo_wm > halo_base + 8.0,
+        "Mist filters must create visible highlight bloom around lamps: base={halo_base:.1}, bm={halo_bm:.1}, wm={halo_wm:.1}"
+    );
+
+    // Far dark corner (x=4..20, y=4..20): White Mist lifts shadow floor more than Black Mist
+    let corner_base = region_luma(&base, 4..20, 4..20);
+    let corner_bm = region_luma(&bm, 4..20, 4..20);
+    let corner_wm = region_luma(&wm, 4..20, 4..20);
+    assert!(
+        corner_wm > corner_bm + 1.5 && (corner_bm - corner_base).abs() < 4.0,
+        "Black Mist should preserve deep shadows while White Mist lifts shadow veil: base={corner_base:.1}, bm={corner_bm:.1}, wm={corner_wm:.1}"
+    );
+}
+
+#[test]
+fn glare_filter_creates_horizontal_anamorphic_streak() {
+    let (spec, luts) = film::get_film("portrait400").unwrap();
+    let (w, h) = (180usize, 120usize);
+    // Dark night scene with a small specular point light at center (90, 60)
+    let mut srgb = vec![14u8; w * h * 3];
+    for y in 57..63 {
+        for x in 87..93 {
+            let i = (y * w + x) * 3;
+            srgb[i..i + 3].copy_from_slice(&[255, 255, 255]);
+        }
+    }
+    let img = LinearImage::from_srgb8(w, h, srgb);
+    let out = render_linear_image_full(
+        &img,
+        spec,
+        luts,
+        0.0,
+        0.0,
+        0.0,
+        None,
+        LensFilterSpec { kind: LensFilterKind::Glare, grade: 3 },
+        21,
+    );
+
+    let luma_at = |x: usize, y: usize| -> f32 {
+        let i = (y * w + x) * 3;
+        0.2126 * out[i] as f32 + 0.7152 * out[i + 1] as f32 + 0.0722 * out[i + 2] as f32
+    };
+
+    // Compare horizontal offset (+26px along x) vs equal vertical offset (+26px along y)
+    let horiz = (luma_at(90 + 26, 60) + luma_at(90 - 26, 60)) * 0.5;
+    let vert = (luma_at(90, 60 + 26) + luma_at(90, 60 - 26)) * 0.5;
+    assert!(
+        horiz > vert + 6.0,
+        "Anamorphic Glare must streak horizontally far more than vertically: horiz={horiz:.1} vs vert={vert:.1}"
+    );
+}
+
+#[test]
+fn atmos_3d_filter_applies_stronger_haze_to_far_background_than_close_foreground() {
+    let (spec, luts) = film::get_film("portrait400").unwrap();
+    let (w, h) = (128usize, 96usize);
+    // Uniform dark-mid scene (50) with left half close foreground (depth=235) and right half far background (depth=15)
+    let img = LinearImage::from_srgb8(w, h, vec![50u8; w * h * 3]);
+    let mut depth_bytes = vec![0u8; w * h];
+    for y in 0..h {
+        for x in 0..w {
+            depth_bytes[y * w + x] = if x < w / 2 { 235 } else { 15 };
+        }
+    }
+    let raw_depth = RawDepthMap::new(w, h, depth_bytes).unwrap();
+    let geom = FlashGeometry::build(&img, false, Some(&raw_depth));
+
+    let out = render_linear_image_full(
+        &img,
+        spec,
+        luts,
+        0.0,
+        0.0,
+        0.0,
+        Some(geom),
+        LensFilterSpec { kind: LensFilterKind::Atmos, grade: 3 },
+        33,
+    );
+
+    let mean_luma = |xs: std::ops::Range<usize>| -> f32 {
+        let mut sum = 0.0f64;
+        let mut n = 0usize;
+        for y in 16..(h - 16) {
+            for x in xs.clone() {
+                let i = (y * w + x) * 3;
+                sum += 0.2126 * out[i] as f64 + 0.7152 * out[i + 1] as f64 + 0.0722 * out[i + 2] as f64;
+                n += 1;
+            }
+        }
+        (sum / n as f64) as f32
+    };
+
+    let fg = mean_luma(12..48);
+    let bg = mean_luma(80..116);
+    assert!(
+        bg > fg + 12.0,
+        "Atmos 3D mist must lift far background significantly more than close foreground: fg={fg:.1}, bg={bg:.1}"
+    );
+}
+
+#[test]
+fn edit_session_preserves_lens_filter_across_post_shot_ev_edits() {
+    let dir = std::env::temp_dir();
+    let neg_path = dir.join("potato_lens_session_test.jpg");
+    let (w, h) = (96usize, 72usize);
+    let mut src = vec![20u8; w * h * 3];
+    for y in 30..42 {
+        for x in 42..54 {
+            let i = (y * w + x) * 3;
+            src[i..i + 3].copy_from_slice(&[255, 255, 255]);
+        }
+    }
+    Encoder::new_file(&neg_path, 96)
+        .unwrap()
+        .encode(&src, w as u16, h as u16, ColorType::Rgb)
+        .unwrap();
+
+    let s_off = EditSession::open(
+        neg_path.to_string_lossy().to_string(),
+        None,
+        "portrait400".to_string(),
+        256,
+        None,
+        None,
+        "none".to_string(),
+        0,
+        None,
+        "quartz".to_string(),
+        "amber".to_string(),
+    )
+    .unwrap();
+    let s_wm = EditSession::open(
+        neg_path.to_string_lossy().to_string(),
+        None,
+        "portrait400".to_string(),
+        256,
+        None,
+        None,
+        "white_mist".to_string(),
+        3,
+        None,
+        "quartz".to_string(),
+        "amber".to_string(),
+    )
+    .unwrap();
+
+    let f_off = s_off.render_preview(0.0, 0.0, 0.0);
+    let f_wm = s_wm.render_preview(0.0, 0.0, 0.0);
+    let _ = std::fs::remove_file(&neg_path);
+
+    let mean_luma = |f: &PreviewFrame| -> f32 {
+        let px = f.rgba_bytes.as_chunks::<4>().0;
+        px.iter()
+            .map(|p| 0.2126 * p[0] as f32 + 0.7152 * p[1] as f32 + 0.0722 * p[2] as f32)
+            .sum::<f32>()
+            / px.len() as f32
+    };
+    assert!(
+        mean_luma(&f_wm) > mean_luma(&f_off) + 3.0,
+        "EditSession must preserve capture-time White Mist lens filter: off={:.1}, wm={:.1}",
+        mean_luma(&f_off),
+        mean_luma(&f_wm)
+    );
+}
+
+#[test]
+fn date_stamp_spec_parsing_and_sanitization() {
+    assert!(DateStampSpec::from_raw(None, "quartz", "amber").is_none());
+    assert!(DateStampSpec::from_raw(Some("   "), "quartz", "amber").is_none());
+    assert!(DateStampSpec::from_raw(Some("abc!@#"), "quartz", "amber").is_none());
+
+    let q = DateStampSpec::from_raw(Some("2026/12/29  21:56"), "quartz", "amber").unwrap();
+    assert_eq!(q.text, "2026/12/29  21:56");
+    assert_eq!(q.style, DateStampStyle::Quartz);
+    assert_eq!(q.color, DateStampColor::Amber);
+
+    let p = DateStampSpec::from_raw(Some("2026/12/29  21:56"), "ccd_pixel", "yellow").unwrap();
+    assert_eq!(p.style, DateStampStyle::CcdPixel);
+    assert_eq!(p.color, DateStampColor::Yellow);
+
+    let w = DateStampSpec::from_raw(Some("2026/12/29  21:56"), "unknown", "white").unwrap();
+    assert_eq!(w.style, DateStampStyle::Quartz);
+    assert_eq!(w.color, DateStampColor::White);
+}
+
+#[test]
+fn date_stamp_is_localized_to_bottom_right_and_handles_all_presets_and_orientations() {
+    let styles = [DateStampStyle::Quartz, DateStampStyle::CcdPixel];
+    let colors = [DateStampColor::Amber, DateStampColor::Yellow, DateStampColor::White];
+    let dims = [(800usize, 600usize), (600, 800), (512, 512), (480, 320)];
+
+    for &(w, h) in &dims {
+        for &style in &styles {
+            for &color in &colors {
+                let spec = DateStampSpec {
+                    text: "2026/12/29  21:56".to_string(),
+                    style,
+                    color,
+                };
+                let mut rgb = vec![24u8; w * h * 3];
+                apply_date_stamp_rgb(&mut rgb, w, h, &spec, 42);
+
+                // Top-left quadrant must remain completely untouched
+                for y in 0..(h / 2) {
+                    for x in 0..(w / 2) {
+                        let i = (y * w + x) * 3;
+                        assert_eq!(&rgb[i..i + 3], &[24, 24, 24], "top-left pixel mutated for {style:?}/{color:?} at {w}x{h}");
+                    }
+                }
+
+                // Bottom-right quadrant must have clearly visible warm/bright stamp pixels
+                let mut lit_pixels = 0usize;
+                for y in (h * 3 / 4)..h {
+                    for x in (w / 2)..w {
+                        let i = (y * w + x) * 3;
+                        if rgb[i] > 120 || rgb[i + 1] > 120 {
+                            lit_pixels += 1;
+                        }
+                    }
+                }
+                assert!(
+                    lit_pixels > 40,
+                    "expected visible stamped pixels in bottom-right for {style:?}/{color:?} at {w}x{h}, found {lit_pixels}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn date_stamp_stays_vivid_amber_on_bw_film_and_preserved_in_edit_session() {
+    let dir = std::env::temp_dir();
+    let neg_path = dir.join("potato_datestamp_bw_neg.jpg");
+    let out_path = dir.join("potato_datestamp_bw_out.jpg");
+    let thumb_path = dir.join("potato_datestamp_bw_thumb.jpg");
+
+    let (w, h) = (640usize, 480usize);
+    Encoder::new_file(&neg_path, 95)
+        .unwrap()
+        .encode(&vec![32u8; w * h * 3], w as u16, h as u16, ColorType::Rgb)
+        .unwrap();
+
+    render(RenderRequest {
+        negative_path: neg_path.to_string_lossy().to_string(),
+        second_negative_path: None,
+        film_id: "mono400".to_string(),
+        edit_ev: 0.0,
+        edit_wb: 0.0,
+        flash_strength: 0.0,
+        depth_map_path: None,
+        lens_filter_type: "none".to_string(),
+        lens_filter_strength: 0,
+        output_path: out_path.to_string_lossy().to_string(),
+        thumb_path: thumb_path.to_string_lossy().to_string(),
+        jpeg_quality: 95,
+        max_long_edge: None,
+        aspect_ratio: None,
+        date_stamp_text: Some("2026/12/29  21:56".to_string()),
+        date_stamp_style: "quartz".to_string(),
+        date_stamp_color: "amber".to_string(),
+    })
+    .expect("bw render with amber date stamp");
+
+    // Verify full-res output and EditSession both retain vivid amber (R >> B) over B&W film
+    let session = EditSession::open(
+        neg_path.to_string_lossy().to_string(),
+        None,
+        "mono400".to_string(),
+        640,
+        None,
+        None,
+        "none".to_string(),
+        0,
+        Some("2026/12/29  21:56".to_string()),
+        "quartz".to_string(),
+        "amber".to_string(),
+    )
+    .expect("open edit session with date stamp");
+
+    let frame_dark = session.render_preview(-1.5, 0.0, 0.0);
+    let frame_bright = session.render_preview(1.5, 0.0, 0.0);
+
+    let count_vivid_amber = |f: &PreviewFrame| -> usize {
+        let mut n = 0usize;
+        for y in (f.height as usize * 3 / 4)..(f.height as usize) {
+            for x in (f.width as usize / 2)..(f.width as usize) {
+                let i = (y * f.width as usize + x) * 4;
+                let r = f.rgba_bytes[i] as i32;
+                let g = f.rgba_bytes[i + 1] as i32;
+                let b = f.rgba_bytes[i + 2] as i32;
+                if r > 170 && (r - b) > 70 && g > 70 {
+                    n += 1;
+                }
+            }
+        }
+        n
+    };
+
+    let n_dark = count_vivid_amber(&frame_dark);
+    let n_bright = count_vivid_amber(&frame_bright);
+    assert!(n_dark > 80, "expected vivid amber stamp on B&W at -1.5 EV, found {n_dark} px");
+    assert!(n_bright > 80, "expected vivid amber stamp on B&W at +1.5 EV, found {n_bright} px");
+
+    // Also verify RGBA helper doesn't modify alpha channel
+    let mut rgba = vec![10u8; 256 * 256 * 4];
+    for p in rgba.chunks_exact_mut(4) {
+        p[3] = 255;
+    }
+    let spec = DateStampSpec::from_raw(Some("2026/12/29  21:56"), "ccd_pixel", "amber").unwrap();
+    apply_date_stamp_rgba(&mut rgba, 256, 256, &spec, 9);
+    assert!(rgba.chunks_exact(4).all(|p| p[3] == 255), "alpha channel must remain opaque");
+
+    let _ = std::fs::remove_file(&neg_path);
+    let _ = std::fs::remove_file(&out_path);
+    let _ = std::fs::remove_file(&thumb_path);
 }

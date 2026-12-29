@@ -7,10 +7,12 @@
 uniffi::setup_scaffolding!();
 
 pub mod color;
+pub mod date_stamp;
 pub mod emulsion;
 pub mod exposure;
 pub mod film;
 pub mod flash;
+pub mod lens_filter;
 pub mod negative;
 pub mod pipeline;
 
@@ -42,6 +44,11 @@ pub fn ev_to_ae_index(ev: f32, step: f32, min_index: i32, max_index: i32) -> i32
 #[uniffi::export]
 pub fn snap_ev(ev: f32, step: f32) -> f32 {
     exposure::snap_ev(ev, step)
+}
+
+#[uniffi::export]
+pub fn snap_wb(wb: f32, step: f32) -> f32 {
+    exposure::snap_wb(wb, step)
 }
 
 #[uniffi::export]

@@ -1,7 +1,8 @@
 //! Multi-core full-resolution film rendering pipeline (physically ordered):
 //!
-//! phone JPEG / Ultra HDR -> de-process to scene light -> exposure (EV) ->
+//! phone JPEG / Ultra HDR -> de-process to scene light -> exposure (EV) & white balance (WB) ->
 //! optional 3D Xenon flash relighting -> lens vignette ->
+//! optional optical lens filter (Black Mist / White Mist / Anamorphic Glare / 3D Atmos Mist) ->
 //! halation (back-scattered light re-exposing mostly the red record) -> log2 encode ->
 //! **LUT 1** (spectral layer exposure, DIR couplers, H&D curves -> dye densities) ->
 //! **per-layer density grain** -> **LUT 2** (dyes -> scan / print / projection -> display) -> JPEG.
@@ -16,10 +17,12 @@ use jpeg_encoder::{ColorType, Encoder};
 use rayon::prelude::*;
 
 use crate::color::{deprocess_rgb, desaturate_isp, fast_log2, srgb8_to_scene_lut, LINEAR_FP_INV};
+use crate::date_stamp::{apply_date_stamp_rgb, apply_date_stamp_rgba, DateStampSpec};
 use crate::emulsion::{LOG_MAX, LOG_MIN, MID_GREY};
-use crate::exposure::exposure_gain;
+use crate::exposure::{exposure_gain, wb_rgb_gains};
 use crate::film::{get_film, halation_threshold_linear, FilmLuts, FilmSpec};
 use crate::flash::{FlashGeometry, FlashUniforms, RawDepthMap};
+use crate::lens_filter::{LensFilterSpec, OpticalFilterUniforms};
 use crate::negative::{
     combine_double_exposure, decode_negative_bytes_cropped, resize_linear, LinearImage, PixelBuffer,
 };
@@ -30,6 +33,11 @@ const STRIP_ROWS: usize = 64;
 #[inline]
 fn sanitize_ev(ev: f32) -> f32 {
     if ev.is_finite() { ev.clamp(-4.0, 4.0) } else { 0.0 }
+}
+
+#[inline]
+fn sanitize_wb(wb: f32) -> f32 {
+    if wb.is_finite() { wb.clamp(-100.0, 100.0) } else { 0.0 }
 }
 
 #[inline]
@@ -45,16 +53,28 @@ pub struct RenderRequest {
     pub film_id: String,
     /// Post-shot exposure wheel offset in stops (`-2.0 ..= +2.0`).
     pub edit_ev: f32,
+    /// Post-shot white balance temperature offset (`-100.0 ..= +100.0`, `0.0` = neutral).
+    pub edit_wb: f32,
     /// Non-destructive 3D Xenon film flash strength (`0.0 ..= 1.0`, `0.0` = disabled).
     pub flash_strength: f32,
     /// Optional path to a `PDEP` monocular inverse-depth map file (`files/depth/{id}.bin`).
     pub depth_map_path: Option<String>,
+    /// Capture-time optical lens filter ID (`"none"`, `"black_mist"`, `"white_mist"`, `"glare"`, `"atmos"`).
+    pub lens_filter_type: String,
+    /// Capture-time optical lens filter strength grade (`0` = Off, `1..=3` = Light / Medium / Strong).
+    pub lens_filter_strength: u8,
     pub output_path: String,
     pub thumb_path: String,
     pub jpeg_quality: u8,
     pub max_long_edge: Option<u32>,
     /// Optional target aspect ratio (`long / short >= 1.0`, orientation-aware center crop).
     pub aspect_ratio: Option<f32>,
+    /// Optional capture-time vintage date/time stamp text (e.g. `"2026/12/29  21:56"`). `None` disables stamp.
+    pub date_stamp_text: Option<String>,
+    /// Date stamp typography preset (`"quartz"` or `"ccd_pixel"`).
+    pub date_stamp_style: String,
+    /// Date stamp color preset (`"amber"`, `"yellow"`, or `"white"`).
+    pub date_stamp_color: String,
 }
 
 #[derive(Debug, Clone, uniffi::Record)]
@@ -79,10 +99,12 @@ pub struct PreviewFrame {
 #[derive(uniffi::Object)]
 pub struct EditSession {
     proxy: LinearImage,
-    /// ~480px downscaled proxy shared between halation and guided depth refinement.
+    /// ~480px downscaled proxy shared between halation, optical lens filter, and guided depth refinement.
     proxy_small: LinearImage,
     /// Cached guided-refined 3D depth + off-axis shadow geometry (upgradable lazily via `set_depth_map`).
     flash_geom: Mutex<Option<Arc<FlashGeometry>>>,
+    lens_filter: LensFilterSpec,
+    date_stamp: Option<DateStampSpec>,
     film: &'static FilmSpec,
     luts: &'static FilmLuts,
     seed: u32,
@@ -91,6 +113,7 @@ pub struct EditSession {
 #[uniffi::export]
 impl EditSession {
     #[uniffi::constructor]
+    #[allow(clippy::too_many_arguments)]
     pub fn open(
         negative_path: String,
         second_negative_path: Option<String>,
@@ -98,6 +121,11 @@ impl EditSession {
         max_preview_edge: u32,
         depth_map_path: Option<String>,
         aspect_ratio: Option<f32>,
+        lens_filter_type: String,
+        lens_filter_strength: u8,
+        date_stamp_text: Option<String>,
+        date_stamp_style: String,
+        date_stamp_color: String,
     ) -> Result<std::sync::Arc<Self>, PotatoError> {
         let (film, luts) = get_film(&film_id).ok_or(PotatoError::InvalidFilm(film_id))?;
         let edge = max_preview_edge.clamp(320, 2560);
@@ -114,11 +142,15 @@ impl EditSession {
             None => None,
         };
         let initial_geom = raw_depth.as_ref().map(|d| FlashGeometry::build(&proxy_small, proxy.is_ultra_hdr, Some(d)));
+        let lens_filter = LensFilterSpec::from_raw(&lens_filter_type, lens_filter_strength);
+        let date_stamp = DateStampSpec::from_raw(date_stamp_text.as_deref(), &date_stamp_style, &date_stamp_color);
         let seed = proxy.checksum_seed();
         Ok(std::sync::Arc::new(Self {
             proxy,
             proxy_small,
             flash_geom: Mutex::new(initial_geom),
+            lens_filter,
+            date_stamp,
             film,
             luts,
             seed,
@@ -149,12 +181,15 @@ impl EditSession {
         self.proxy.height as u32
     }
 
-    /// Renders the cached proxy at `edit_ev` (`-2.0 ..= +2.0`) and `flash_strength` (`0.0 ..= 1.0`).
-    pub fn render_preview(&self, edit_ev: f32, flash_strength: f32) -> PreviewFrame {
+    /// Renders the cached proxy at `edit_ev` (`-2.0 ..= +2.0`), `edit_wb` (`-100.0 ..= +100.0`),
+    /// and `flash_strength` (`0.0 ..= 1.0`), preserving the capture-time optical lens filter.
+    pub fn render_preview(&self, edit_ev: f32, edit_wb: f32, flash_strength: f32) -> PreviewFrame {
         let t0 = std::time::Instant::now();
         let flash_s = sanitize_flash(flash_strength);
         let ev = sanitize_ev(edit_ev);
-        let geom = if flash_s > 1e-4 {
+        let wb = sanitize_wb(edit_wb);
+        let need_geom = flash_s > 1e-4 || self.lens_filter.uses_depth();
+        let geom = if need_geom {
             let mut guard = self.flash_geom.lock().unwrap_or_else(|e| e.into_inner());
             if guard.is_none() {
                 *guard = Some(FlashGeometry::build(&self.proxy_small, self.proxy.is_ultra_hdr, None));
@@ -170,8 +205,10 @@ impl EditSession {
             self.film,
             self.luts,
             ev,
+            wb,
             flash_s,
             geom,
+            self.lens_filter,
             self.seed,
         );
         let (w, h) = (self.proxy.width, self.proxy.height);
@@ -203,6 +240,10 @@ impl EditSession {
                 }
             }
         });
+
+        if let Some(ref stamp) = self.date_stamp {
+            apply_date_stamp_rgba(&mut rgba, w, h, stamp, self.seed);
+        }
 
         PreviewFrame {
             width: w as u32,
@@ -256,13 +297,21 @@ pub fn render_file(req: &RenderRequest) -> Result<RenderOutput, PotatoError> {
     let is_hdr = neg.is_ultra_hdr;
     let seed = neg.checksum_seed();
     let edit_ev = sanitize_ev(req.edit_ev);
+    let edit_wb = sanitize_wb(req.edit_wb);
     let flash_s = sanitize_flash(req.flash_strength);
+    let lens_filter = LensFilterSpec::from_raw(&req.lens_filter_type, req.lens_filter_strength);
+    let date_stamp = DateStampSpec::from_raw(
+        req.date_stamp_text.as_deref(),
+        &req.date_stamp_style,
+        &req.date_stamp_color,
+    );
 
     let (pw, ph) = halation_proxy_dims(&neg);
-    let need_small = film.halation.amount > 1e-4 || flash_s > 1e-4;
+    let need_small = film.halation.amount > 1e-4 || flash_s > 1e-4 || lens_filter.is_active();
     let small_proxy = if need_small { Some(resize_linear(&neg, pw, ph)) } else { None };
 
-    let flash_geom = if flash_s > 1e-4 {
+    let need_geom = flash_s > 1e-4 || lens_filter.uses_depth();
+    let flash_geom = if need_geom {
         let raw_depth = match req.depth_map_path.as_deref().filter(|p| !p.is_empty()) {
             Some(p) => Some(RawDepthMap::load_file(p)?),
             None => None,
@@ -273,22 +322,40 @@ pub fn render_file(req: &RenderRequest) -> Result<RenderOutput, PotatoError> {
     };
 
     if !req.thumb_path.is_empty() {
-        let (tw, th, thumb_rgb) = build_thumbnail_from_linear(
+        let (tw, th, mut thumb_rgb) = build_thumbnail_from_linear(
             &neg,
             small_proxy.as_ref(),
             film,
             luts,
             edit_ev,
+            edit_wb,
             flash_s,
             flash_geom.clone(),
+            lens_filter,
             seed,
             512,
         );
+        if let Some(ref stamp) = date_stamp {
+            apply_date_stamp_rgb(&mut thumb_rgb, tw, th, stamp, seed);
+        }
         encode_jpeg_file(&req.thumb_path, tw, th, &thumb_rgb, 88)?;
     }
 
-    let rgb_out =
-        render_owned_image_with_flash(neg, small_proxy.as_ref(), film, luts, edit_ev, flash_s, flash_geom, seed);
+    let mut rgb_out = render_owned_image_full(
+        neg,
+        small_proxy.as_ref(),
+        film,
+        luts,
+        edit_ev,
+        edit_wb,
+        flash_s,
+        flash_geom,
+        lens_filter,
+        seed,
+    );
+    if let Some(ref stamp) = date_stamp {
+        apply_date_stamp_rgb(&mut rgb_out, w, h, stamp, seed);
+    }
     encode_jpeg_file(&req.output_path, w, h, &rgb_out, req.jpeg_quality.clamp(70, 100))?;
 
     Ok(RenderOutput {
@@ -307,7 +374,7 @@ struct RowCtx {
 }
 
 struct RenderUniforms {
-    gain: f32,
+    channel_gain: [f32; 3],
     ultra_hdr: bool,
     grain_coord_scale: f32,
     grain_on: bool,
@@ -325,6 +392,7 @@ struct RenderUniforms {
     aspect_y: f32,
     seed: u32,
     flash: Option<FlashUniforms>,
+    optical_filter: Option<OpticalFilterUniforms>,
     halation_proxy: Option<HalationProxy>,
     scene_lut: &'static [f32; 256],
 }
@@ -339,19 +407,23 @@ impl RenderUniforms {
         film: &FilmSpec,
         luts: &FilmLuts,
         edit_ev: f32,
+        edit_wb: f32,
         flash_strength: f32,
         flash_geom: Option<Arc<FlashGeometry>>,
+        lens_filter: LensFilterSpec,
         seed: u32,
     ) -> Self {
         let (w, h) = (neg.width, neg.height);
         let long_edge = w.max(h).max(1) as f32;
         let aspect_x = w as f32 / long_edge;
         let aspect_y = h as f32 / long_edge;
-        let gain = exposure_gain(sanitize_ev(edit_ev));
+        let ev_gain = exposure_gain(sanitize_ev(edit_ev));
+        let wb_gains = wb_rgb_gains(sanitize_wb(edit_wb));
+        let channel_gain = [ev_gain * wb_gains[0], ev_gain * wb_gains[1], ev_gain * wb_gains[2]];
         let flash_s = sanitize_flash(flash_strength);
 
         let built_small;
-        let need_small = film.halation.amount > 1e-4 || flash_s > 1e-4;
+        let need_small = film.halation.amount > 1e-4 || flash_s > 1e-4 || lens_filter.is_active();
         let small_opt: Option<&LinearImage> = if need_small {
             Some(match small_proxy {
                 Some(s) => s,
@@ -365,12 +437,34 @@ impl RenderUniforms {
             None
         };
 
-        let flash = if flash_s > 1e-4 {
-            let geom = match flash_geom {
+        let need_geom = flash_s > 1e-4 || lens_filter.uses_depth();
+        let resolved_geom = if need_geom {
+            Some(match flash_geom {
                 Some(g) => g,
                 None => FlashGeometry::build(small_opt.unwrap(), neg.is_ultra_hdr, None),
-            };
-            Some(FlashUniforms::new(geom, flash_s, aspect_x, aspect_y))
+            })
+        } else {
+            None
+        };
+
+        let flash = if flash_s > 1e-4 {
+            Some(FlashUniforms::new(resolved_geom.clone().unwrap(), flash_s, aspect_x, aspect_y))
+        } else {
+            None
+        };
+
+        let optical_filter = if lens_filter.is_active() {
+            OpticalFilterUniforms::build(
+                lens_filter,
+                small_opt.unwrap(),
+                neg.is_ultra_hdr,
+                channel_gain,
+                flash.as_ref(),
+                film.vignette.amount,
+                aspect_x,
+                aspect_y,
+                if lens_filter.uses_depth() { resolved_geom } else { None },
+            )
         } else {
             None
         };
@@ -393,7 +487,7 @@ impl RenderUniforms {
             Some(compute_halation_from_small(
                 small,
                 neg.is_ultra_hdr,
-                gain,
+                channel_gain,
                 flash.as_ref(),
                 thresh,
                 film.halation.radius,
@@ -404,7 +498,7 @@ impl RenderUniforms {
         let shared = film.grain.shared.clamp(0.0, 1.0);
         let ls = film.grain.layer_size;
         Self {
-            gain,
+            channel_gain,
             ultra_hdr: neg.is_ultra_hdr,
             grain_coord_scale: (2400.0 / long_edge) / film.grain.size.max(0.25),
             grain_on: film.grain.amount > 1e-4,
@@ -422,6 +516,7 @@ impl RenderUniforms {
             aspect_y,
             seed,
             flash,
+            optical_filter,
             halation_proxy,
             scene_lut: srgb8_to_scene_lut(),
         }
@@ -462,7 +557,11 @@ impl RenderUniforms {
     #[inline(always)]
     fn shade_pixel(&self, luts: &FilmLuts, x: usize, row: &RowCtx, scene: [f32; 3]) -> [u8; 3] {
         let nx = (x as f32 + 0.5) * self.inv_w;
-        let mut s = [scene[0] * self.gain, scene[1] * self.gain, scene[2] * self.gain];
+        let mut s = [
+            scene[0] * self.channel_gain[0],
+            scene[1] * self.channel_gain[1],
+            scene[2] * self.channel_gain[2],
+        ];
 
         // 3D Depth-Aware Xenon flash strobe in scene-linear light (before vignette, halation & film LUTs).
         if let Some(ref flash) = self.flash {
@@ -475,6 +574,11 @@ impl RenderUniforms {
             let r2 = dx * dx + row.dy * row.dy;
             let falloff = (1.0 - self.vig_amt * r2 * 0.85).clamp(0.25, 1.0);
             s = [s[0] * falloff, s[1] * falloff, s[2] * falloff];
+        }
+
+        // Optical screw-on lens filter (Black Mist / White Mist / Anamorphic Glare / 3D Atmos).
+        if let Some(ref filter) = self.optical_filter {
+            s = filter.apply(nx, row.ny, s);
         }
 
         // Halation: light scattered back from the film base re-exposes the (mostly red) layers.
@@ -529,7 +633,7 @@ fn encode_log_fast(lin: f32) -> f32 {
 
 /// Consumes `neg`, mutating 8-bit `Srgb8` buffers **in-place** in 64-row parallel strips (zero copy!).
 pub fn render_owned_image(neg: LinearImage, film: &FilmSpec, luts: &FilmLuts, edit_ev: f32, seed: u32) -> Vec<u8> {
-    render_owned_image_with_flash(neg, None, film, luts, edit_ev, 0.0, None, seed)
+    render_owned_image_with_wb(neg, None, film, luts, edit_ev, 0.0, 0.0, None, seed)
 }
 
 /// Zero-copy owned render with optional 3D Xenon flash strength & precomputed geometry.
@@ -544,6 +648,50 @@ pub fn render_owned_image_with_flash(
     flash_geom: Option<Arc<FlashGeometry>>,
     seed: u32,
 ) -> Vec<u8> {
+    render_owned_image_with_wb(neg, small_proxy, film, luts, edit_ev, 0.0, flash_strength, flash_geom, seed)
+}
+
+/// Zero-copy owned render with exposure (EV), white balance (WB), and optional 3D Xenon flash.
+#[allow(clippy::too_many_arguments)]
+pub fn render_owned_image_with_wb(
+    neg: LinearImage,
+    small_proxy: Option<&LinearImage>,
+    film: &FilmSpec,
+    luts: &FilmLuts,
+    edit_ev: f32,
+    edit_wb: f32,
+    flash_strength: f32,
+    flash_geom: Option<Arc<FlashGeometry>>,
+    seed: u32,
+) -> Vec<u8> {
+    render_owned_image_full(
+        neg,
+        small_proxy,
+        film,
+        luts,
+        edit_ev,
+        edit_wb,
+        flash_strength,
+        flash_geom,
+        LensFilterSpec::none(),
+        seed,
+    )
+}
+
+/// Zero-copy owned render with exposure (EV), white balance (WB), 3D Xenon flash, and optical lens filter.
+#[allow(clippy::too_many_arguments)]
+pub fn render_owned_image_full(
+    neg: LinearImage,
+    small_proxy: Option<&LinearImage>,
+    film: &FilmSpec,
+    luts: &FilmLuts,
+    edit_ev: f32,
+    edit_wb: f32,
+    flash_strength: f32,
+    flash_geom: Option<Arc<FlashGeometry>>,
+    lens_filter: LensFilterSpec,
+    seed: u32,
+) -> Vec<u8> {
     let w = neg.width;
     let h = neg.height;
     if w == 0 || h == 0 {
@@ -555,7 +703,18 @@ pub fn render_owned_image_with_flash(
         PixelBuffer::LinearFp16(b) if b.len() < expected => return Vec::new(),
         _ => {}
     }
-    let u = RenderUniforms::with_sources(&neg, small_proxy, film, luts, edit_ev, flash_strength, flash_geom, seed);
+    let u = RenderUniforms::with_sources(
+        &neg,
+        small_proxy,
+        film,
+        luts,
+        edit_ev,
+        edit_wb,
+        flash_strength,
+        flash_geom,
+        lens_filter,
+        seed,
+    );
 
     match neg.buffer {
         PixelBuffer::Srgb8(mut buf) => {
@@ -598,7 +757,7 @@ pub fn render_owned_image_with_flash(
 
 /// Non-consuming render (used by thumbnails, contact sheets and tests).
 pub fn render_linear_image(neg: &LinearImage, film: &FilmSpec, luts: &FilmLuts, edit_ev: f32, seed: u32) -> Vec<u8> {
-    render_linear_image_with_flash(neg, film, luts, edit_ev, 0.0, None, seed)
+    render_linear_image_with_wb(neg, film, luts, edit_ev, 0.0, 0.0, None, seed)
 }
 
 /// Non-consuming render with optional 3D Xenon flash strength & depth geometry.
@@ -611,6 +770,47 @@ pub fn render_linear_image_with_flash(
     flash_geom: Option<Arc<FlashGeometry>>,
     seed: u32,
 ) -> Vec<u8> {
+    render_linear_image_with_wb(neg, film, luts, edit_ev, 0.0, flash_strength, flash_geom, seed)
+}
+
+/// Non-consuming render with exposure (EV), white balance (WB), and optional 3D Xenon flash.
+#[allow(clippy::too_many_arguments)]
+pub fn render_linear_image_with_wb(
+    neg: &LinearImage,
+    film: &FilmSpec,
+    luts: &FilmLuts,
+    edit_ev: f32,
+    edit_wb: f32,
+    flash_strength: f32,
+    flash_geom: Option<Arc<FlashGeometry>>,
+    seed: u32,
+) -> Vec<u8> {
+    render_linear_image_full(
+        neg,
+        film,
+        luts,
+        edit_ev,
+        edit_wb,
+        flash_strength,
+        flash_geom,
+        LensFilterSpec::none(),
+        seed,
+    )
+}
+
+/// Non-consuming render with exposure (EV), white balance (WB), 3D Xenon flash, and optical lens filter.
+#[allow(clippy::too_many_arguments)]
+pub fn render_linear_image_full(
+    neg: &LinearImage,
+    film: &FilmSpec,
+    luts: &FilmLuts,
+    edit_ev: f32,
+    edit_wb: f32,
+    flash_strength: f32,
+    flash_geom: Option<Arc<FlashGeometry>>,
+    lens_filter: LensFilterSpec,
+    seed: u32,
+) -> Vec<u8> {
     let (w, h) = (neg.width, neg.height);
     if w == 0 || h == 0 {
         return Vec::new();
@@ -621,7 +821,18 @@ pub fn render_linear_image_with_flash(
         PixelBuffer::LinearFp16(b) if b.len() < expected => return Vec::new(),
         _ => {}
     }
-    let u = RenderUniforms::with_sources(neg, None, film, luts, edit_ev, flash_strength, flash_geom, seed);
+    let u = RenderUniforms::with_sources(
+        neg,
+        None,
+        film,
+        luts,
+        edit_ev,
+        edit_wb,
+        flash_strength,
+        flash_geom,
+        lens_filter,
+        seed,
+    );
     let mut out = vec![0u8; w * h * 3];
     let strip_bytes = w * 3 * STRIP_ROWS;
 
@@ -648,15 +859,27 @@ fn build_thumbnail_from_linear(
     film: &FilmSpec,
     luts: &FilmLuts,
     edit_ev: f32,
+    edit_wb: f32,
     flash_strength: f32,
     flash_geom: Option<Arc<FlashGeometry>>,
+    lens_filter: LensFilterSpec,
     seed: u32,
     max_edge: usize,
 ) -> (usize, usize, Vec<u8>) {
     // Reuse the ~480px halation/flash proxy when available to avoid re-scanning 50-200MP negatives.
     if let Some(proxy) = small_proxy {
         let (tw, th) = (proxy.width, proxy.height);
-        let rgb = render_linear_image_with_flash(proxy, film, luts, edit_ev, flash_strength, flash_geom, seed);
+        let rgb = render_linear_image_full(
+            proxy,
+            film,
+            luts,
+            edit_ev,
+            edit_wb,
+            flash_strength,
+            flash_geom,
+            lens_filter,
+            seed,
+        );
         return (tw, th, rgb);
     }
     let long = neg.width.max(neg.height).max(1);
@@ -664,7 +887,18 @@ fn build_thumbnail_from_linear(
     let tw = ((neg.width as f32 * scale).round() as usize).max(1);
     let th = ((neg.height as f32 * scale).round() as usize).max(1);
     let small = resize_linear(neg, tw, th);
-    let rgb = render_owned_image_with_flash(small, None, film, luts, edit_ev, flash_strength, flash_geom, seed);
+    let rgb = render_owned_image_full(
+        small,
+        None,
+        film,
+        luts,
+        edit_ev,
+        edit_wb,
+        flash_strength,
+        flash_geom,
+        lens_filter,
+        seed,
+    );
     (tw, th, rgb)
 }
 
@@ -779,7 +1013,7 @@ pub fn halation_energy(scene: [f32; 3], thresh: f32) -> f32 {
 fn compute_halation_from_small(
     small: &LinearImage,
     ultra_hdr: bool,
-    gain: f32,
+    channel_gain: [f32; 3],
     flash: Option<&FlashUniforms>,
     thresh: f32,
     radius_frac: f32,
@@ -793,7 +1027,7 @@ fn compute_halation_from_small(
         for x in 0..pw {
             let i = y * pw + x;
             let s = deprocess_rgb(small.read_linear_rgb(i), ultra_hdr);
-            let mut lit = [s[0] * gain, s[1] * gain, s[2] * gain];
+            let mut lit = [s[0] * channel_gain[0], s[1] * channel_gain[1], s[2] * channel_gain[2]];
             if let Some(fl) = flash {
                 let nx = (x as f32 + 0.5) * inv_w;
                 lit = fl.apply(nx, ny, lit);

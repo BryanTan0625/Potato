@@ -180,7 +180,7 @@ class MainActivity : ComponentActivity() {
                                 savingPhotoIds = vm.savingPhotoIds,
                                 loadDisplayBitmap = { vm.repository.loadDisplayBitmap(it) },
                                 onBack = { vm.openGallery() },
-                                onAutoSaveExposure = { photo, newEv -> vm.autoSaveExposure(photo, newEv) },
+                                onAutoSaveEdits = { photo, newEv, newWb -> vm.autoSaveEdits(photo, newEv, newWb) },
                                 onDelete = { vm.deletePhoto(it) },
                                 onEnsureLocationResolved = { vm.ensurePhotoLocationResolved(it) },
                             )

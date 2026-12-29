@@ -147,8 +147,11 @@ fun RulerWheel(
             text = formatValue(value),
             color = colors.accent,
             fontSize = 13.sp,
+            lineHeight = 16.sp,
             fontWeight = FontWeight.SemiBold,
             fontFamily = FontFamily.Monospace,
+            softWrap = false,
+            maxLines = 1,
             modifier = Modifier
                 .padding(bottom = 4.dp)
                 .rotateInPlaceWithBounds(uiRotationDegrees),

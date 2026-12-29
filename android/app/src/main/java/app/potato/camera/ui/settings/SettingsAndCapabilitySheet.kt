@@ -78,7 +78,9 @@ fun SettingsAndCapabilitySheet(
     onFlashEffectStrengthChange: (Float) -> Unit,
     onShutterSoundChange: (Boolean) -> Unit,
     onShutterSoundPresetSelect: (ShutterSoundPreset) -> Unit,
+    onDateStampEnabledChange: (Boolean) -> Unit,
     onShowGridChange: (Boolean) -> Unit,
+    onRememberCameraSettingsChange: (Boolean) -> Unit,
     onSaveLocationChange: (Boolean) -> Unit,
     locationStatusMessage: String? = null,
     profile: CameraProfile?,
@@ -272,7 +274,16 @@ fun SettingsAndCapabilitySheet(
             }
             HorizontalDivider(color = colors.muted.copy(alpha = 0.16f))
 
-            // 5. Grid lines on/off
+            // 5. Vintage CCD Date & Time Stamp on/off
+            SettingToggleRow(
+                title = "Date & Time Stamp",
+                subtitle = "Bake vintage CCD date & time into saved photos",
+                checked = settings.dateStampEnabled,
+                onCheckedChange = onDateStampEnabledChange,
+            )
+            HorizontalDivider(color = colors.muted.copy(alpha = 0.16f))
+
+            // 6. Grid lines on/off
             SettingToggleRow(
                 title = "Grid Lines",
                 subtitle = "3×3 rule-of-thirds composition guide",
@@ -281,7 +292,16 @@ fun SettingsAndCapabilitySheet(
             )
             HorizontalDivider(color = colors.muted.copy(alpha = 0.16f))
 
-            // 6. Save location GPS on/off
+            // 6. Remember live-view camera settings across restarts
+            SettingToggleRow(
+                title = "Remember Camera Settings",
+                subtitle = "Keep film, ratio, lens filter, EV, zoom & controls across restarts",
+                checked = settings.rememberCameraSettings,
+                onCheckedChange = onRememberCameraSettingsChange,
+            )
+            HorizontalDivider(color = colors.muted.copy(alpha = 0.16f))
+
+            // 7. Save location GPS on/off
             SettingToggleRow(
                 title = "Save Location",
                 subtitle = "Embed GPS coordinates into photo EXIF",

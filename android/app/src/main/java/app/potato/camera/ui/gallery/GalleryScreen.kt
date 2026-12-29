@@ -90,6 +90,7 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import app.potato.camera.data.PhotoEntity
@@ -98,6 +99,7 @@ import app.potato.camera.ui.orientation.LocalUiRotation
 import app.potato.camera.ui.theme.PotatoTheme
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import java.util.Locale
 import kotlin.math.abs
 
 private val GRID_EDGE_PADDING = 3.dp
@@ -756,7 +758,7 @@ private fun GalleryTile(
                 }
             }
 
-            // Bottom caption badge showing film name and post-shot EV if adjusted
+            // Bottom caption badge showing film name, post-shot EV, and WB indicator dot if adjusted
             val badgeShape = RoundedCornerShape(4.dp)
             Row(
                 modifier = Modifier
@@ -774,14 +776,30 @@ private fun GalleryTile(
                     color = colors.onBackground,
                     fontSize = 9.sp,
                     maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false),
                 )
                 if (abs(photo.editEv) >= 0.05f) {
                     Text(
-                        text = "%+.1f".format(photo.editEv),
+                        text = "%+.1f".format(Locale.US, photo.editEv),
                         color = colors.accent,
                         fontSize = 9.sp,
                         fontWeight = FontWeight.Bold,
                         fontFamily = FontFamily.Monospace,
+                        maxLines = 1,
+                    )
+                }
+                if (abs(photo.editWb) >= 1f) {
+                    val wbDotColor = if (photo.editWb < 0f) {
+                        if (colors.isDark) Color(0xFF60B3FF) else Color(0xFF1E73BE)
+                    } else {
+                        if (colors.isDark) Color(0xFFF5A542) else Color(0xFFC47D16)
+                    }
+                    Box(
+                        modifier = Modifier
+                            .size(6.dp)
+                            .clip(CircleShape)
+                            .background(wbDotColor),
                     )
                 }
             }

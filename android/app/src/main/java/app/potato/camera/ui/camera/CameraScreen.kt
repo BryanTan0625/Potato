@@ -100,6 +100,7 @@ import app.potato.camera.CameraViewModel
 import app.potato.camera.camera.CameraController
 import app.potato.camera.camera.CaptureMode
 import app.potato.camera.camera.FlashMode
+import app.potato.camera.camera.LensFilterType
 import app.potato.camera.camera.PhotoRatio
 import app.potato.camera.camera.aspect
 import app.potato.camera.camera.fitAspectRect
@@ -111,6 +112,9 @@ import app.potato.camera.ui.components.FILTER_SCRUB_STEP_DP
 import app.potato.camera.ui.components.FilmBoxArt
 import app.potato.camera.ui.components.FilmGridOverlay
 import app.potato.camera.ui.components.FilmPickerStrip
+import app.potato.camera.ui.components.LENS_FILTER_SCRUB_STEP_DP
+import app.potato.camera.ui.components.LensFilterGlyph
+import app.potato.camera.ui.components.LensFilterPickerStrip
 import app.potato.camera.ui.components.MODE_SCRUB_STEP_DP
 import app.potato.camera.ui.components.ModePickerStrip
 import app.potato.camera.ui.components.RATIO_SCRUB_STEP_DP
@@ -129,7 +133,7 @@ import uniffi.potato_core.FilmInfo
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
-private enum class ActiveControl { MODE, FILTER_GRID, FILTER_STRIP, TIMER, EV, ZOOM, RATIO }
+private enum class ActiveControl { MODE, FILTER_GRID, FILTER_STRIP, TIMER, EV, ZOOM, RATIO, LENS_FILTER }
 
 private const val PILL_HOLD_ENGAGE_MS = 200L
 private const val LIVE_VIEW_WIDTH_FRACTION = 0.92f
@@ -312,6 +316,15 @@ fun CameraScreen(vm: CameraViewModel) {
         }
     }
 
+    val isLandscapeStreak = abs(uiRotation) > 45f
+    LaunchedEffect(vm.lensFilterType, vm.lensFilterStrength, isLandscapeStreak, rendererRef) {
+        rendererRef?.setLensFilter(
+            typeId = vm.lensFilterType.id,
+            grade = vm.lensFilterType.effectiveStrength(vm.lensFilterStrength),
+            isLandscapeDevice = isLandscapeStreak,
+        )
+    }
+
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
@@ -470,6 +483,11 @@ fun CameraScreen(vm: CameraViewModel) {
                         renderer.setTargetAspect(vm.aspectRatio.portraitAspect)
                         renderer.setSourceAspect(sourceAspect)
                         renderer.setBackdropStyle(bgArgb, cornerRadiusPx)
+                        renderer.setLensFilter(
+                            typeId = vm.lensFilterType.id,
+                            grade = vm.lensFilterType.effectiveStrength(vm.lensFilterStrength),
+                            isLandscapeDevice = abs(uiRotation) > 45f,
+                        )
                         setRenderer(renderer)
                         renderMode = GLSurfaceView.RENDERMODE_WHEN_DIRTY
                         vm.currentPreviewLut?.let { renderer.setFilmLut(it) }
@@ -941,6 +959,16 @@ fun CameraScreen(vm: CameraViewModel) {
                                 onSelect = { vm.selectAspectRatio(it) },
                             )
                         }
+                        ActiveControl.LENS_FILTER -> {
+                            LensFilterPickerStrip(
+                                types = LensFilterType.entries,
+                                selectedType = vm.lensFilterType,
+                                selectedStrength = vm.lensFilterStrength,
+                                onSelectType = { vm.selectLensFilterType(it) },
+                                onSelectStrength = { vm.selectLensFilterStrength(it) },
+                                onCycleStrength = { vm.cycleLensFilterStrength() },
+                            )
+                        }
                         ActiveControl.FILTER_GRID, null -> {}
                     }
                 }
@@ -997,12 +1025,20 @@ fun CameraScreen(vm: CameraViewModel) {
                 defaultValue = PhotoRatio.DEFAULT.ordinal.toFloat(),
             )
         }
+        val lensFilterScale = remember {
+            RulerScale(
+                min = 0f,
+                max = LensFilterType.entries.lastIndex.toFloat(),
+                step = 1f,
+                defaultValue = LensFilterType.DEFAULT.ordinal.toFloat(),
+            )
+        }
         val modeValue = if (vm.hasPendingFirstExposure) "1/2" else vm.captureMode.shortLabel
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 12.dp, vertical = 6.dp),
-            horizontalArrangement = Arrangement.spacedBy(10.dp, Alignment.CenterHorizontally),
+                .padding(horizontal = 8.dp, vertical = 6.dp),
+            horizontalArrangement = Arrangement.spacedBy(4.dp, Alignment.CenterHorizontally),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             ControlPill(
@@ -1036,6 +1072,7 @@ fun CameraScreen(vm: CameraViewModel) {
                     )
                     applyCaptureMode(CaptureMode.DEFAULT, closeDrawer = true)
                 },
+                modifier = Modifier.weight(1f),
                 onClick = {
                     view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
                     activeControl = if (activeControl == ActiveControl.MODE) null else ActiveControl.MODE
@@ -1066,6 +1103,7 @@ fun CameraScreen(vm: CameraViewModel) {
                     vm.updateTimerSeconds(0)
                     activeControl = null
                 },
+                modifier = Modifier.weight(1f),
                 onClick = {
                     vm.cancelCountdown()
                     view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
@@ -1097,6 +1135,7 @@ fun CameraScreen(vm: CameraViewModel) {
                     }
                     activeControl = null
                 },
+                modifier = Modifier.weight(1f),
                 onClick = {
                     view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
                     activeControl = if (activeControl == ActiveControl.EV) null else ActiveControl.EV
@@ -1128,6 +1167,7 @@ fun CameraScreen(vm: CameraViewModel) {
                     }
                     activeControl = null
                 },
+                modifier = Modifier.weight(1f),
                 onClick = {
                     view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
                     activeControl = if (activeControl == ActiveControl.ZOOM) null else ActiveControl.ZOOM
@@ -1168,9 +1208,51 @@ fun CameraScreen(vm: CameraViewModel) {
                     vm.selectAspectRatio(PhotoRatio.DEFAULT)
                     activeControl = null
                 },
+                modifier = Modifier.weight(1f),
                 onClick = {
                     view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
                     activeControl = if (activeControl == ActiveControl.RATIO) null else ActiveControl.RATIO
+                },
+            )
+            ControlPill(
+                contentDescription = "Lens filter ${vm.lensFilterType.fullTag(vm.lensFilterStrength) ?: "Off"}",
+                icon = { tint ->
+                    LensFilterGlyph(
+                        type = vm.lensFilterType,
+                        tint = tint,
+                        active = activeControl == ActiveControl.LENS_FILTER || vm.lensFilterType.isActive,
+                    )
+                },
+                value = vm.lensFilterType.pillReadout(vm.lensFilterStrength),
+                selected = activeControl == ActiveControl.LENS_FILTER,
+                highlighted = vm.lensFilterType.isActive,
+                uiRotationDegrees = uiRotation,
+                scrubScale = lensFilterScale,
+                scrubValue = vm.lensFilterType.ordinal.toFloat(),
+                scrubFullRangeDp = LENS_FILTER_SCRUB_STEP_DP * LensFilterType.entries.lastIndex,
+                invertScrubDirection = true,
+                onScrubStart = { activeControl = ActiveControl.LENS_FILTER },
+                onScrubValueChange = { rawIdx ->
+                    val idx = LensFilterType.clampedIndex(rawIdx, LensFilterType.entries.size)
+                    vm.previewLensFilterType(LensFilterType.entries[idx])
+                },
+                onScrubEnd = {
+                    vm.commitLensFilter()
+                    activeControl = null
+                },
+                onDoubleClick = {
+                    val changed = vm.lensFilterType.isActive
+                    view.performHapticFeedback(
+                        if (changed) HapticFeedbackConstants.LONG_PRESS
+                        else HapticFeedbackConstants.KEYBOARD_TAP
+                    )
+                    vm.resetLensFilter()
+                    activeControl = null
+                },
+                modifier = Modifier.weight(1f),
+                onClick = {
+                    view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                    activeControl = if (activeControl == ActiveControl.LENS_FILTER) null else ActiveControl.LENS_FILTER
                 },
             )
         }
@@ -1244,7 +1326,9 @@ fun CameraScreen(vm: CameraViewModel) {
             onFlashEffectStrengthChange = { vm.updateFlashEffectStrength(it) },
             onShutterSoundChange = { vm.updateShutterSound(it) },
             onShutterSoundPresetSelect = { vm.updateShutterSoundPreset(it) },
+            onDateStampEnabledChange = { vm.updateDateStampEnabled(it) },
             onShowGridChange = { vm.updateShowGrid(it) },
+            onRememberCameraSettingsChange = { vm.updateRememberCameraSettings(it) },
             onSaveLocationChange = { wantEnabled ->
                 if (!wantEnabled) {
                     locationStatusMessage = null
@@ -1310,195 +1394,208 @@ private fun ControlPill(
     val latestOnScrubEnd by rememberUpdatedState(onScrubEnd)
     val latestRotation by rememberUpdatedState(uiRotationDegrees)
 
-    // Pointer input wraps outside rotateInPlaceWithBounds so hit-testing matches the rotated bounds
-    // while pointer deltas stay in screen-horizontal coordinates (parallel to RulerWheel even at ±90°).
+    // Outer Box fills the equal-width Row slot and centers the rotated pill; pointer input sits
+    // outside rotateInPlaceWithBounds so hit-testing matches the rotated bounds while horizontal
+    // drag deltas stay in screen-horizontal coordinates (parallel to RulerWheel even at ±90°).
     Box(
-        modifier = modifier
-            .semantics(mergeDescendants = true) {
-                this.contentDescription = contentDescription
-                role = Role.Button
-                onClick {
-                    latestOnClick()
-                    true
-                }
-            }
-            .pointerInput(Unit) {
-                var lastTapUpMs = 0L
-                awaitEachGesture {
-                    val fullRangePx = latestFullRangeDp.dp.toPx().coerceAtLeast(1f)
-                    val down = awaitFirstDown(requireUnconsumed = false)
-                    val downPos = down.position
-                    val downUptimeMs = down.uptimeMillis
-                    val slop = viewConfiguration.touchSlop
-                    val pressOffset = if (abs(latestRotation) < 0.5f) {
-                        downPos
-                    } else {
-                        Offset(size.width * 0.5f, size.height * 0.5f)
+        modifier = modifier,
+        contentAlignment = Alignment.Center,
+    ) {
+        Box(
+            modifier = Modifier
+                .semantics(mergeDescendants = true) {
+                    this.contentDescription = contentDescription
+                    role = Role.Button
+                    onClick {
+                        latestOnClick()
+                        true
                     }
-                    val press = PressInteraction.Press(pressOffset)
-                    interactionSource.tryEmit(press)
-
-                    var releasedCleanly = false
-                    var scrubEngaged = false
-                    try {
-                        var liftedEarly = false
-                        var tapValid = true
-                        var tapUpMs = 0L
-                        var canceled = false
-
-                        val timedOut = withTimeoutOrNull(PILL_HOLD_ENGAGE_MS) {
-                            while (true) {
-                                val ev = awaitPointerEvent(PointerEventPass.Main)
-                                val ch = ev.changes.firstOrNull { it.id == down.id }
-                                if (ch == null || ch.isConsumed) {
-                                    canceled = true
-                                    break
-                                }
-                                val offset = ch.position - downPos
-                                if (ch.changedToUpIgnoreConsumed()) {
-                                    ch.consume()
-                                    tapValid = offset.getDistance() <= slop
-                                    tapUpMs = ch.uptimeMillis
-                                    liftedEarly = true
-                                    break
-                                }
-                                // Engage immediately if the user starts sliding horizontally past touch slop
-                                if (latestScale != null &&
-                                    abs(offset.x) > slop &&
-                                    abs(offset.x) >= abs(offset.y)
-                                ) {
-                                    ch.consume()
-                                    scrubEngaged = true
-                                    break
-                                }
-                            }
-                            Unit
-                        } == null
-
-                        if (canceled) {
-                            lastTapUpMs = 0L
-                            return@awaitEachGesture
+                }
+                .pointerInput(Unit) {
+                    var lastTapUpMs = 0L
+                    awaitEachGesture {
+                        val fullRangePx = latestFullRangeDp.dp.toPx().coerceAtLeast(1f)
+                        val down = awaitFirstDown(requireUnconsumed = false)
+                        val downPos = down.position
+                        val downUptimeMs = down.uptimeMillis
+                        val slop = viewConfiguration.touchSlop
+                        val pressOffset = if (abs(latestRotation) < 0.5f) {
+                            downPos
+                        } else {
+                            Offset(size.width * 0.5f, size.height * 0.5f)
                         }
-                        if (liftedEarly) {
-                            releasedCleanly = true
-                            if (tapValid) {
-                                val doubleClick = latestOnDoubleClick
-                                if (doubleClick != null && isDoubleTap(
-                                        lastTapUpMs = lastTapUpMs,
-                                        currentDownMs = downUptimeMs,
-                                        minTimeMs = viewConfiguration.doubleTapMinTimeMillis,
-                                        timeoutMs = viewConfiguration.doubleTapTimeoutMillis,
-                                    )
-                                ) {
-                                    lastTapUpMs = 0L
-                                    doubleClick()
-                                } else {
-                                    lastTapUpMs = tapUpMs
-                                    latestOnClick()
+                        val press = PressInteraction.Press(pressOffset)
+                        interactionSource.tryEmit(press)
+
+                        var releasedCleanly = false
+                        var scrubEngaged = false
+                        try {
+                            var liftedEarly = false
+                            var tapValid = true
+                            var tapUpMs = 0L
+                            var canceled = false
+
+                            val timedOut = withTimeoutOrNull(PILL_HOLD_ENGAGE_MS) {
+                                while (true) {
+                                    val ev = awaitPointerEvent(PointerEventPass.Main)
+                                    val ch = ev.changes.firstOrNull { it.id == down.id }
+                                    if (ch == null || ch.isConsumed) {
+                                        canceled = true
+                                        break
+                                    }
+                                    val offset = ch.position - downPos
+                                    if (ch.changedToUpIgnoreConsumed()) {
+                                        ch.consume()
+                                        tapValid = offset.getDistance() <= slop
+                                        tapUpMs = ch.uptimeMillis
+                                        liftedEarly = true
+                                        break
+                                    }
+                                    // Engage immediately if the user starts sliding horizontally past touch slop
+                                    if (latestScale != null &&
+                                        abs(offset.x) > slop &&
+                                        abs(offset.x) >= abs(offset.y)
+                                    ) {
+                                        ch.consume()
+                                        scrubEngaged = true
+                                        break
+                                    }
                                 }
-                            } else {
+                                Unit
+                            } == null
+
+                            if (canceled) {
                                 lastTapUpMs = 0L
+                                return@awaitEachGesture
                             }
-                            return@awaitEachGesture
-                        }
-                        if (timedOut && latestScale != null) {
-                            scrubEngaged = true
-                        }
-                        if (!scrubEngaged) {
+                            if (liftedEarly) {
+                                releasedCleanly = true
+                                if (tapValid) {
+                                    val doubleClick = latestOnDoubleClick
+                                    if (doubleClick != null && isDoubleTap(
+                                            lastTapUpMs = lastTapUpMs,
+                                            currentDownMs = downUptimeMs,
+                                            minTimeMs = viewConfiguration.doubleTapMinTimeMillis,
+                                            timeoutMs = viewConfiguration.doubleTapTimeoutMillis,
+                                        )
+                                    ) {
+                                        lastTapUpMs = 0L
+                                        doubleClick()
+                                    } else {
+                                        lastTapUpMs = tapUpMs
+                                        latestOnClick()
+                                    }
+                                } else {
+                                    lastTapUpMs = 0L
+                                }
+                                return@awaitEachGesture
+                            }
+                            if (timedOut && latestScale != null) {
+                                scrubEngaged = true
+                            }
+                            if (!scrubEngaged) {
+                                lastTapUpMs = 0L
+                                while (true) {
+                                    val ev = awaitPointerEvent(PointerEventPass.Main)
+                                    val ch = ev.changes.firstOrNull { it.id == down.id }
+                                    if (ch == null || !ch.pressed) {
+                                        releasedCleanly = ch != null
+                                        if (ch != null && (ch.position - downPos).getDistance() <= slop) {
+                                            ch.consume()
+                                            latestOnClick()
+                                        }
+                                        break
+                                    }
+                                }
+                                return@awaitEachGesture
+                            }
+
                             lastTapUpMs = 0L
+                            val scale = latestScale ?: return@awaitEachGesture
+                            var continuousNorm = scale.toNorm(latestValue)
+                            var lastVal = latestValue
+                            var lastHapticBucket = scale.hapticBucket(latestValue)
+
+                            latestOnScrubStart?.invoke()
+                            view.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+
                             while (true) {
                                 val ev = awaitPointerEvent(PointerEventPass.Main)
                                 val ch = ev.changes.firstOrNull { it.id == down.id }
                                 if (ch == null || !ch.pressed) {
                                     releasedCleanly = ch != null
-                                    if (ch != null && (ch.position - downPos).getDistance() <= slop) {
-                                        ch.consume()
-                                        latestOnClick()
-                                    }
+                                    ch?.consume()
                                     break
                                 }
-                            }
-                            return@awaitEachGesture
-                        }
+                                val dx = ch.position.x - ch.previousPosition.x
+                                ch.consume()
 
-                        lastTapUpMs = 0L
-                        val scale = latestScale ?: return@awaitEachGesture
-                        var continuousNorm = scale.toNorm(latestValue)
-                        var lastVal = latestValue
-                        var lastHapticBucket = scale.hapticBucket(latestValue)
-
-                        latestOnScrubStart?.invoke()
-                        view.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
-
-                        while (true) {
-                            val ev = awaitPointerEvent(PointerEventPass.Main)
-                            val ch = ev.changes.firstOrNull { it.id == down.id }
-                            if (ch == null || !ch.pressed) {
-                                releasedCleanly = ch != null
-                                ch?.consume()
-                                break
-                            }
-                            val dx = ch.position.x - ch.previousPosition.x
-                            ch.consume()
-
-                            if (scale.isValid && dx != 0f) {
-                                // RulerWheel dials (EV/Zoom): drag left increases value; direct chip strips (Ratio): drag right increases index
-                                val dir = if (latestInvertScrub) 1f else -1f
-                                continuousNorm = (continuousNorm + dir * dx / fullRangePx).coerceIn(0f, 1f)
-                                val next = scale.snap(scale.fromNorm(continuousNorm))
-                                val bucket = scale.hapticBucket(next)
-                                if (scale.crossedDefault(lastVal, next)) {
-                                    lastHapticBucket = bucket
-                                    view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
-                                } else if (bucket != lastHapticBucket) {
-                                    lastHapticBucket = bucket
-                                    view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
-                                }
-                                if (abs(next - lastVal) > 1e-4f) {
-                                    lastVal = next
-                                    latestOnScrubValueChange?.invoke(next)
+                                if (scale.isValid && dx != 0f) {
+                                    // RulerWheel dials (EV/Zoom): drag left increases value; direct chip strips (Ratio): drag right increases index
+                                    val dir = if (latestInvertScrub) 1f else -1f
+                                    continuousNorm = (continuousNorm + dir * dx / fullRangePx).coerceIn(0f, 1f)
+                                    val next = scale.snap(scale.fromNorm(continuousNorm))
+                                    val bucket = scale.hapticBucket(next)
+                                    if (scale.crossedDefault(lastVal, next)) {
+                                        lastHapticBucket = bucket
+                                        view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                                    } else if (bucket != lastHapticBucket) {
+                                        lastHapticBucket = bucket
+                                        view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                                    }
+                                    if (abs(next - lastVal) > 1e-4f) {
+                                        lastVal = next
+                                        latestOnScrubValueChange?.invoke(next)
+                                    }
                                 }
                             }
-                        }
-                    } finally {
-                        interactionSource.tryEmit(
-                            if (releasedCleanly) PressInteraction.Release(press)
-                            else PressInteraction.Cancel(press)
-                        )
-                        if (scrubEngaged) {
-                            latestOnScrubEnd?.invoke()
+                        } finally {
+                            interactionSource.tryEmit(
+                                if (releasedCleanly) PressInteraction.Release(press)
+                                else PressInteraction.Cancel(press)
+                            )
+                            if (scrubEngaged) {
+                                latestOnScrubEnd?.invoke()
+                            }
                         }
                     }
                 }
-            }
-            .rotateInPlaceWithBounds(uiRotationDegrees),
-    ) {
-        Column(
-            modifier = Modifier
-                .widthIn(min = 48.dp)
-                .clip(shape)
-                .background(if (selected) colors.surface else Color.Transparent)
-                .then(
-                    if (selected) {
-                        Modifier.border(1.dp, colors.accent.copy(alpha = 0.75f), shape)
-                    } else {
-                        Modifier
-                    }
-                )
-                .indication(interactionSource, LocalIndication.current)
-                .padding(horizontal = 8.dp, vertical = 6.dp),
-            horizontalAlignment = Alignment.CenterHorizontally,
+                .rotateInPlaceWithBounds(uiRotationDegrees),
         ) {
-            icon(iconTint)
-            Spacer(Modifier.height(3.dp))
-            Text(
-                text = value,
-                color = valueTint,
-                fontSize = 10.sp,
-                fontWeight = if (selected || highlighted) FontWeight.SemiBold else FontWeight.Medium,
-                fontFamily = FontFamily.Monospace,
-                maxLines = 1,
-            )
+            Column(
+                modifier = Modifier
+                    .widthIn(min = 50.dp)
+                    .clip(shape)
+                    .background(if (selected) colors.surface else Color.Transparent)
+                    .then(
+                        if (selected) {
+                            Modifier.border(1.dp, colors.accent.copy(alpha = 0.75f), shape)
+                        } else {
+                            Modifier
+                        }
+                    )
+                    .indication(interactionSource, LocalIndication.current)
+                    .padding(horizontal = 4.dp, vertical = 5.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+            ) {
+                Box(
+                    modifier = Modifier.size(20.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    icon(iconTint)
+                }
+                Spacer(Modifier.height(3.dp))
+                Text(
+                    text = value,
+                    color = valueTint,
+                    fontSize = 10.sp,
+                    lineHeight = 12.sp,
+                    fontWeight = if (selected || highlighted) FontWeight.SemiBold else FontWeight.Medium,
+                    fontFamily = FontFamily.Monospace,
+                    softWrap = false,
+                    maxLines = 1,
+                )
+            }
         }
     }
 }

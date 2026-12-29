@@ -13,6 +13,10 @@ import android.os.Environment
 import android.provider.MediaStore
 import android.util.Log
 import androidx.exifinterface.media.ExifInterface
+import app.potato.camera.camera.DateStampColor
+import app.potato.camera.camera.DateStampFormatter
+import app.potato.camera.camera.DateStampStyle
+import app.potato.camera.camera.LensFilterType
 import app.potato.camera.camera.PhotoRatio
 import app.potato.camera.camera.Quality
 import app.potato.camera.ml.DepthEstimator
@@ -74,6 +78,11 @@ class PhotoRepository(context: Context) {
         aspectRatio: PhotoRatio = PhotoRatio.DEFAULT,
         flashFired: Boolean = false,
         flashEffectStrength: Float = DEFAULT_FLASH_STRENGTH,
+        lensFilterType: LensFilterType = LensFilterType.OFF,
+        lensFilterStrength: Int = 0,
+        dateStampEnabled: Boolean = false,
+        dateStampStyle: DateStampStyle = DateStampStyle.DEFAULT,
+        dateStampColor: DateStampColor = DateStampColor.DEFAULT,
         location: Location? = null,
         secondNegativeBytes: ByteArray? = null,
         firstFlashFired: Boolean = flashFired,
@@ -101,6 +110,10 @@ class PhotoRepository(context: Context) {
             Quality.STANDARD -> 2640
         }
         val initialFlashStrength = if (flashFired) flashEffectStrength.coerceIn(0f, 1f) else 0f
+        val effectiveLensStrength = lensFilterType.effectiveStrength(lensFilterStrength)
+        val effectiveLensType = if (effectiveLensStrength > 0) lensFilterType else LensFilterType.OFF
+        val needsDepthMap = initialFlashStrength > 0f || (effectiveLensType.usesDepth && effectiveLensStrength > 0)
+        val stampText: String? = if (dateStampEnabled) DateStampFormatter.format(createdAt) else null
 
         try {
             negFile.writeBytes(negativeBytes)
@@ -118,7 +131,7 @@ class PhotoRepository(context: Context) {
                 negFile
             }
             val savedDepthPath: String? = if (
-                initialFlashStrength > 0f &&
+                needsDepthMap &&
                 depthEstimator.estimateToFile(depthSourceFile, depthFile, aspectRatio.longOverShort)
             ) {
                 depthFile.absolutePath
@@ -132,13 +145,19 @@ class PhotoRepository(context: Context) {
                     secondNegativePath = neg2File?.absolutePath,
                     filmId = film.id,
                     editEv = 0f,
+                    editWb = 0f,
                     flashStrength = initialFlashStrength,
                     depthMapPath = savedDepthPath,
+                    lensFilterType = effectiveLensType.id,
+                    lensFilterStrength = effectiveLensStrength.toUByte(),
                     outputPath = tempOut.absolutePath,
                     thumbPath = thumbFile.absolutePath,
                     jpegQuality = 95u.toUByte(),
                     maxLongEdge = maxLongEdge?.toUInt(),
                     aspectRatio = aspectRatio.longOverShort,
+                    dateStampText = stampText,
+                    dateStampStyle = dateStampStyle.id,
+                    dateStampColor = dateStampColor.id,
                 )
             )
 
@@ -148,7 +167,9 @@ class PhotoRepository(context: Context) {
                 filmName = film.name,
                 iso = film.iso.toInt(),
                 editEv = 0f,
+                editWb = 0f,
                 flashStrength = initialFlashStrength,
+                lensFilterTag = effectiveLensType.fullTag(effectiveLensStrength),
                 isDoubleExposure = neg2File != null,
                 isLivePhoto = motionFile != null,
                 location = location,
@@ -192,6 +213,12 @@ class PhotoRepository(context: Context) {
                 motionPresentationUs = if (motionFile != null) motionPresentationUs.coerceAtLeast(0L) else 0L,
                 latitude = location?.latitude,
                 longitude = location?.longitude,
+                editWb = 0f,
+                lensFilterType = effectiveLensType.id,
+                lensFilterStrength = effectiveLensStrength,
+                dateStampText = stampText,
+                dateStampStyle = dateStampStyle.id,
+                dateStampColor = dateStampColor.id,
             )
             return entity
         } catch (e: Exception) {
@@ -215,10 +242,14 @@ class PhotoRepository(context: Context) {
         negativeFile: File,
         filmId: String,
         aspectRatio: PhotoRatio,
+        lensFilterType: LensFilterType = LensFilterType.OFF,
+        lensFilterStrength: Int = 0,
         maxEdge: UInt = 960u,
     ): Bitmap? {
         var session: EditSession? = null
         return try {
+            val effectiveStrength = lensFilterType.effectiveStrength(lensFilterStrength)
+            val effectiveType = if (effectiveStrength > 0) lensFilterType else LensFilterType.OFF
             session = EditSession.open(
                 negativePath = negativeFile.absolutePath,
                 secondNegativePath = null,
@@ -226,8 +257,13 @@ class PhotoRepository(context: Context) {
                 maxPreviewEdge = maxEdge,
                 depthMapPath = null,
                 aspectRatio = aspectRatio.longOverShort,
+                lensFilterType = effectiveType.id,
+                lensFilterStrength = effectiveStrength.toUByte(),
+                dateStampText = null,
+                dateStampStyle = DateStampStyle.DEFAULT.id,
+                dateStampColor = DateStampColor.DEFAULT.id,
             )
-            val frame = session.renderPreview(0f, 0f)
+            val frame = session.renderPreview(0f, 0f, 0f)
             val w = frame.width.toInt()
             val h = frame.height.toInt()
             if (w <= 0 || h <= 0) return null
@@ -257,11 +293,16 @@ class PhotoRepository(context: Context) {
     }
 
     /**
-     * Re-renders full-resolution from the original negative at [newEditEv] while preserving
-     * the shot's original capture-time `flashStrength` and `depthMapPath`, and replaces the
-     * exported `DCIM/Potato` file in place.
+     * Re-renders full-resolution from the original negative at [newEditEv] and [newEditWb] while
+     * preserving the shot's original capture-time `flashStrength` and `depthMapPath`, and replaces
+     * the exported `DCIM/Potato` file in place.
      */
-    suspend fun reEditExposure(photoId: String, newEditEv: Float, filmIso: Int): PhotoEntity? {
+    suspend fun reEditAdjustments(
+        photoId: String,
+        newEditEv: Float,
+        newEditWb: Float,
+        filmIso: Int,
+    ): PhotoEntity? {
         val existing = dao.getById(photoId) ?: return null
         val negFile = File(existing.negativePath)
         if (!negFile.exists()) return null
@@ -273,10 +314,14 @@ class PhotoRepository(context: Context) {
 
         val clampedEv = newEditEv.coerceIn(-2f, 2f)
         val snappedEv = if (abs(clampedEv) < 0.01f) 0f else uniffi.potato_core.snapEv(clampedEv, 0.01f)
+        val clampedWb = newEditWb.coerceIn(-100f, 100f)
+        val snappedWb = if (abs(clampedWb) < 1f) 0f else uniffi.potato_core.snapWb(clampedWb, 5f)
         val persistedDepthPath = existing.depthMapPath?.takeIf { isValidPdepFile(File(it)) }
         val persistedSecondNegPath = existing.secondNegativePath?.takeIf { File(it).exists() }
         val persistedMotionFile = existing.motionVideoPath?.let(::File)?.takeIf { it.exists() && it.length() > 1024L }
         val photoAspect = PhotoRatio.fromRaw(existing.aspectRatio).longOverShort
+        val persistedLensType = LensFilterType.fromRaw(existing.lensFilterType)
+        val persistedLensStrength = persistedLensType.effectiveStrength(existing.lensFilterStrength)
 
         try {
             val renderOut = uniffi.potato_core.render(
@@ -285,13 +330,19 @@ class PhotoRepository(context: Context) {
                     secondNegativePath = persistedSecondNegPath,
                     filmId = existing.filmId,
                     editEv = snappedEv,
+                    editWb = snappedWb,
                     flashStrength = existing.flashStrength,
                     depthMapPath = persistedDepthPath,
+                    lensFilterType = if (persistedLensStrength > 0) persistedLensType.id else LensFilterType.OFF.id,
+                    lensFilterStrength = persistedLensStrength.toUByte(),
                     outputPath = tempOut.absolutePath,
                     thumbPath = tempThumb.absolutePath,
                     jpegQuality = 95u.toUByte(),
                     maxLongEdge = existing.maxLongEdge?.toUInt(),
                     aspectRatio = photoAspect,
+                    dateStampText = existing.dateStampText,
+                    dateStampStyle = existing.dateStampStyle,
+                    dateStampColor = existing.dateStampColor,
                 )
             )
             // Atomically replace thumbnail so concurrent Gallery/ViewModel decodes never see torn JPEGs.
@@ -309,7 +360,9 @@ class PhotoRepository(context: Context) {
                 filmName = existing.filmName,
                 iso = filmIso,
                 editEv = snappedEv,
+                editWb = snappedWb,
                 flashStrength = existing.flashStrength,
+                lensFilterTag = persistedLensType.fullTag(persistedLensStrength),
                 isDoubleExposure = persistedSecondNegPath != null,
                 isLivePhoto = persistedMotionFile != null,
                 location = null,
@@ -333,6 +386,7 @@ class PhotoRepository(context: Context) {
 
             val updated = existing.copy(
                 editEv = snappedEv,
+                editWb = snappedWb,
                 width = renderOut.width.toInt(),
                 height = renderOut.height.toInt(),
                 negativeIsHdr = renderOut.isUltraHdrSource,
@@ -501,7 +555,9 @@ class PhotoRepository(context: Context) {
         filmName: String,
         iso: Int,
         editEv: Float,
+        editWb: Float = 0f,
         flashStrength: Float,
+        lensFilterTag: String? = null,
         isDoubleExposure: Boolean,
         isLivePhoto: Boolean,
         location: Location?,
@@ -516,7 +572,7 @@ class PhotoRepository(context: Context) {
             if (location != null) {
                 dst.setGpsInfo(location)
             } else if (prevExportUri != null) {
-                // Preserve GPS tags written at capture time when re-editing exposure
+                // Preserve GPS tags written at capture time when re-editing adjustments
                 runCatching {
                     appContext.contentResolver.openInputStream(prevExportUri)?.use { prevStream ->
                         val prevExif = ExifInterface(prevStream)
@@ -528,11 +584,13 @@ class PhotoRepository(context: Context) {
             }
             dst.setAttribute(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL.toString())
             val evTag = if (abs(editEv) < 0.04f) "" else ", EV %+.1f".format(Locale.US, editEv)
+            val wbTag = if (abs(editWb) < 1f) "" else ", WB %+.0f".format(Locale.US, editWb)
             val flashTag = if (flashStrength < 0.01f) "" else ", Flash %.0f%%".format(Locale.US, flashStrength * 100f)
+            val lensTag = if (lensFilterTag.isNullOrBlank()) "" else ", $lensFilterTag"
             val dblTag = if (isDoubleExposure) ", Double Exposure" else ""
             val liveTag = if (isLivePhoto) ", Live Photo" else ""
-            dst.setAttribute(ExifInterface.TAG_SOFTWARE, "Potato ($filmName$dblTag$liveTag$evTag$flashTag)")
-            dst.setAttribute(ExifInterface.TAG_IMAGE_DESCRIPTION, "Potato Film: $filmName (ISO $iso)$dblTag$liveTag$evTag$flashTag")
+            dst.setAttribute(ExifInterface.TAG_SOFTWARE, "Potato ($filmName$lensTag$dblTag$liveTag$evTag$wbTag$flashTag)")
+            dst.setAttribute(ExifInterface.TAG_IMAGE_DESCRIPTION, "Potato Film: $filmName (ISO $iso)$lensTag$dblTag$liveTag$evTag$wbTag$flashTag")
             dst.saveAttributes()
         }
     }

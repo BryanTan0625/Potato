@@ -19,6 +19,11 @@ enum class CaptureMode(
     companion object {
         val DEFAULT: CaptureMode = NORMAL
 
+        fun fromRaw(raw: String?): CaptureMode {
+            if (raw.isNullOrBlank()) return DEFAULT
+            return entries.firstOrNull { it.name.equals(raw, ignoreCase = true) } ?: DEFAULT
+        }
+
         /** Clamps a continuous horizontal drag accumulator to a valid mode index in `0 until count`. */
         fun clampedIndex(continuousIndex: Float, count: Int = entries.size): Int {
             if (count <= 0) return 0

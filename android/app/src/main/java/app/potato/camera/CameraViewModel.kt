@@ -18,8 +18,11 @@ import androidx.lifecycle.viewModelScope
 import app.potato.camera.camera.CameraController
 import app.potato.camera.camera.CameraProfile
 import app.potato.camera.camera.CaptureMode
+import app.potato.camera.camera.DateStampColor
+import app.potato.camera.camera.DateStampStyle
 import app.potato.camera.camera.DeviceCapabilityProbe
 import app.potato.camera.camera.FlashMode
+import app.potato.camera.camera.LensFilterType
 import app.potato.camera.camera.PhotoRatio
 import app.potato.camera.camera.Quality
 import app.potato.camera.data.PhotoEntity
@@ -47,6 +50,7 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
@@ -117,7 +121,13 @@ class CameraViewModel(app: Application) : AndroidViewModel(app) {
         private set
     var aspectRatio by mutableStateOf(PhotoRatio.DEFAULT)
         private set
-    /** Self-timer delay in seconds (`0` = Off, `1..10`). Starts Off on fresh launch like Flash. */
+    /** Active optical screw-on lens filter (`OFF`, `BLACK_MIST`, `WHITE_MIST`, `GLARE`, `ATMOS`). */
+    var lensFilterType by mutableStateOf(LensFilterType.DEFAULT)
+        private set
+    /** Active optical lens filter grade (`1..3`, preserved across type switches; effective `0` when [lensFilterType] is OFF). */
+    var lensFilterStrength by mutableIntStateOf(LensFilterType.DEFAULT_STRENGTH)
+        private set
+    /** Self-timer delay in seconds (`0` = Off, `1..10`). */
     var timerSeconds by mutableIntStateOf(0)
         private set
     /** Active self-timer countdown remaining in seconds (`0` when idle). */
@@ -158,11 +168,12 @@ class CameraViewModel(app: Application) : AndroidViewModel(app) {
     /** Shutter is locked until BOTH 1.5 s film-advance delay AND full-resolution Rust render finish. */
     var shutterBusy by mutableStateOf(false)
         private set
-    /** IDs of photos currently auto-saving a full-resolution exposure re-render in the background. */
+    /** IDs of photos currently auto-saving a full-resolution adjustment re-render in the background. */
     var savingPhotoIds by mutableStateOf<Set<String>>(emptySet())
         private set
+    private data class PendingPhotoEdit(val ev: Float, val wb: Float)
     private val saveMutexByPhoto = ConcurrentHashMap<String, Mutex>()
-    private val pendingEvByPhoto = ConcurrentHashMap<String, Float>()
+    private val pendingEditsByPhoto = ConcurrentHashMap<String, PendingPhotoEdit>()
     private val activeSaveCountByPhoto = ConcurrentHashMap<String, AtomicInteger>()
     private val resolvingLocationIds = ConcurrentHashMap.newKeySet<String>()
     var lastThumbnail by mutableStateOf<Bitmap?>(null)
@@ -212,19 +223,52 @@ class CameraViewModel(app: Application) : AndroidViewModel(app) {
             films = catalog
             val ctrl = probed?.let { CameraController(app, it) }
             controller = ctrl
-            val curSettings = settings.value
+            val curSettings = settingsRepo.settings.first()
             ctrl?.setQuality(curSettings.quality)
+            ctrl?.deviceOrientation = snappedSensorOrientation
+
+            if (curSettings.rememberCameraSettings) {
+                val restoredFilm = catalog.firstOrNull { it.id == curSettings.selectedFilmId } ?: catalog.firstOrNull()
+                if (restoredFilm != null) {
+                    applySelectedFilm(restoredFilm)
+                }
+                aspectRatio = curSettings.aspectRatio
+                lensFilterType = curSettings.lensFilterType
+                lensFilterStrength = curSettings.lensFilterStrength
+                    .coerceIn(LensFilterType.MIN_STRENGTH, LensFilterType.MAX_STRENGTH)
+                captureMode = curSettings.captureMode
+                timerSeconds = curSettings.timerSeconds.coerceIn(0, MAX_TIMER_SECONDS)
+                if (probed != null) {
+                    zoom = curSettings.zoom.coerceIn(probed.zoomMin, probed.zoomMax)
+                    ev = if (probed.aeCompensationMax > probed.aeCompensationMin) {
+                        uniffi.potato_core.snapEv(curSettings.ev.coerceIn(probed.evMin, probed.evMax), probed.evUiStep)
+                    } else {
+                        0f
+                    }
+                    flashMode = if (probed.flashAvailable) curSettings.flashMode else FlashMode.OFF
+                }
+            } else {
+                val defaultFilm = catalog.firstOrNull { it.id == "portrait400" } ?: catalog.firstOrNull()
+                if (defaultFilm != null) {
+                    applySelectedFilm(defaultFilm)
+                }
+                aspectRatio = PhotoRatio.DEFAULT
+                lensFilterType = LensFilterType.DEFAULT
+                lensFilterStrength = LensFilterType.DEFAULT_STRENGTH
+                captureMode = CaptureMode.DEFAULT
+                timerSeconds = 0
+                ev = 0f
+                if (probed != null) {
+                    zoom = 1f.coerceIn(probed.zoomMin, probed.zoomMax)
+                }
+                flashMode = FlashMode.OFF
+            }
+
             ctrl?.setFlashMode(flashMode)
             ctrl?.setEv(ev)
             ctrl?.setZoom(zoom)
-            ctrl?.deviceOrientation = snappedSensorOrientation
-
-            val initialFilm = catalog.firstOrNull { it.id == curSettings.selectedFilmId } ?: catalog.firstOrNull()
-            if (initialFilm != null) {
-                applySelectedFilm(initialFilm)
-            }
-            aspectRatio = curSettings.aspectRatio
             isInitialized = true
+            syncLivePhotoBufferState()
 
             pendingSurfaceTexture?.let { st ->
                 if (cameraScreenActive && screen == AppScreen.Camera) {
@@ -248,22 +292,6 @@ class CameraViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch {
             settings.map { it.quality }.distinctUntilChanged().collectLatest { q ->
                 controller?.setQuality(q)
-            }
-        }
-        viewModelScope.launch {
-            settings.map { it.selectedFilmId }.distinctUntilChanged().collectLatest { filmId ->
-                val match = films.firstOrNull { it.id == filmId }
-                if (match != null && selectedFilm?.id != match.id) {
-                    applySelectedFilm(match)
-                }
-            }
-        }
-        viewModelScope.launch {
-            settings.map { it.aspectRatio }.distinctUntilChanged().collectLatest { ratio ->
-                if (aspectRatio != ratio) {
-                    aspectRatio = ratio
-                    syncLivePhotoBufferState()
-                }
             }
         }
         viewModelScope.launch {
@@ -390,7 +418,9 @@ class CameraViewModel(app: Application) : AndroidViewModel(app) {
     fun selectFilm(film: FilmInfo) {
         if (isRecordingLivePhoto) return
         applySelectedFilm(film)
-        viewModelScope.launch { settingsRepo.setSelectedFilmId(film.id) }
+        if (settings.value.rememberCameraSettings) {
+            viewModelScope.launch { settingsRepo.setSelectedFilmId(film.id) }
+        }
     }
 
     /** Updates the live viewfinder and UI selection immediately without writing DataStore mid-scrub. */
@@ -404,7 +434,7 @@ class CameraViewModel(app: Application) : AndroidViewModel(app) {
     /** Persists the currently previewed film stock once a hold-and-drag scrub finishes. */
     fun commitSelectedFilm() {
         val id = selectedFilm?.id ?: return
-        if (settings.value.selectedFilmId != id) {
+        if (settings.value.rememberCameraSettings && settings.value.selectedFilmId != id) {
             viewModelScope.launch { settingsRepo.setSelectedFilmId(id) }
         }
     }
@@ -431,15 +461,26 @@ class CameraViewModel(app: Application) : AndroidViewModel(app) {
     fun updateEv(value: Float) {
         ev = uniffi.potato_core.snapEv(value, profile?.evUiStep ?: (1f / 3f))
         controller?.setEv(ev)
+        if (settings.value.rememberCameraSettings) {
+            val snapped = ev
+            viewModelScope.launch { settingsRepo.setEv(snapped) }
+        }
     }
 
     fun updateZoom(value: Float) {
         zoom = value
         controller?.setZoom(value)
+        if (settings.value.rememberCameraSettings) {
+            viewModelScope.launch { settingsRepo.setZoom(value) }
+        }
     }
 
     fun updateTimerSeconds(seconds: Int) {
-        timerSeconds = seconds.coerceIn(0, MAX_TIMER_SECONDS)
+        val clamped = seconds.coerceIn(0, MAX_TIMER_SECONDS)
+        timerSeconds = clamped
+        if (settings.value.rememberCameraSettings) {
+            viewModelScope.launch { settingsRepo.setTimerSeconds(clamped) }
+        }
     }
 
     /** Switches capture mode; leaving Double Exposure cleanly discards any staged Exposure 1. */
@@ -450,7 +491,56 @@ class CameraViewModel(app: Application) : AndroidViewModel(app) {
             discardPendingDoubleExposure()
         }
         captureMode = mode
+        if (settings.value.rememberCameraSettings) {
+            viewModelScope.launch { settingsRepo.setCaptureMode(mode) }
+        }
         syncLivePhotoBufferState()
+    }
+
+    fun selectLensFilterType(type: LensFilterType) {
+        if (isRecordingLivePhoto) return
+        lensFilterType = type
+        if (settings.value.rememberCameraSettings) {
+            val grade = lensFilterStrength
+            viewModelScope.launch { settingsRepo.setLensFilter(type, grade) }
+        }
+    }
+
+    /** Updates the live viewfinder immediately without writing DataStore mid-scrub. */
+    fun previewLensFilterType(type: LensFilterType) {
+        if (isRecordingLivePhoto) return
+        if (lensFilterType != type) {
+            lensFilterType = type
+        }
+    }
+
+    /** Persists the currently previewed lens filter once a hold-and-drag scrub finishes. */
+    fun commitLensFilter() {
+        if (isRecordingLivePhoto) return
+        if (settings.value.rememberCameraSettings) {
+            val curType = lensFilterType
+            val curGrade = lensFilterStrength
+            viewModelScope.launch { settingsRepo.setLensFilter(curType, curGrade) }
+        }
+    }
+
+    fun selectLensFilterStrength(grade: Int) {
+        if (isRecordingLivePhoto) return
+        val clamped = grade.coerceIn(LensFilterType.MIN_STRENGTH, LensFilterType.MAX_STRENGTH)
+        lensFilterStrength = clamped
+        if (settings.value.rememberCameraSettings) {
+            val curType = lensFilterType
+            viewModelScope.launch { settingsRepo.setLensFilter(curType, clamped) }
+        }
+    }
+
+    fun cycleLensFilterStrength() {
+        if (!lensFilterType.isActive) return
+        selectLensFilterStrength(LensFilterType.nextStrength(lensFilterStrength))
+    }
+
+    fun resetLensFilter() {
+        selectLensFilterType(LensFilterType.OFF)
     }
 
     /** Called after the runtime `RECORD_AUDIO` permission dialog completes so the rolling buffer picks up audio. */
@@ -679,7 +769,9 @@ class CameraViewModel(app: Application) : AndroidViewModel(app) {
     fun selectAspectRatio(ratio: PhotoRatio) {
         if (isRecordingLivePhoto) return
         aspectRatio = ratio
-        viewModelScope.launch { settingsRepo.setAspectRatio(ratio) }
+        if (settings.value.rememberCameraSettings) {
+            viewModelScope.launch { settingsRepo.setAspectRatio(ratio) }
+        }
         syncLivePhotoBufferState()
     }
 
@@ -695,7 +787,7 @@ class CameraViewModel(app: Application) : AndroidViewModel(app) {
     fun commitAspectRatio() {
         if (isRecordingLivePhoto) return
         val current = aspectRatio
-        if (settings.value.aspectRatio != current) {
+        if (settings.value.rememberCameraSettings && settings.value.aspectRatio != current) {
             viewModelScope.launch { settingsRepo.setAspectRatio(current) }
         }
         syncLivePhotoBufferState()
@@ -706,6 +798,37 @@ class CameraViewModel(app: Application) : AndroidViewModel(app) {
         val next = flashMode.next()
         flashMode = next
         controller?.setFlashMode(next)
+        if (settings.value.rememberCameraSettings) {
+            viewModelScope.launch { settingsRepo.setFlashMode(next) }
+        }
+    }
+
+    fun updateRememberCameraSettings(enabled: Boolean) {
+        val curFilmId = selectedFilm?.id ?: settings.value.selectedFilmId
+        val curRatio = aspectRatio
+        val curLensType = lensFilterType
+        val curLensGrade = lensFilterStrength
+        val curMode = captureMode
+        val curTimer = timerSeconds
+        val curEv = ev
+        val curZoom = zoom
+        val curFlash = flashMode
+        viewModelScope.launch {
+            settingsRepo.setRememberCameraSettings(enabled)
+            if (enabled) {
+                settingsRepo.saveAllCameraControls(
+                    filmId = curFilmId,
+                    aspectRatio = curRatio,
+                    lensFilterType = curLensType,
+                    lensFilterStrength = curLensGrade,
+                    captureMode = curMode,
+                    timerSeconds = curTimer,
+                    ev = curEv,
+                    zoom = curZoom,
+                    flashMode = curFlash,
+                )
+            }
+        }
     }
 
     fun focusAt(normX: Float, normY: Float) {
@@ -752,6 +875,18 @@ class CameraViewModel(app: Application) : AndroidViewModel(app) {
 
     fun updateShowGrid(enabled: Boolean) {
         viewModelScope.launch { settingsRepo.setShowGrid(enabled) }
+    }
+
+    fun updateDateStampEnabled(enabled: Boolean) {
+        viewModelScope.launch { settingsRepo.setDateStampEnabled(enabled) }
+    }
+
+    fun updateDateStampStyle(style: DateStampStyle) {
+        viewModelScope.launch { settingsRepo.setDateStampStyle(style) }
+    }
+
+    fun updateDateStampColor(color: DateStampColor) {
+        viewModelScope.launch { settingsRepo.setDateStampColor(color) }
     }
 
     fun updateSaveLocation(enabled: Boolean) {
@@ -807,7 +942,12 @@ class CameraViewModel(app: Application) : AndroidViewModel(app) {
         val shotShutterPreset = curSettings.shutterSoundPreset
         val shotQuality = curSettings.quality
         val shotAspectRatio = aspectRatio
+        val shotLensFilterType = lensFilterType
+        val shotLensFilterStrength = shotLensFilterType.effectiveStrength(lensFilterStrength)
         val shotFlashStrength = if (curSettings.flashEffectEnabled) curSettings.flashEffectStrength else 0f
+        val shotDateStampEnabled = curSettings.dateStampEnabled
+        val shotDateStampStyle = DateStampStyle.DEFAULT
+        val shotDateStampColor = DateStampColor.DEFAULT
         val shotEv = ev
         val shotLocation = if (curSettings.saveLocation) locationHelper.currentLocation() else null
         val isDoubleMode = doubleExposureEnabled
@@ -888,6 +1028,11 @@ class CameraViewModel(app: Application) : AndroidViewModel(app) {
                             aspectRatio = shotAspectRatio,
                             flashFired = image.flashFired,
                             flashEffectStrength = shotFlashStrength,
+                            lensFilterType = shotLensFilterType,
+                            lensFilterStrength = shotLensFilterStrength,
+                            dateStampEnabled = shotDateStampEnabled,
+                            dateStampStyle = shotDateStampStyle,
+                            dateStampColor = shotDateStampColor,
                             location = shotLocation,
                             firstFlashFired = image.flashFired,
                             secondFlashFired = false,
@@ -927,6 +1072,8 @@ class CameraViewModel(app: Application) : AndroidViewModel(app) {
                                 negativeFile = tempFile,
                                 filmId = film.id,
                                 aspectRatio = shotAspectRatio,
+                                lensFilterType = shotLensFilterType,
+                                lensFilterStrength = shotLensFilterStrength,
                             )
                         }
                         pendingFirstNegFile = tempFile
@@ -953,6 +1100,11 @@ class CameraViewModel(app: Application) : AndroidViewModel(app) {
                                     aspectRatio = shotAspectRatio,
                                     flashFired = stagedFlashFired || image.flashFired,
                                     flashEffectStrength = shotFlashStrength,
+                                    lensFilterType = shotLensFilterType,
+                                    lensFilterStrength = shotLensFilterStrength,
+                                    dateStampEnabled = shotDateStampEnabled,
+                                    dateStampStyle = shotDateStampStyle,
+                                    dateStampColor = shotDateStampColor,
                                     location = shotLocation,
                                     firstFlashFired = stagedFlashFired,
                                     secondFlashFired = image.flashFired,
@@ -966,6 +1118,11 @@ class CameraViewModel(app: Application) : AndroidViewModel(app) {
                                     aspectRatio = shotAspectRatio,
                                     flashFired = image.flashFired,
                                     flashEffectStrength = shotFlashStrength,
+                                    lensFilterType = shotLensFilterType,
+                                    lensFilterStrength = shotLensFilterStrength,
+                                    dateStampEnabled = shotDateStampEnabled,
+                                    dateStampStyle = shotDateStampStyle,
+                                    dateStampColor = shotDateStampColor,
                                     location = shotLocation,
                                     firstFlashFired = image.flashFired,
                                     secondFlashFired = false,
@@ -1018,14 +1175,14 @@ class CameraViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     /**
-     * Non-blocking background auto-save triggered on finger release after roulette exposure scrubbing.
-     * Serializes saves per photo ID and coalesces rapid successive adjustments so the latest EV
-     * always wins without concurrent file writes.
+     * Non-blocking background auto-save triggered on finger release after EV/WB roulette scrubbing.
+     * Serializes saves per photo ID and coalesces rapid successive adjustments so the latest EV/WB
+     * pair always wins without concurrent file writes.
      */
-    fun autoSaveExposure(photo: PhotoEntity, newEv: Float) {
+    fun autoSaveEdits(photo: PhotoEntity, newEv: Float, newWb: Float) {
         val id = photo.id
         val iso = films.firstOrNull { it.id == photo.filmId }?.iso?.toInt() ?: 400
-        pendingEvByPhoto[id] = newEv
+        pendingEditsByPhoto[id] = PendingPhotoEdit(ev = newEv, wb = newWb)
         val mutex = saveMutexByPhoto.computeIfAbsent(id) { Mutex() }
         val activeCount = activeSaveCountByPhoto.computeIfAbsent(id) { AtomicInteger(0) }
         activeCount.incrementAndGet()
@@ -1035,14 +1192,14 @@ class CameraViewModel(app: Application) : AndroidViewModel(app) {
             try {
                 mutex.withLock {
                     while (true) {
-                        val targetEv = pendingEvByPhoto.remove(id) ?: break
+                        val target = pendingEditsByPhoto.remove(id) ?: break
                         withContext(Dispatchers.Default) {
-                            repository.reEditExposure(id, targetEv, iso)
+                            repository.reEditAdjustments(id, target.ev, target.wb, iso)
                         }
                     }
                 }
             } catch (e: Exception) {
-                Log.e(TAG, "Auto-save exposure failed for $id", e)
+                Log.e(TAG, "Auto-save edits failed for $id", e)
                 message = "Save failed: ${e.message}"
             } finally {
                 if (activeCount.decrementAndGet() <= 0) {
@@ -1066,7 +1223,7 @@ class CameraViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun deletePhoto(photo: PhotoEntity) {
-        pendingEvByPhoto.remove(photo.id)
+        pendingEditsByPhoto.remove(photo.id)
         resolvingLocationIds.remove(photo.id)
         if ((activeSaveCountByPhoto[photo.id]?.get() ?: 0) <= 0) {
             saveMutexByPhoto.remove(photo.id)
@@ -1080,7 +1237,7 @@ class CameraViewModel(app: Application) : AndroidViewModel(app) {
     fun deletePhotos(photos: List<PhotoEntity>) {
         if (photos.isEmpty()) return
         photos.forEach {
-            pendingEvByPhoto.remove(it.id)
+            pendingEditsByPhoto.remove(it.id)
             resolvingLocationIds.remove(it.id)
             if ((activeSaveCountByPhoto[it.id]?.get() ?: 0) <= 0) {
                 saveMutexByPhoto.remove(it.id)

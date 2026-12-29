@@ -15,6 +15,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -145,7 +146,9 @@ fun RatioPickerStrip(
                 verticalArrangement = Arrangement.Center,
             ) {
                 Column(
-                    modifier = Modifier.rotateInPlaceWithBounds(uiRotationDegrees),
+                    modifier = Modifier
+                        .rotateInPlaceWithBounds(uiRotationDegrees)
+                        .widthIn(min = 40.dp),
                     horizontalAlignment = Alignment.CenterHorizontally,
                 ) {
                     // Miniature proportional film frame outline (constant 13dp height, width scales 1:1 .. 3:2)
@@ -177,15 +180,19 @@ fun RatioPickerStrip(
                         text = ratio.label,
                         color = if (selected) colors.accent else colors.onBackground,
                         fontSize = 12.sp,
+                        lineHeight = 14.sp,
                         fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
                         fontFamily = FontFamily.Monospace,
+                        softWrap = false,
                         maxLines = 1,
                     )
                     Text(
                         text = ratio.formatTag,
                         color = if (selected) colors.accent.copy(alpha = 0.85f) else colors.muted,
                         fontSize = 9.sp,
+                        lineHeight = 11.sp,
                         fontFamily = FontFamily.Monospace,
+                        softWrap = false,
                         maxLines = 1,
                     )
                 }

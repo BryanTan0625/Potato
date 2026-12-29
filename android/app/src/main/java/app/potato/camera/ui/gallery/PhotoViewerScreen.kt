@@ -98,6 +98,7 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import app.potato.camera.camera.PhotoRatio
 import app.potato.camera.data.PhotoEntity
+import app.potato.camera.ui.components.AxisLockCueOverlay
 import app.potato.camera.ui.components.ExposureRouletteOverlay
 import app.potato.camera.ui.components.LivePhotoIcon
 import app.potato.camera.ui.orientation.LocalUiRotation
@@ -119,15 +120,22 @@ import kotlin.math.abs
 import kotlin.math.roundToInt
 
 private const val HOLD_ENGAGE_MS = 220L
-private const val ZERO_MAGNETIC_HALF_EV = 0.14f
-private const val INV_SQRT_2 = 0.70710677f
+private val AXIS_LOCK_THRESHOLD = 14.dp
+private val EDIT_DRAG_SPAN = 260.dp
 
-/** Holds the target EV + frozen preview after release until the newly saved full-res bitmap loads. */
+/** Holds the target EV/WB + frozen preview after release until the newly saved full-res bitmap loads. */
 private data class PinnedOverride(
     val photoId: String,
     val baselineRevision: Int,
     val ev: Float,
+    val wb: Float,
     val bitmap: Bitmap?,
+)
+
+private data class PreviewRenderRequest(
+    val needRender: Boolean,
+    val ev: Float,
+    val wb: Float,
 )
 
 @Stable
@@ -158,7 +166,7 @@ fun PhotoViewerScreen(
     savingPhotoIds: Set<String>,
     loadDisplayBitmap: (PhotoEntity) -> Bitmap?,
     onBack: () -> Unit,
-    onAutoSaveExposure: (PhotoEntity, Float) -> Unit,
+    onAutoSaveEdits: (PhotoEntity, Float, Float) -> Unit,
     onDelete: (PhotoEntity) -> Unit,
     onEnsureLocationResolved: (PhotoEntity) -> Unit = {},
 ) {
@@ -204,8 +212,12 @@ fun PhotoViewerScreen(
     val currentPhoto = photos.getOrNull(pagerState.currentPage.coerceIn(0, photos.lastIndex)) ?: return
     var confirmDelete by remember { mutableStateOf(false) }
 
-    // --- Inline press-and-hold exposure roulette, zoom & Live Photo playback state ---
-    var isAdjustingExposure by remember { mutableStateOf(false) }
+    // --- Inline single-hold axis-lock EV/WB roulette, zoom & Live Photo playback state ---
+    var isChoosingEditAxis by remember { mutableStateOf(false) }
+    var activeEditTool by remember { mutableStateOf<ViewerEditTool?>(null) }
+    var lastActiveEditTool by remember { mutableStateOf(ViewerEditTool.EXPOSURE) }
+    var axisCueAnchorOffset by remember { mutableStateOf(Offset.Zero) }
+    val isEditGestureActive = isChoosingEditAxis || activeEditTool != null
     var currentZoomScale by remember { mutableFloatStateOf(PhotoZoomMath.MIN_SCALE) }
     var isPinchingZoom by remember { mutableStateOf(false) }
     var resetZoomRequestTick by remember { mutableIntStateOf(0) }
@@ -213,19 +225,21 @@ fun PhotoViewerScreen(
     val currentMotionVideoPath = remember(currentPhoto.id, currentPhoto.motionVideoPath) {
         currentPhoto.motionVideoPath?.takeIf { java.io.File(it).exists() }
     }
-    LaunchedEffect(isAdjustingExposure, isPinchingZoom) {
-        if (isAdjustingExposure || isPinchingZoom) {
+    LaunchedEffect(isEditGestureActive, isPinchingZoom) {
+        if (isEditGestureActive || isPinchingZoom) {
             isPlayingLivePhoto = false
         }
     }
     var draftEv by remember(currentPhoto.id) { mutableFloatStateOf(currentPhoto.editEv) }
+    var draftWb by remember(currentPhoto.id) { mutableFloatStateOf(currentPhoto.editWb) }
     var livePreviewBitmap by remember { mutableStateOf<Bitmap?>(null) }
     var liveRenderedEv by remember { mutableFloatStateOf(Float.NaN) }
+    var liveRenderedWb by remember { mutableFloatStateOf(Float.NaN) }
     var liveFrameTick by remember { mutableIntStateOf(0) }
     var pinnedOverride by remember { mutableStateOf<PinnedOverride?>(null) }
     var currentPageDisplayBitmap by remember(currentPhoto.id) { mutableStateOf<Bitmap?>(null) }
     val actionsAlpha by animateFloatAsState(
-        targetValue = if (isAdjustingExposure) 0.35f else 1f,
+        targetValue = if (isEditGestureActive) 0.35f else 1f,
         animationSpec = tween(durationMillis = 150),
         label = "viewerActionsAlpha",
     )
@@ -234,17 +248,21 @@ fun PhotoViewerScreen(
     // destroy() can never race with an in-flight renderPreview() FFI call on Dispatchers.Default.
     LaunchedEffect(currentPhoto.id) {
         val sessionPhotoId = currentPhoto.id
-        isAdjustingExposure = false
+        isChoosingEditAxis = false
+        activeEditTool = null
         currentZoomScale = PhotoZoomMath.MIN_SCALE
         isPinchingZoom = false
         isPlayingLivePhoto = false
         livePreviewBitmap = null
         liveRenderedEv = Float.NaN
+        liveRenderedWb = Float.NaN
         val pinned = pinnedOverride
-        draftEv = if (pinned != null && pinned.photoId == sessionPhotoId && pinned.baselineRevision == currentPhoto.editRevision) {
-            pinned.ev
+        if (pinned != null && pinned.photoId == sessionPhotoId && pinned.baselineRevision == currentPhoto.editRevision) {
+            draftEv = pinned.ev
+            draftWb = pinned.wb
         } else {
-            currentPhoto.editEv
+            draftEv = currentPhoto.editEv
+            draftWb = currentPhoto.editWb
         }
 
         var session: EditSession? = null
@@ -257,27 +275,36 @@ fun PhotoViewerScreen(
                     maxPreviewEdge = 1440u,
                     depthMapPath = currentPhoto.depthMapPath,
                     aspectRatio = PhotoRatio.fromRaw(currentPhoto.aspectRatio).longOverShort,
+                    lensFilterType = currentPhoto.lensFilterType,
+                    lensFilterStrength = currentPhoto.lensFilterStrength.coerceIn(0, 3).toUByte(),
+                    dateStampText = currentPhoto.dateStampText,
+                    dateStampStyle = currentPhoto.dateStampStyle,
+                    dateStampColor = currentPhoto.dateStampColor,
                 )
             }
             val w = session.width().toInt()
             val h = session.height().toInt()
             if (w <= 0 || h <= 0) return@LaunchedEffect
 
-            // Defer allocating the two 1440px ARGB_8888 preview buffers until exposure scrubbing starts.
+            // Defer allocating the two 1440px ARGB_8888 preview buffers until scrubbing starts.
             var buffers: Array<Bitmap>? = null
             var slot = 0
 
             // Conflated live preview render loop: renders while actively dragging AND ensures the exact
-            // final released EV finishes rendering into pinnedOverride even on rapid flick-release.
+            // final released (EV, WB) finishes rendering into pinnedOverride even on rapid flick-release.
             snapshotFlow {
                 val pin = pinnedOverride?.takeIf { it.photoId == sessionPhotoId }
                 when {
-                    isAdjustingExposure -> true to draftEv
-                    pin != null && (pin.bitmap == null || abs(liveRenderedEv - pin.ev) > 0.01f) -> true to pin.ev
-                    else -> false to 0f
+                    activeEditTool != null -> PreviewRenderRequest(true, draftEv, draftWb)
+                    pin != null && (
+                        pin.bitmap == null ||
+                            abs(liveRenderedEv - pin.ev) > 0.01f ||
+                            abs(liveRenderedWb - pin.wb) > 0.5f
+                        ) -> PreviewRenderRequest(true, pin.ev, pin.wb)
+                    else -> PreviewRenderRequest(false, 0f, 0f)
                 }
-            }.collectLatest { (needRender, ev) ->
-                if (!needRender) return@collectLatest
+            }.collectLatest { req ->
+                if (!req.needRender) return@collectLatest
                 val allocated = buffers ?: arrayOf(
                     Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888),
                     Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888),
@@ -285,16 +312,22 @@ fun PhotoViewerScreen(
                 val target = allocated[slot]
                 val flashStrength = currentPhoto.flashStrength
                 withContext(Dispatchers.Default) {
-                    val frame = session.renderPreview(ev, flashStrength)
+                    val frame = session.renderPreview(req.ev, req.wb, flashStrength)
                     target.copyPixelsFromBuffer(ByteBuffer.wrap(frame.rgbaBytes))
                 }
                 slot = 1 - slot
                 livePreviewBitmap = target
-                liveRenderedEv = ev
+                liveRenderedEv = req.ev
+                liveRenderedWb = req.wb
                 liveFrameTick++
 
                 val curPin = pinnedOverride
-                if (!isAdjustingExposure && curPin != null && curPin.photoId == sessionPhotoId && abs(curPin.ev - ev) < 0.01f) {
+                if (activeEditTool == null &&
+                    curPin != null &&
+                    curPin.photoId == sessionPhotoId &&
+                    abs(curPin.ev - req.ev) < 0.01f &&
+                    abs(curPin.wb - req.wb) < 0.5f
+                ) {
                     val frozen = runCatching { target.copy(Bitmap.Config.ARGB_8888, false) }.getOrNull()
                     if (frozen != null) {
                         pinnedOverride = curPin.copy(bitmap = frozen)
@@ -308,6 +341,7 @@ fun PhotoViewerScreen(
         } finally {
             livePreviewBitmap = null
             liveRenderedEv = Float.NaN
+            liveRenderedWb = Float.NaN
             val toDestroy = session
             if (toDestroy != null) {
                 withContext(NonCancellable + Dispatchers.Default) {
@@ -317,18 +351,27 @@ fun PhotoViewerScreen(
         }
     }
 
-    val evPerPixel = remember(density) { 4.0f / with(density) { 300.dp.toPx() } }
+    val evPerPixel = remember(density) { 4.0f / with(density) { EDIT_DRAG_SPAN.toPx() } }
+    val wbPerPixel = remember(density) { 200.0f / with(density) { EDIT_DRAG_SPAN.toPx() } }
+    val axisLockThresholdPx = remember(density) { with(density) { AXIS_LOCK_THRESHOLD.toPx() } }
+    val horizontalPadPx = remember(density) { with(density) { 8.dp.toPx() } }
     val latestPhoto by rememberUpdatedState(currentPhoto)
     val latestPinned by rememberUpdatedState(pinnedOverride)
     val latestLiveBmp by rememberUpdatedState(livePreviewBitmap)
     val latestLiveEv by rememberUpdatedState(liveRenderedEv)
-    val latestAutoSave by rememberUpdatedState(onAutoSaveExposure)
+    val latestLiveWb by rememberUpdatedState(liveRenderedWb)
+    val latestAutoSave by rememberUpdatedState(onAutoSaveEdits)
 
     val activeOverride = pinnedOverride?.takeIf { it.photoId == currentPhoto.id }
     val displayedEv = when {
-        isAdjustingExposure -> draftEv
+        activeEditTool != null -> draftEv
         activeOverride != null -> activeOverride.ev
         else -> currentPhoto.editEv
+    }
+    val displayedWb = when {
+        activeEditTool != null -> draftWb
+        activeOverride != null -> activeOverride.wb
+        else -> currentPhoto.editWb
     }
     val isCurrentSaving = currentPhoto.id in savingPhotoIds
 
@@ -434,7 +477,7 @@ fun PhotoViewerScreen(
         ) {
             HorizontalPager(
                 state = pagerState,
-                userScrollEnabled = !isAdjustingExposure && !isPinchingZoom && currentZoomScale <= PhotoZoomMath.ZOOMED_EPSILON,
+                userScrollEnabled = !isEditGestureActive && !isPinchingZoom && currentZoomScale <= PhotoZoomMath.ZOOMED_EPSILON,
                 modifier = Modifier.fillMaxSize(),
                 key = { idx -> photos[idx].id },
             ) { page ->
@@ -460,7 +503,7 @@ fun PhotoViewerScreen(
                 }
                 val pageOverride = pinnedOverride?.takeIf { it.photoId == item.id }
                 val shownBitmap = when {
-                    isCurrentPage && isAdjustingExposure && livePreviewBitmap != null && liveFrameTick >= 0 ->
+                    isCurrentPage && activeEditTool != null && livePreviewBitmap != null && liveFrameTick >= 0 ->
                         livePreviewBitmap
                     pageOverride?.bitmap != null -> pageOverride.bitmap
                     else -> bmp
@@ -708,11 +751,12 @@ fun PhotoViewerScreen(
                                             return@awaitEachGesture
                                         }
 
-                                        // At 1x: arbitrate between quick swipe (pager), double-tap zoom, pinch zoom, and 220ms exposure hold
+                                        // At 1x: arbitrate between quick swipe (pager), double-tap zoom, pinch zoom, and 220ms axis-lock hold
                                         var movedTooFar = false
                                         var liftedEarly = false
                                         var enteredPinch = false
                                         var upTimeMs = downTimeMs
+                                        var holdAnchorPos = downPos
 
                                         withTimeoutOrNull(HOLD_ENGAGE_MS) {
                                             while (true) {
@@ -729,6 +773,7 @@ fun PhotoViewerScreen(
                                                     upTimeMs = ch?.uptimeMillis ?: downTimeMs
                                                     break
                                                 }
+                                                holdAnchorPos = ch.position
                                                 if ((ch.position - downPos).getDistance() > slop) {
                                                     movedTooFar = true
                                                     break
@@ -778,59 +823,103 @@ fun PhotoViewerScreen(
                                             return@awaitEachGesture
                                         }
 
-                                        // Hold engaged: lock pager, show translucent bottom-right roulette, track continuous drag
+                                        // Hold engaged (220ms): lock pager, show ↕ EV / ↔ WB axis cue, wait for 14dp axis lock
                                         lastTapUpTimeMs = 0L
                                         val targetPhoto = latestPhoto
                                         if (targetPhoto.id != item.id) return@awaitEachGesture
                                         val activePin = latestPinned?.takeIf { it.photoId == targetPhoto.id }
                                         val startEv = activePin?.ev ?: targetPhoto.editEv
+                                        val startWb = activePin?.wb ?: targetPhoto.editWb
                                         var continuousEv = startEv
                                         var snappedEv = startEv
+                                        var continuousWb = startWb
+                                        var snappedWb = startWb
+                                        var lockedTool: ViewerEditTool? = null
+                                        var accumUiRight = 0f
+                                        var accumUiUp = 0f
 
                                         draftEv = startEv
-                                        isAdjustingExposure = true
+                                        draftWb = startWb
+                                        axisCueAnchorOffset = Offset(holdAnchorPos.x + horizontalPadPx, holdAnchorPos.y)
+                                        isChoosingEditAxis = true
                                         view.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
 
                                         try {
                                             while (true) {
                                                 val ev = awaitPointerEvent(PointerEventPass.Main)
                                                 val ch = ev.changes.firstOrNull { it.id == down.id }
-                                                if (ch == null || !ch.pressed) break
+                                                if (ch == null || ch.changedToUpIgnoreConsumed() || !ch.pressed) {
+                                                    ev.changes.forEach { it.consume() }
+                                                    break
+                                                }
 
                                                 val delta = ch.position - ch.previousPosition
-                                                ch.consume()
+                                                ev.changes.forEach { it.consume() }
 
                                                 if (delta.x != 0f || delta.y != 0f) {
-                                                    // Clockwise tangent of bottom-right quarter-arc: up & right = +EV, down & left = -EV
-                                                    val tangentPx = (delta.x - delta.y) * INV_SQRT_2
-                                                    continuousEv = (continuousEv + tangentPx * evPerPixel).coerceIn(-2.0f, 2.0f)
+                                                    val (dUiRight, dUiUp) = PhotoEditMath.projectDragToUiAxes(
+                                                        dx = delta.x,
+                                                        dy = delta.y,
+                                                        uiRotationDegrees = latestUiRotation,
+                                                    )
 
-                                                    // Magnetic 0.0 EV detent + 1/3-stop increments
-                                                    val nextSnapped = if (abs(continuousEv) < ZERO_MAGNETIC_HALF_EV) {
-                                                        0f
-                                                    } else {
-                                                        ((continuousEv * 3f).roundToInt() / 3f).coerceIn(-2.0f, 2.0f)
-                                                    }
-
-                                                    if (abs(nextSnapped - snappedEv) > 0.01f) {
-                                                        val haptic = if (abs(nextSnapped) < 0.01f) {
-                                                            HapticFeedbackConstants.KEYBOARD_TAP
-                                                        } else {
-                                                            HapticFeedbackConstants.CLOCK_TICK
+                                                    if (lockedTool == null) {
+                                                        accumUiRight += dUiRight
+                                                        accumUiUp += dUiUp
+                                                        val resolved = PhotoEditMath.resolveAxisLock(
+                                                            totalUiRight = accumUiRight,
+                                                            totalUiUp = accumUiUp,
+                                                            thresholdPx = axisLockThresholdPx,
+                                                        )
+                                                        if (resolved != null) {
+                                                            lockedTool = resolved
+                                                            isChoosingEditAxis = false
+                                                            lastActiveEditTool = resolved
+                                                            activeEditTool = resolved
+                                                            view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
                                                         }
-                                                        view.performHapticFeedback(haptic)
-                                                        snappedEv = nextSnapped
-                                                        draftEv = snappedEv
+                                                    } else if (lockedTool == ViewerEditTool.EXPOSURE) {
+                                                        continuousEv = (continuousEv + dUiUp * evPerPixel)
+                                                            .coerceIn(PhotoEditMath.MIN_EV, PhotoEditMath.MAX_EV)
+                                                        val nextSnapped = PhotoEditMath.snapEvWithDetent(continuousEv)
+                                                        if (abs(nextSnapped - snappedEv) > 0.01f) {
+                                                            val haptic = if (abs(nextSnapped) < 0.01f) {
+                                                                HapticFeedbackConstants.KEYBOARD_TAP
+                                                            } else {
+                                                                HapticFeedbackConstants.CLOCK_TICK
+                                                            }
+                                                            view.performHapticFeedback(haptic)
+                                                            snappedEv = nextSnapped
+                                                            draftEv = snappedEv
+                                                        }
+                                                    } else {
+                                                        continuousWb = (continuousWb + dUiRight * wbPerPixel)
+                                                            .coerceIn(PhotoEditMath.MIN_WB, PhotoEditMath.MAX_WB)
+                                                        val nextSnapped = PhotoEditMath.snapWbWithDetent(continuousWb)
+                                                        if (abs(nextSnapped - snappedWb) > 0.5f) {
+                                                            val haptic = if (abs(nextSnapped) < 0.5f) {
+                                                                HapticFeedbackConstants.KEYBOARD_TAP
+                                                            } else {
+                                                                HapticFeedbackConstants.CLOCK_TICK
+                                                            }
+                                                            view.performHapticFeedback(haptic)
+                                                            snappedWb = nextSnapped
+                                                            draftWb = snappedWb
+                                                        }
                                                     }
                                                 }
                                             }
                                         } finally {
-                                            isAdjustingExposure = false
+                                            isChoosingEditAxis = false
+                                            activeEditTool = null
                                         }
 
-                                        // Auto-save on release when EV actually changed (keep live proxy pinned until save finishes)
-                                        if (abs(snappedEv - startEv) >= 0.04f) {
-                                            val exactMatch = abs(latestLiveEv - snappedEv) < 0.01f
+                                        // Auto-save on release when EV or WB changed (keep live proxy pinned until save finishes)
+                                        val evChanged = abs(snappedEv - startEv) >= 0.04f
+                                        val wbChanged = abs(snappedWb - startWb) >= 1f
+                                        if (evChanged || wbChanged) {
+                                            val exactMatch = abs(latestLiveEv - snappedEv) < 0.01f &&
+                                                abs(latestLiveWb - snappedWb) < 0.5f
                                             val frozen = if (exactMatch) {
                                                 latestLiveBmp?.let { src ->
                                                     runCatching { src.copy(Bitmap.Config.ARGB_8888, false) }.getOrNull()
@@ -842,9 +931,10 @@ fun PhotoViewerScreen(
                                                 photoId = targetPhoto.id,
                                                 baselineRevision = targetPhoto.editRevision,
                                                 ev = snappedEv,
+                                                wb = snappedWb,
                                                 bitmap = frozen,
                                             )
-                                            latestAutoSave(targetPhoto, snappedEv)
+                                            latestAutoSave(targetPhoto, snappedEv, snappedWb)
                                         }
                                     }
                                 },
@@ -898,9 +988,9 @@ fun PhotoViewerScreen(
                 }
             }
 
-            // Dedicated LIVE playback pill (top-left of viewport; zero conflict with hold-for-EV or double-tap zoom)
+            // Dedicated LIVE playback pill (top-left of viewport; zero conflict with hold-for-edit or double-tap zoom)
             androidx.compose.animation.AnimatedVisibility(
-                visible = currentMotionVideoPath != null && !isAdjustingExposure,
+                visible = currentMotionVideoPath != null && !isEditGestureActive,
                 enter = fadeIn(animationSpec = tween(150)),
                 exit = fadeOut(animationSpec = tween(150)),
                 modifier = Modifier
@@ -942,7 +1032,7 @@ fun PhotoViewerScreen(
 
             // Subtle tappable zoom badge while zoomed in; tap to smoothly reset back to 1x
             androidx.compose.animation.AnimatedVisibility(
-                visible = currentZoomScale > PhotoZoomMath.SNAP_TO_FIT_THRESHOLD && !isAdjustingExposure,
+                visible = currentZoomScale > PhotoZoomMath.SNAP_TO_FIT_THRESHOLD && !isEditGestureActive,
                 enter = fadeIn(animationSpec = tween(150)),
                 exit = fadeOut(animationSpec = tween(150)),
                 modifier = Modifier
@@ -970,15 +1060,24 @@ fun PhotoViewerScreen(
                 )
             }
 
-            // Unified frosted-glass bottom-right quarter-disc exposure roulette overlaid on top of the photo
+            // Unified frosted-glass axis-lock cue + bottom-right quarter-disc EV/WB roulette over the photo
             val activeBackdropBitmap = when {
-                isAdjustingExposure && livePreviewBitmap != null && liveFrameTick >= 0 -> livePreviewBitmap
+                activeEditTool != null && livePreviewBitmap != null && liveFrameTick >= 0 -> livePreviewBitmap
                 activeOverride?.bitmap != null -> activeOverride.bitmap
                 else -> currentPageDisplayBitmap
             }
+            AxisLockCueOverlay(
+                visible = isChoosingEditAxis,
+                anchorOffset = axisCueAnchorOffset,
+                uiRotationDegrees = uiRotation,
+                backdropBitmap = activeBackdropBitmap,
+                modifier = Modifier.fillMaxSize(),
+            )
             ExposureRouletteOverlay(
-                visible = isAdjustingExposure,
+                visible = activeEditTool != null,
                 ev = draftEv,
+                tool = activeEditTool ?: lastActiveEditTool,
+                wb = draftWb,
                 backdropBitmap = activeBackdropBitmap,
                 backdropTick = liveFrameTick,
                 uiRotationDegrees = uiRotation,
@@ -986,7 +1085,14 @@ fun PhotoViewerScreen(
             )
         }
 
-        val evDisplay = if (abs(displayedEv) < 0.05f) "EV 0.0" else "EV %+.1f".format(Locale.US, displayedEv)
+        val evDisplay = PhotoEditMath.formatEvLabel(displayedEv)
+        val wbDisplay = PhotoEditMath.formatWbLabel(displayedWb)
+        val showWbReadout = activeEditTool == ViewerEditTool.WHITE_BALANCE || abs(displayedWb) >= 1f
+        val wbTint = when {
+            displayedWb <= -1f -> if (colors.isDark) Color(0xFF60B3FF) else Color(0xFF1E73BE)
+            displayedWb >= 1f -> if (colors.isDark) Color(0xFFF5A542) else Color(0xFFC47D16)
+            else -> colors.muted
+        }
         val mp = (currentPhoto.width.toLong() * currentPhoto.height) / 1_000_000f
         val shootDateTime = remember(currentPhoto.createdAt) {
             PhotoMetadataFormatter.formatShootDateTime(currentPhoto.createdAt)
@@ -1031,14 +1137,30 @@ fun PhotoViewerScreen(
                             color = colors.onBackground,
                             fontSize = 15.sp,
                             fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f, fill = false),
                         )
                         Text(
                             text = evDisplay,
-                            color = if (isAdjustingExposure || abs(displayedEv) >= 0.05f) colors.accent else colors.muted,
+                            color = if (activeEditTool == ViewerEditTool.EXPOSURE || abs(displayedEv) >= 0.05f) {
+                                colors.accent
+                            } else {
+                                colors.muted
+                            },
                             fontSize = 13.sp,
                             fontFamily = FontFamily.Monospace,
                             fontWeight = FontWeight.Medium,
                         )
+                        if (showWbReadout) {
+                            Text(
+                                text = wbDisplay,
+                                color = wbTint,
+                                fontSize = 13.sp,
+                                fontFamily = FontFamily.Monospace,
+                                fontWeight = FontWeight.Medium,
+                            )
+                        }
                         if (currentPhoto.flashStrength >= 0.01f) {
                             Text(
                                 text = "FLASH ${(currentPhoto.flashStrength * 100f).roundToInt()}%",
@@ -1158,12 +1280,27 @@ fun PhotoViewerScreen(
                         Spacer(Modifier.height(4.dp))
                         Text(
                             text = evDisplay,
-                            color = if (isAdjustingExposure || abs(displayedEv) >= 0.05f) colors.accent else colors.muted,
+                            color = if (activeEditTool == ViewerEditTool.EXPOSURE || abs(displayedEv) >= 0.05f) {
+                                colors.accent
+                            } else {
+                                colors.muted
+                            },
                             fontSize = 12.sp,
                             fontFamily = FontFamily.Monospace,
                             fontWeight = FontWeight.Medium,
                             textAlign = TextAlign.Center,
                         )
+                        if (showWbReadout) {
+                            Spacer(Modifier.height(2.dp))
+                            Text(
+                                text = wbDisplay,
+                                color = wbTint,
+                                fontSize = 12.sp,
+                                fontFamily = FontFamily.Monospace,
+                                fontWeight = FontWeight.Medium,
+                                textAlign = TextAlign.Center,
+                            )
+                        }
                         if (currentPhoto.flashStrength >= 0.01f) {
                             Spacer(Modifier.height(2.dp))
                             Text(
