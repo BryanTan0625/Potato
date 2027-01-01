@@ -1,147 +1,165 @@
-# Potato — High-Resolution Analog Film Camera
+# Potato
 
-**Potato** (`app.potato.camera`) is an Android analog film camera built with a **Kotlin + Jetpack Compose + Camera2 + OpenGL ES 3.0 + LiteRT** shell and a **multi-core Rust film engine (`potato-core` via UniFFI)**.
+**A high-resolution analog film camera for Android — powered by physical emulsion science in Rust.**
 
-Rather than capping resolution or applying destructive LUT overlays, Potato probes real Camera2 sensor hardware, models film emulsions physically in scene-linear light, preserves non-destructive digital negatives, and guarantees **1:1 parity** between the live viewfinder and full-resolution renders up to 50–200 MP.
+Most mobile film camera apps cap output resolution, bake destructive LUT overlays into compressed images, and lock you out of editing once the shutter fires. **Potato** (`app.potato.camera`) takes the opposite approach: it probes your phone's real Camera2 hardware, shoots at full sensor resolution (including 10-bit Ultra HDR gain maps where supported), models film chemistry in scene-linear light inside a multi-core **Rust** engine (`potato-core`), and preserves non-destructive digital negatives so you can refine exposure and white balance after the shot—with **1:1 parity** between the live OpenGL viewfinder and 12–200 MP exports.
 
 ---
 
-## Latest Build Info
+## Why Potato?
 
-| Component | Details |
+- **Uncompromised Hardware Resolution** — Probes logical multi-camera lenses, Android 12+ `ULTRA_HIGH_RESOLUTION_SENSOR` full-sensor streams (50–200 MP at 1×), and Android 14+ 10-bit `JPEG_R` Ultra HDR gain maps, with selectable **Max / High (~12 MP) / Standard (~5 MP)** quality tiers.
+- **True Physical Film Simulation** — Models spectral sensitivities, DIR interimage couplers, characteristic H&D curves, Selwyn density-dependent grain, base-reflection halation, and dye-absorption scanner/print finishes—not simple RGB color overlays.
+- **1:1 Live Viewfinder Parity** — Both the OpenGL ES 3.0 preview shader and the multi-core Rust strip renderer execute the exact same two-stage `48³` tetrahedral 3D LUTs and optical parameters.
+- **Non-Destructive Digital Negatives** — Keeps original captures, depth maps, and edit recipes locally in Room so you can adjust **Exposure (±2.0 EV)** and **White Balance (±100)** after shooting and re-render full-resolution exports to `DCIM/Potato` with zero generational loss.
+
+---
+
+## Features
+
+### Camera & Viewfinder
+- **Front & Rear Camera Switching** — Swipe vertically (up or down) with one finger on the live viewfinder to switch between rear and selfie cameras with a GPU-accelerated 3D flip and frosted blur transition.
+- **Capture Modes** — Switch cleanly between **Normal**, **Double Exposure** (accumulates two frames physically in scene-linear light with a live translucent alignment ghost), and **Live Photo** (rolling 1.5 s pre/post capture muxed as standard Android Motion Photo V2).
+- **Multi-Format Film Framing** — Orientation-aware `1:1 (6×6)`, `7:6 (6×7)`, `5:4 (4×5)`, `4:3 (645, default)`, and `3:2 (35mm)` aspect ratios with live preview crop, pixel-aligned 3×3 grid, and tap-to-focus metering.
+- **Optical Lens Filters** — Physical screw-on glass effects simulated in scene-linear light with 3 strength grades each: **Black Mist** (`1/8 · 1/4 · 1/2`), **White Mist** (`1/8 · 1/4 · 1/2`), **Glare** (`1/4 · 1/2 · 1`), and **Atmos 3D** (depth-aware atmospheric haze powered by on-device MiDaS depth).
+- **3D Depth-Aware Xenon Film Flash** — Combines hardware `Off / Auto / On` AE precapture flash with offline **MiDaS v2.1 Small** monocular depth estimation (refined by a Box Guided Filter) to render physical inverse-square (`1/d²`) falloff, depth-gated off-axis shadows, 5600 K Xenon foreground vs. cool ambient color split, and flash-boosted halation.
+- **Vintage CCD & Quartz Date Stamp** — Optional `YYYY/MM/DD  HH:MM` imprint in **Quartz 7-Segment** (glowing LED with film bloom) or **CCD Pixel** (2000s dot-matrix) across **Amber-Orange**, **Vintage Yellow**, and **Classic White**.
+
+### Tactile Analog Experience
+- **One-Handed Controls** — Minimal triggers for **Mode**, **Lens Filter**, **Timer** (`0–10 s` with countdown badge), **EV** (`±2.0 EV` in 1/3-stop detents), **Zoom**, and **Ratio**—supporting tactile wheel scrubbing and double-tap reset.
+- **35mm Film Box Picker** — Flat 6:4 film-box packaging artwork across all 18 emulsions; tap for a translucent 3×3 grid overlay or hold and drag to scrub stocks live.
+- **Mechanical Shutter Acoustics & Haptics** — 7 synthesized mechanical shutter DSP profiles with matched haptic waveforms: *Potato Classic*, *Leica M6*, *Nikon FM2*, *Contax T2*, *Hasselblad 500C/M*, *Pentax 67*, and *Polaroid SX-70*.
+- **In-Place Rotation & Themes** — Smooth in-place landscape UI rotation across camera, gallery, and viewer; **Darkroom Dark**, **Minimal Light**, and **System** themes; plus a built-in Camera2 hardware capability inspector.
+
+### Gallery & Darkroom Editing
+- **Hold-to-Edit Exposure & White Balance** — Press and hold in the photo viewer to reveal an orientation-aware axis-locked frosted dial: drag vertically for **Exposure (`±2.0 EV`)** or horizontally for **White Balance (`±100`)** with magnetic zero detents and live `EditSession` proxy previews. Releasing auto-renders full resolution in the background.
+- **Inspection & Batch Tools** — Pinch/pan/double-tap zoom, Motion Photo playback, capture timestamp & optional reverse-geocoded GPS place names, and multi-select batch sharing or deletion.
+
+---
+
+## Film Catalog (18 Emulsions & 6 Lab Finishes)
+
+All 18 film stocks in [`films/`](films/) and 6 output finishes in [`films/finishes/`](films/finishes/) (`frontier`, `noritsu`, `endura`, `print_2383`, `lightbox`, `bw_print`) are parameterized from published manufacturer sensitometry. See [`docs/film-data-sources.md`](docs/film-data-sources.md) for datasheet references.
+
+| Stock | ID | ISO | Category | Character |
+|---|---|---:|---|---|
+| **Portrait 400** | `portrait400` | 400 | Color Negative | Warm natural skin, soft contrast, wide highlight latitude |
+| **Portrait 160** | `portrait160` | 160 | Color Negative | Ultra-fine grain, neutral-warm pastel palette, smooth roll-off |
+| **Gold 200** | `gold200` | 200 | Color Negative | Golden warmth, nostalgic amber highlights, rich everyday color |
+| **Ultra 400** | `ultra400` | 400 | Color Negative | Punchy consumer negative, warm skin, vibrant blues and reds |
+| **Vivid 100** | `vivid100` | 100 | Color Negative | Micro-fine grain, saturated reds, crisp deep skies |
+| **Classic Chrome** | `classic_chrome` | 160 | Color Negative | Documentary editorial palette, muted saturation, cool greens |
+| **Superior 400** | `superior400` | 400 | Color Negative | Cool emerald greens, lively street contrast, ISO 400 grain |
+| **Pastel 400** | `pastel400` | 400 | Color Negative | Airy pastel highlights, clean skin separation, cool mint greens |
+| **Ember 200** | `ember200` | 200 | Color Negative | Unmasked clear-base C-41, bold contrast, strong red-orange halation |
+| **Cine 800T** | `cine800t` | 800 | Cinema | 3200 K tungsten motion-picture stock with glowing red halation |
+| **Cine 400D** | `cine400d` | 400 | Cinema | 5500 K daylight rem-jet-removed cinema negative with crimson halation |
+| **Cinema 250D** | `cinema250d` | 250 | Cinema | Daylight negative optically printed onto 2383 (warm highlights, teal shadows) |
+| **Chrome 100** | `chrome100` | 100 | Slide (E-6) | Neutral greys, faithful reversal color, deep D-max |
+| **Vista 50** | `vista50` | 50 | Slide (E-6) | Steep reversal contrast, lush greens, deep saturated blues |
+| **Chrome 64** | `chrome64` | 64 | Slide (K-14) | Deep crimson reds, restrained greens, inky blacks |
+| **Mono 400** | `mono400` | 400 | Black & White | Classic gritty monochrome with punchy midtones and firm toe |
+| **Mono Pan 400** | `monopan400` | 400 | Black & White | Smooth panchromatic B&W with wide midtone and shadow latitude |
+| **Mono Cine 250** | `monocine250` | 250 | Black & White | Silver-screen cinema monochrome with dramatic contrast and fine grain |
+
+---
+
+## Architecture & Pipeline
+
+Potato splits responsibilities cleanly between a native Android camera shell and a cross-platform Rust imaging core:
+
+```text
+Camera2 Capture (JPEG / Ultra HDR JPEG_R)
+  └─► Phone ISP De-processing ──► Scene-Linear Light (optional Linear Double Exposure)
+        ├─► Optical Lens Filters (Black Mist / White Mist / Glare / Atmos 3D)
+        ├─► 3D Depth-Aware Xenon Flash (offline MiDaS v2.1 Small + Guided Filter)
+        ├─► Exposure-Domain Optics (Vignette & Base-Reflection Halation)
+        ├─► Stage-1 48³ Tetrahedral LUT (Spectral Sensitivity · DIR Couplers · H&D Curves)
+        ├─► Density-Space Selwyn Film Grain
+        ├─► Stage-2 48³ Tetrahedral LUT (Dye Spectra · Coupler Masking · Lab Finish)
+        └─► Optional CCD / Quartz Date Stamp ──► Full-Res JPEG + Motion Photo V2
+```
+
+### Repository Layout
+
+| Path | Description |
 |---|---|
-| **App Package / Version** | `app.potato.camera` · `v1.0.0` (`versionCode = 4`) |
-| **Rust Engine / CLI** | `potato-core v1.0.0` · `potato-cli v0.2.0` · `UniFFI 0.28` (Rust Edition 2021) |
-| **Android SDK / NDK** | `minSdk 29` (Android 10) · `targetSdk 35` · `compileSdk 35` · NDK `27.2.12479018` |
-| **Native ABIs** | `arm64-v8a`, `x86_64` |
-| **Build Toolchain** | JDK 17 · Gradle `8.11.1` · AGP `8.7.3` · Kotlin `2.1.0` · KSP `2.1.0-1.0.29` |
-| **UI & Persistence** | Jetpack Compose BOM `2024.12.01` · Material 3 · Room `2.6.1` · DataStore `1.1.7` |
-| **On-Device ML Depth** | Google AI Edge LiteRT `2.0.3` · MiDaS v2.1 Small FP16 (`256×256`, ~33 MB, SHA-256 verified) |
-| **Automated `preBuild`** | `buildRust` (`cargo-ndk` + `uniffi-bindgen`) & `fetchModels` (downloads MiDaS `.tflite` if missing) |
-| **APK Outputs** | `android/app/build/outputs/apk/debug/app-debug.apk` (~86 MB)<br>`android/app/build/outputs/apk/release/app-release.apk` (~77 MB, debug-signed for local builds) |
+| `core/potato-core/` | Multi-core Rust film engine (`v1.0.0`, UniFFI): Ultra HDR / JPEG decode, 50–200 MP strip renderer, two-stage `48³` tetrahedral LUTs, optical lens filters, 3D Xenon flash, date stamps, and `EditSession` proxy previews. |
+| `core/potato-cli/` | Desktop CLI (`v0.2.0`) for batch rendering, contact sheets, EV/flash ladders, curve inspection, and 12–200 MP benchmarks. |
+| `core/uniffi-bindgen/` | Local UniFFI Kotlin binding generator invoked automatically during Android builds. |
+| `films/` | 18 parametric film emulsion TOMLs and 6 lab finish profiles (`films/finishes/`). |
+| `android/` | Android app (`app.potato.camera`): Kotlin, Jetpack Compose, Camera2, OpenGL ES 3.0, Room, DataStore, LiteRT, Motion Photo V2 muxer, and JVM unit tests. |
+| `docs/` | Sensitometry references and emulsion data sources ([`docs/film-data-sources.md`](docs/film-data-sources.md)). |
+| `scripts/` | Windows PowerShell automation for toolchain setup, Rust NDK builds, MiDaS model fetching, and USB phone installation. |
 
 ---
 
-## Key Features
+## Installation
 
-### Hardware Capture & Viewfinder
-- **Full-Sensor & Ultra HDR Capture**: Probes logical multi-camera lenses, Android 12+ `ULTRA_HIGH_RESOLUTION_SENSOR` (50 MP / 200 MP full-sensor modes at 1×), and Android 14+ 10-bit `ImageFormat.JPEG_R` Ultra HDR gain maps, with `Max / High (12 MP) / Standard (5 MP)` quality presets.
-- **1:1 Live Viewfinder Parity**: Both the OpenGL ES 3.0 preview shader and the full-resolution CPU strip renderer execute the exact same two-stage `48×48×48` 3D LUTs and optical parameters generated by `potato-core`.
-- **Front Camera Selfie Mode**: Rear and front camera switching via vertical swipe up/down on the viewfinder with an animated GPU flip transition.
-- **Multi-Format Film Aspect Ratios**: Orientation-aware `1:1 (6×6)`, `7:6 (6×7)`, `5:4 (4×5)`, `4:3 (645, default)`, and `3:2 (35mm)` framing with live preview crop, pixel-aligned 3×3 grid, tap-to-focus coordinate mapping, and double-tap reset.
+### Download Prebuilt APK (Android 10+)
+Download the latest APK from the repository's **[Releases](https://github.com/BryanTan0625/Potato/releases)** page and install it on any Android 10+ (`arm64-v8a`) device.
 
-### Physical Film, Flash & Double Exposure Engine
-- **Two-Stage Physical Emulsion Pipeline**: Phone ISP de-processing → exposure-domain optics (vignette, base-reflection halation) → Stage-1 `48³` tetrahedral LUT (spectral sensitivities, DIR interimage couplers, H&D curves) → density-space Selwyn grain → Stage-2 `48³` tetrahedral LUT (dye absorption, coloured-coupler masking, scanner/print finish).
-- **3D Depth-Aware Xenon Film Flash**: Runs offline MiDaS v2.1 Small monocular inverse-depth estimation (`PDEP` format) refined by an `O(N)` Box Guided Filter, computing physical inverse-square (`1/d²`) falloff, depth-gated off-axis shadows, 5600 K Xenon foreground vs. cool ambient color split, and flash-boosted halation—paired with hardware `Off / Auto / On` AE precapture flash and configurable pre-shot strength (`10%–100%`).
-- **True Linear-Light Double Exposure**: Accumulates two exposures physically in scene-linear light before emulsion curves, assisted by a live translucent ghost overlay of Exposure 1 in the viewfinder.
+### Build from Source (Windows)
 
-### Tactile Analog UX
-- **Single-Hand Controls**: Minimal icon triggers for **EV** (`±2.0 EV` in 1/3-stop clicks), **Zoom**, **Ratio**, and **Self-Timer** (`0–10 s` with countdown badge), supporting tactile RulerWheel scrubbing and double-tap reset.
-- **35mm Film Box Picker**: Authentic 6:4 flat 35mm film-box packaging artwork across all 18 stocks, with a half-transparent 3×3 grid overlay on tap and a continuous horizontal scrub strip on hold.
-- **Mechanical Shutter Acoustics & Haptics**: 7 synthesized pure-mechanical shutter DSP profiles with matched haptic waveforms — *Potato Classic*, *Leica M6*, *Nikon FM2*, *Contax T2*, *Hasselblad 500C/M*, *Pentax 67*, and *Polaroid SX-70*.
-- **In-Place Landscape Rotation & Themes**: Smooth in-place UI rotation across camera, gallery, and photo viewer; Darkroom Dark, Minimal Pure White Light, and System themes; collapsible settings sheet with a live Camera2 hardware capability inspector.
-
-### Non-Destructive Gallery & Photo Viewer
-- **Digital Negatives in Room**: Preserves original captures (JPEG / Ultra HDR `JPEG_R`), cached `PDEP` depth maps, second exposures, and edit recipes.
-- **Post-Shot Exposure Roulette**: Press-and-hold frosted-glass corner-disc EV wheel (`±2.0 EV`) backed by cached `EditSession` proxy previews; releasing triggers a background full-res re-render that overwrites the exported `DCIM/Potato` photo with zero generational quality loss.
-- **Inspection & Management**: Pinch, pan, and double-tap zoom, capture timestamp & optional reverse-geocoded location metadata, and multi-photo selection for batch sharing or deletion.
-
----
-
-## Film Stocks (18 Emulsions & 6 Finishes)
-
-All 18 stocks in [`films/`](films/) and 6 finish profiles in [`films/finishes/`](films/finishes/) (`frontier`, `noritsu`, `endura`, `print_2383`, `lightbox`, `bw_print`) are parameterized from published manufacturer sensitometry. See [`docs/film-data-sources.md`](docs/film-data-sources.md) for full datasheet mappings.
-
-| ID | Display Name | ISO | Type | Character |
-|---|---|---|---|---|
-| `portrait400` | Portrait 400 | 400 | Color Negative | Warm natural skin, soft contrast, wide highlight latitude |
-| `portrait160` | Portrait 160 | 160 | Color Negative | Ultra-fine grain, neutral-warm pastel palette, smooth roll-off |
-| `gold200` | Gold 200 | 200 | Color Negative | Golden warmth, nostalgic amber highlights, rich everyday color |
-| `ultra400` | Ultra 400 | 400 | Color Negative | Punchy consumer negative, warm skin, vibrant blues and reds |
-| `vivid100` | Vivid 100 | 100 | Color Negative | Micro-fine grain, saturated reds, crisp deep skies |
-| `classic_chrome` | Classic Chrome | 160 | Color Negative | Documentary editorial look, muted saturation, cool greens |
-| `superior400` | Superior 400 | 400 | Color Negative | Cool emerald greens, lively street contrast and ISO 400 grain |
-| `pastel400` | Pastel 400 | 400 | Color Negative | Airy pastel highlights, clean skin separation, cool mint greens |
-| `ember200` | Ember 200 | 200 | Color Negative | Unmasked clear-base C-41, bold contrast, strong red-orange halation |
-| `cine800t` | Cine 800T | 800 | Cinema | 3200 K tungsten motion-picture stock with glowing red halation |
-| `cine400d` | Cine 400D | 400 | Cinema | 5500 K daylight rem-jet-removed cinema negative with crimson halation |
-| `cinema250d` | Cinema 250D | 250 | Cinema | Daylight negative optically printed onto 2383 (warm highlights, teal shadows) |
-| `chrome100` | Chrome 100 | 100 | Slide (E-6) | Neutral greys, faithful reversal color, deep D-max |
-| `vista50` | Vista 50 | 50 | Slide (E-6) | Steep reversal contrast, lush greens, deep blues |
-| `chrome64` | Chrome 64 | 64 | Slide (K-14) | Deep crimson reds, restrained greens, inky blacks |
-| `mono400` | Mono 400 | 400 | Black & White | Classic gritty monochrome with punchy midtones and firm toe |
-| `monopan400` | Mono Pan 400 | 400 | Black & White | Smooth panchromatic B&W with wide midtone and shadow latitude |
-| `monocine250` | Mono Cine 250 | 250 | Black & White | Silver-screen cinema monochrome with dramatic contrast and fine grain |
-
----
-
-## Repository Layout
-
-- `core/potato-core/` — Rust film engine (`v1.0.0`, UniFFI): Ultra HDR gain-map + JPEG decoding, zero-copy 50–200 MP strip renderer, two-stage `48³` tetrahedral LUTs, spectral emulsion model, 3D depth-aware Xenon flash, linear-light double exposure, halation/vignette/grain, and `EditSession` proxy previews.
-- `core/potato-cli/` — Desktop CLI (`v0.2.0`): `list`, `render`, `contact-sheet`, `exposure-ladder`, `flash-ladder`, `curves`, `bench`.
-- `core/uniffi-bindgen/` — Local UniFFI Kotlin binding generator invoked during Android builds.
-- `films/` — 18 parametric film stock definitions (`*.toml`) and 6 finish profiles (`finishes/*.toml`).
-- `android/` — Android application (`app.potato.camera`, Kotlin + Jetpack Compose + Camera2 + OpenGL ES 3.0 + Room + LiteRT + JVM unit tests).
-- `docs/` — Emulsion physics & manufacturer sensitometry references ([`docs/film-data-sources.md`](docs/film-data-sources.md)).
-- `scripts/` — Windows PowerShell helpers:
-  - `install-toolchain.ps1` — Installs JDK 17, Android SDK 35, Build-Tools 35.0.0, NDK `27.2.12479018`, Rust Android targets, and `cargo-ndk`.
-  - `build-rust.ps1` — Cross-compiles `libpotato_core.so` (`arm64-v8a` + `x86_64`) and generates Kotlin UniFFI bindings.
-  - `fetch-models.ps1` — Downloads and SHA-256-verifies the offline MiDaS v2.1 Small FP16 LiteRT model into `android/app/src/main/assets/models/`.
-  - `install-phone.ps1` — Builds, installs (`installDebug`), and launches Potato on a USB-connected Android phone.
-
----
-
-## Prerequisites (Windows)
-
-Run the reproducible toolchain installer once (requires Rust/rustup and `winget`):
+#### 1. Prerequisites
+Run the automated toolchain installer once (requires [Rust / rustup](https://rustup.rs/) and `winget`):
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File scripts/install-toolchain.ps1
 ```
 
-Manual requirements if setting up outside the script:
+Or configure manually:
 - **JDK 17** (`JAVA_HOME`)
 - **Android SDK** (`ANDROID_HOME`): `platform-tools`, `platforms;android-35`, `build-tools;35.0.0`, `ndk;27.2.12479018`
-- **Rust toolchain**: `aarch64-linux-android`, `x86_64-linux-android`, and `cargo-ndk`
+- **Rust Android targets**: `aarch64-linux-android`, `x86_64-linux-android`, and `cargo-ndk`
 
-> **Note:** On the first Gradle build, `preBuild` automatically compiles the Rust native libraries (`buildRust`) and downloads the ~33 MB offline MiDaS depth model (`fetchModels`). Both generated artifacts and `.tflite` weights are gitignored.
+> On the first Gradle build, `preBuild` automatically compiles the Rust native libraries (`buildRust`) and downloads + SHA-256-verifies the ~33 MB offline MiDaS v2.1 Small FP16 model (`fetchModels`). Both generated binaries and `.tflite` weights are gitignored.
 
----
+#### 2. Build Android APKs & Run Unit Tests
 
-## Build, Test & Install Commands
+```powershell
+cd android
+.\gradlew.bat assembleDebug assembleRelease testDebugUnitTest
+```
 
-### Rust Engine & Desktop CLI
+Or build, install, and launch directly on a USB-connected Android device:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts/install-phone.ps1
+```
+
+#### 3. Rust Engine & Desktop CLI
 
 ```powershell
 cd core
 
-# Run Rust unit + stress tests
+# Run Rust unit and stress tests
 cargo test --release -p potato-core
 
-# Benchmark 12MP / 50MP / 200MP full-res strip rendering
+# Benchmark 12 MP / 50 MP / 200 MP strip rendering
 cargo run --release -p potato-cli -- bench
 
-# Inspect stocks, render a photo, or generate verification sheets
+# List stocks or render a photo from the command line
 cargo run --release -p potato-cli -- list
-cargo run --release -p potato-cli -- render input.jpg --film portrait400 --ev 0.33 --ratio 3:2 -o out.jpg
+cargo run --release -p potato-cli -- render input.jpg --film portrait400 --ev 0.33 --wb 10 --lens-filter black_mist --lens-strength 2 --ratio 3:2 -o out.jpg
+
+# Generate verification sheets & characteristic curves
 cargo run --release -p potato-cli -- contact-sheet --chart -o colorchecker.jpg
 cargo run --release -p potato-cli -- exposure-ladder portrait400 -o ladder.jpg
 cargo run --release -p potato-cli -- flash-ladder portrait400 -o flash_ladder.jpg
 cargo run --release -p potato-cli -- curves portrait400
 ```
 
-### Android APKs & Unit Tests
+---
 
-```powershell
-cd android
+## Technical Specifications
 
-# Build Debug & Release APKs and run JVM unit tests
-# (automatically runs buildRust + fetchModels before compilation)
-.\gradlew.bat assembleDebug assembleRelease testDebugUnitTest
-```
-
-### Install & Launch on a USB-Connected Android Phone
-
-```powershell
-powershell -ExecutionPolicy Bypass -File scripts/install-phone.ps1
-```
+| Component | Details |
+|---|---|
+| **Package / Version** | `app.potato.camera` · `v1.0.0` (`versionCode = 4`) |
+| **Rust Core / CLI** | `potato-core v1.0.0` · `potato-cli v0.2.0` · `UniFFI 0.28` (Rust 2021) |
+| **Android Platform** | `minSdk 29` (Android 10) · `targetSdk 35` · `compileSdk 35` · NDK `27.2.12479018` |
+| **Supported ABIs** | `arm64-v8a`, `x86_64` |
+| **Build Stack** | JDK 17 · Gradle `8.11.1` · AGP `8.7.3` · Kotlin `2.1.0` · KSP `2.1.0-1.0.29` |
+| **UI & Persistence** | Jetpack Compose BOM `2024.12.01` · Material 3 · Room `2.6.1` · DataStore `1.1.7` |
+| **On-Device Depth ML** | Google AI Edge LiteRT `2.0.3` · MiDaS v2.1 Small FP16 (`256×256`, SHA-256 verified) |
