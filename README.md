@@ -47,21 +47,26 @@ Most mobile film camera apps cap output resolution, bake destructive LUT overlay
 
 Potato is designed for fast, distraction-free one-handed shooting—the live viewfinder stays fixed in place while controls float cleanly over its bottom edge.
 
-```text
-┌───────────────────────────────────────────────┐
-│  Flash (Off/Auto/On)                Settings  │  Top Bar
-├───────────────────────────────────────────────┤
-│                                               │
-│                Live Viewfinder                │  Tap: focus & meter
-│         (Real-time 1:1 Film Preview)          │  Pinch: zoom across lenses
-│                                               │  Swipe up/down: flip camera
-│         [ Floating Control Overlay ]          │
-├───────────────────────────────────────────────┤
-│  Mode · Timer · EV · Zoom · Ratio · Lens      │  Tap · Hold & drag · Double-tap
-├───────────────────────────────────────────────┤
-│    [ Gallery ]   ( Shutter )   [ Film Box ]   │  Bottom Deck
-└───────────────────────────────────────────────┘
-```
+<table>
+  <tr>
+    <td align="center">
+      <img src="docs/screenshots/camera-ev.png" alt="Camera viewfinder and EV wheel" width="200" /><br />
+      <sub><b>Viewfinder & EV Wheel</b></sub>
+    </td>
+    <td align="center">
+      <img src="docs/screenshots/camera-lens.png" alt="Optical lens filter picker" width="200" /><br />
+      <sub><b>Optical Lens Filters</b></sub>
+    </td>
+    <td align="center">
+      <img src="docs/screenshots/film-picker.png" alt="35mm film box 3x3 grid picker" width="200" /><br />
+      <sub><b>35mm Film Box Picker</b></sub>
+    </td>
+    <td align="center">
+      <img src="docs/screenshots/settings.png" alt="Settings and shutter acoustics" width="200" /><br />
+      <sub><b>Settings & Acoustics</b></sub>
+    </td>
+  </tr>
+</table>
 
 ### Camera Screen
 - **Top Bar**: Toggle hardware flash (**Off / Auto / On**, automatically hidden on front cameras without flash) on the left; open **Settings** (theme, image quality, Xenon flash strength, shutter sound presets, date stamp style & color, 3×3 grid, GPS tagging, and live Camera2 hardware specs) on the right.
