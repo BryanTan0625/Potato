@@ -43,6 +43,50 @@ Most mobile film camera apps cap output resolution, bake destructive LUT overlay
 
 ---
 
+## Interface & Controls Guide
+
+Potato is designed for fast, distraction-free one-handed shooting—the live viewfinder stays fixed in place while controls float cleanly over its bottom edge.
+
+```text
+┌───────────────────────────────────────────────┐
+│  Flash (Off/Auto/On)                Settings  │  Top Bar
+├───────────────────────────────────────────────┤
+│                                               │
+│                Live Viewfinder                │  Tap: focus & meter
+│         (Real-time 1:1 Film Preview)          │  Pinch: zoom across lenses
+│                                               │  Swipe up/down: flip camera
+│         [ Floating Control Overlay ]          │
+├───────────────────────────────────────────────┤
+│  Mode · Timer · EV · Zoom · Ratio · Lens      │  Tap · Hold & drag · Double-tap
+├───────────────────────────────────────────────┤
+│    [ Gallery ]   ( Shutter )   [ Film Box ]   │  Bottom Deck
+└───────────────────────────────────────────────┘
+```
+
+### Camera Screen
+- **Top Bar**: Toggle hardware flash (**Off / Auto / On**, automatically hidden on front cameras without flash) on the left; open **Settings** (theme, image quality, Xenon flash strength, shutter sound presets, date stamp style & color, 3×3 grid, GPS tagging, and live Camera2 hardware specs) on the right.
+- **Live Viewfinder**:
+  - **Tap** anywhere to focus and spot-meter (or close an open control drawer).
+  - **Pinch** with two fingers to zoom smoothly across physical lenses.
+  - **Swipe up or down** with one finger to flip between rear and front cameras.
+- **Control Row** (**Mode · Timer · EV · Zoom · Ratio · Lens Filter**):
+  - **Tap** a pill to open its floating wheel or strip over the viewfinder.
+  - **Hold & drag** horizontally right on a pill to scrub values live with one thumb.
+  - **Double-tap** any pill to reset it straight back to its default.
+- **Bottom Deck**:
+  - **Bottom-Left (Gallery)**: Shows your latest developed frame with a brief developing fade after each shot.
+  - **Center (Shutter)**: Fires the shutter (or cancels an active self-timer countdown).
+  - **Bottom-Right (35mm Film Box)**: **Tap** for a translucent 3×3 grid of all 18 film stocks, or **hold & drag** to scrub through stocks live.
+
+### Gallery & Photo Viewer
+- **Gallery**: Tap any photo to inspect it, or **long-press** to multi-select for batch sharing or deletion.
+- **Photo Viewer**:
+  - **Swipe left/right** to browse; **pinch, pan, or double-tap** to inspect full-resolution detail.
+  - **Press and hold** anywhere on the photo to enter non-destructive darkroom editing: **drag vertically** to adjust **Exposure (`±2.0 EV`)** or **drag horizontally** to adjust **White Balance (`±100`)**. Release to auto-render and update the full-resolution photo in `DCIM/Potato`.
+  - **Motion Photos**: Tap the **LIVE** badge to replay the captured clip.
+
+---
+
 ## Film Catalog (18 Emulsions & 6 Lab Finishes)
 
 All 18 film stocks in [`films/`](films/) and 6 output finishes in [`films/finishes/`](films/finishes/) (`frontier`, `noritsu`, `endura`, `print_2383`, `lightbox`, `bw_print`) are parameterized from published manufacturer sensitometry. See [`docs/film-data-sources.md`](docs/film-data-sources.md) for datasheet references.
@@ -100,61 +144,9 @@ Camera2 Capture (JPEG / Ultra HDR JPEG_R)
 
 ---
 
-## Installation
+## Download & Install
 
-### Download Prebuilt APK (Android 10+)
-Download the latest APK from the repository's **[Releases](https://github.com/BryanTan0625/Potato/releases)** page and install it on any Android 10+ (`arm64-v8a`) device.
-
-### Build from Source (Windows)
-
-#### 1. Prerequisites
-Run the automated toolchain installer once (requires [Rust / rustup](https://rustup.rs/) and `winget`):
-
-```powershell
-powershell -ExecutionPolicy Bypass -File scripts/install-toolchain.ps1
-```
-
-Or configure manually:
-- **JDK 17** (`JAVA_HOME`)
-- **Android SDK** (`ANDROID_HOME`): `platform-tools`, `platforms;android-35`, `build-tools;35.0.0`, `ndk;27.2.12479018`
-- **Rust Android targets**: `aarch64-linux-android`, `x86_64-linux-android`, and `cargo-ndk`
-
-> On the first Gradle build, `preBuild` automatically compiles the Rust native libraries (`buildRust`) and downloads + SHA-256-verifies the ~33 MB offline MiDaS v2.1 Small FP16 model (`fetchModels`). Both generated binaries and `.tflite` weights are gitignored.
-
-#### 2. Build Android APKs & Run Unit Tests
-
-```powershell
-cd android
-.\gradlew.bat assembleDebug assembleRelease testDebugUnitTest
-```
-
-Or build, install, and launch directly on a USB-connected Android device:
-
-```powershell
-powershell -ExecutionPolicy Bypass -File scripts/install-phone.ps1
-```
-
-#### 3. Rust Engine & Desktop CLI
-
-```powershell
-cd core
-
-# Run Rust unit and stress tests
-cargo test --release -p potato-core
-
-# Benchmark 12 MP / 50 MP / 200 MP strip rendering
-cargo run --release -p potato-cli -- bench
-
-# List stocks or render a photo from the command line
-cargo run --release -p potato-cli -- list
-cargo run --release -p potato-cli -- render input.jpg --film portrait400 --ev 0.33 --wb 10 --lens-filter black_mist --lens-strength 2 --ratio 3:2 -o out.jpg
-
-# Generate verification sheets & characteristic curves
-cargo run --release -p potato-cli -- contact-sheet --chart -o colorchecker.jpg
-cargo run --release -p potato-cli -- exposure-ladder portrait400 -o ladder.jpg
-cargo run --release -p potato-cli -- flash-ladder portrait400 -o flash_ladder.jpg
-cargo run --release -p potato-cli -- curves portrait400
-```
+Download the latest prebuilt APK from the repository's **[Releases](https://github.com/BryanTan0625/Potato/releases)** page and install it on any **Android 10+ (API 29+)** device (`arm64-v8a` / `x86_64`).
 
 ---
 
