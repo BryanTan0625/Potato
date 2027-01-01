@@ -1,6 +1,12 @@
-# Potato
+<p align="center">
+  <img src="docs/logo.png" alt="Potato app logo" width="112" />
+</p>
 
-**A high-resolution analog film camera for Android — powered by physical emulsion science in Rust.**
+<h1 align="center">Potato</h1>
+
+<p align="center">
+  <strong>A high-resolution analog film camera for Android — powered by physical emulsion science in Rust.</strong>
+</p>
 
 Most mobile film camera apps cap output resolution, bake destructive LUT overlays into compressed images, and lock you out of editing once the shutter fires. **Potato** (`app.potato.camera`) takes the opposite approach: it probes your phone's real Camera2 hardware, shoots at full sensor resolution (including 10-bit Ultra HDR gain maps where supported), models film chemistry in scene-linear light inside a multi-core **Rust** engine (`potato-core`), and preserves non-destructive digital negatives so you can refine exposure and white balance after the shot—with **1:1 parity** between the live OpenGL viewfinder and 12–200 MP exports.
 
