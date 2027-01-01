@@ -163,3 +163,11 @@ cargo run --release -p potato-cli -- curves portrait400
 | **Build Stack** | JDK 17 · Gradle `8.11.1` · AGP `8.7.3` · Kotlin `2.1.0` · KSP `2.1.0-1.0.29` |
 | **UI & Persistence** | Jetpack Compose BOM `2024.12.01` · Material 3 · Room `2.6.1` · DataStore `1.1.7` |
 | **On-Device Depth ML** | Google AI Edge LiteRT `2.0.3` · MiDaS v2.1 Small FP16 (`256×256`, SHA-256 verified) |
+
+---
+
+## License
+
+Copyright © 2026 BryanTan0625.
+
+Potato is free software licensed under the **GNU General Public License v3.0 (GPL-3.0)**. See [`LICENSE`](LICENSE) for the full terms.
